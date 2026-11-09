@@ -193,6 +193,41 @@ function clip(value: unknown, max: number) {
   return String(value || '').trim().slice(0, max);
 }
 
+/**
+ * Identity for a taxi operator: South African ID or passport. Passport letters are
+ * kept and never squeezed into the 13-digit ID field. Expired passports are refused.
+ */
+export function operatorIdentity(body: Record<string, any>, today = new Date().toISOString().slice(0, 10)) {
+  const isPassport = String(body.identityDocumentType || '').toUpperCase() === 'PASSPORT';
+  if (!isPassport) {
+    return {
+      identityDocumentType: 'SA_ID',
+      saIdNumber: body.saIdNumber ? clip(body.saIdNumber, 13) : '',
+      passportNumber: '',
+      passportIssueCountry: '',
+      nationality: '',
+      passportExpiry: '',
+    };
+  }
+  const passportNumber = String(body.passportNumber || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 15);
+  if (passportNumber.length < 6) {
+    throw new TaxiError(400, 'BAD_PASSPORT', 'Enter a valid passport number (6 to 15 letters or digits).');
+  }
+  const passportExpiry = clip(body.passportExpiry, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(passportExpiry)) {
+    throw new TaxiError(400, 'BAD_PASSPORT_EXPIRY', 'Enter the passport expiry date as YYYY-MM-DD.');
+  }
+  if (passportExpiry < today) {
+    throw new TaxiError(400, 'PASSPORT_EXPIRED', 'This passport has expired. Use a valid passport.');
+  }
+  const passportIssueCountry = clip(body.passportIssueCountry, 2).toUpperCase();
+  const nationality = clip(body.nationality, 2).toUpperCase();
+  if (!passportIssueCountry || !nationality) {
+    throw new TaxiError(400, 'MISSING_FIELD', 'Passport issuing country and nationality are required.');
+  }
+  return { identityDocumentType: 'PASSPORT', saIdNumber: '', passportNumber, passportIssueCountry, nationality, passportExpiry };
+}
+
 function saMobile(value: unknown) {
   const phone = String(value || '').replace(/[\s-]/g, '');
   if (!/^(?:\+27|27|0)[6-8]\d{8}$/.test(phone)) {
@@ -254,12 +289,13 @@ export async function registerOperator(db: TaxiDb, uid: string, body: Record<str
   }
   const experienceIn = body.experience && typeof body.experience === 'object' ? body.experience : {};
   const keepActive = existing?.accountStatus === 'ACTIVE';
+  const identity = operatorIdentity(body);
   const operator = {
     operatorId: uid,
     uid,
     accountKind,
     fullName: clip(body.fullName, 120),
-    saIdNumber: body.saIdNumber ? clip(body.saIdNumber, 13) : '',
+    ...identity,
     dateOfBirth: clip(body.dateOfBirth, 10),
     phone: saMobile(body.phone),
     languages: languageList(body),
@@ -297,7 +333,7 @@ export async function registerOperator(db: TaxiDb, uid: string, body: Record<str
     fleetSize: Math.max(0, Number(body.fleetSize || 0)),
     documents: {
       personal: documentState(body, 'personal', Boolean(body.fullName)),
-      identity: documentState(body, 'identity', Boolean(body.saIdNumber)),
+      identity: documentState(body, 'identity', Boolean(identity.saIdNumber || identity.passportNumber)),
       drivingLicence: documentState(body, 'drivingLicence', Boolean(body.licenceNumber)),
       prdp: documentState(body, 'prdp', Boolean(body.prdpNumber)),
       operatingLicence: documentState(body, 'operatingLicence', Boolean(body.operatingLicenceNumber)),
@@ -346,6 +382,7 @@ export async function myOperator(db: TaxiDb, uid: string) {
 export function publicOperator(operator: Record<string, any>) {
   const copy = { ...operator };
   if (copy.saIdNumber) copy.saIdNumber = `••••${String(copy.saIdNumber).slice(-4)}`;
+  if (copy.passportNumber) copy.passportNumber = `••••${String(copy.passportNumber).slice(-4)}`;
   return copy;
 }
 

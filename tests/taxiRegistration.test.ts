@@ -43,6 +43,43 @@ describe('Elite Taxi registration', () => {
     expect(rejected.reviewReason).toContain('Operating licence');
   });
 
+  it('keeps passport letters, masks the number and refuses an expired passport', async () => {
+    const db = createMemoryDb();
+    const saved = await taxi.registerOperator(db, 'op-pp', {
+      accountKind: 'INDEPENDENT_DRIVER',
+      fullName: 'Tendai Moyo',
+      phone: '0720000001',
+      email: 'tendai@example.com',
+      identityDocumentType: 'PASSPORT',
+      passportNumber: 'zn 1234567',
+      passportIssueCountry: 'zw',
+      nationality: 'ZW',
+      passportExpiry: '2099-01-31',
+      servicesRequested: ['LOCAL'],
+    });
+    expect(saved.identityDocumentType).toBe('PASSPORT');
+    expect(saved.saIdNumber).toBe('');
+    expect(saved.passportNumber).toBe('••••4567');
+    expect(saved.passportIssueCountry).toBe('ZW');
+    const stored = await db.get('taxi_operators', 'op-pp');
+    expect(stored?.passportNumber).toBe('ZN1234567');
+
+    expect(() => taxi.operatorIdentity({
+      identityDocumentType: 'PASSPORT',
+      passportNumber: 'ZN1234567',
+      passportIssueCountry: 'ZW',
+      nationality: 'ZW',
+      passportExpiry: '2026-01-01',
+    }, '2026-11-09')).toThrow(/expired/);
+    expect(taxi.operatorIdentity({
+      identityDocumentType: 'PASSPORT',
+      passportNumber: 'ZN1234567',
+      passportIssueCountry: 'ZW',
+      nationality: 'ZW',
+      passportExpiry: '2026-11-09',
+    }, '2026-11-09').passportExpiry).toBe('2026-11-09');
+  });
+
   it('creates a fleet record and keeps vehicle eligibility separate from approval', async () => {
     const db = createMemoryDb();
     await taxi.registerOperator(db, 'fleet-1', {

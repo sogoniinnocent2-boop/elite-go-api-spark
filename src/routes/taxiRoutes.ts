@@ -512,6 +512,7 @@ router.get('/admin/operators', authenticate, requireRole(support), asyncRoute(as
     operators: rows.map((row) => ({
       ...row,
       saIdNumber: row.saIdNumber ? 'masked' : '',
+      passportNumber: row.passportNumber ? 'masked' : '',
     })),
   });
 }));
