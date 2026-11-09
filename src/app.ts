@@ -35,6 +35,13 @@ app.get('/health', (req: Request, res: Response) => {
     timestamp: new Date().toISOString(),
     environment: usingEmulator ? 'EMULATOR_PILOT' : 'NON_EMULATOR',
     projectId: process.env.FIREBASE_PROJECT_ID || null,
+    emulators: usingEmulator
+      ? {
+          auth: process.env.FIREBASE_AUTH_EMULATOR_HOST || null,
+          firestore: process.env.FIRESTORE_EMULATOR_HOST || null,
+          storage: process.env.FIREBASE_STORAGE_EMULATOR_HOST || null,
+        }
+      : null,
     payments: 'SANDBOX_ONLY',
   });
 });

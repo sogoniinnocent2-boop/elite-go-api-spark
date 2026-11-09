@@ -28,6 +28,16 @@ describe('Elite Go Backend API Tests', () => {
     expect(res.body.status).toBe('healthy');
   });
 
+  test('GET /health reports the emulator hosts the API is bound to', async () => {
+    const res = await request(app).get('/health');
+    expect(res.body.environment).toBe('EMULATOR_PILOT');
+    expect(res.body.emulators).toEqual({
+      auth: '127.0.0.1:9099',
+      firestore: '127.0.0.1:8080',
+      storage: process.env.FIREBASE_STORAGE_EMULATOR_HOST || null,
+    });
+  });
+
   test('POST /api/v1/safety/sos requires authentication → 401', async () => {
     const res = await request(app)
       .post('/api/v1/safety/sos')

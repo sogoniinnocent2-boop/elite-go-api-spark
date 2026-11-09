@@ -21,6 +21,11 @@ const HOST = '0.0.0.0';
 const usingEmulator =
   process.env.USE_EMULATOR === 'true' || process.env.NODE_ENV === 'development';
 
+if (usingEmulator && process.env.NODE_ENV === 'production') {
+  console.error('[ERROR] NODE_ENV=production with emulator mode enabled. Refusing to start.');
+  process.exit(1);
+}
+
 if (usingEmulator) {
   process.env.FIRESTORE_EMULATOR_HOST = process.env.FIRESTORE_EMULATOR_HOST || '127.0.0.1:8080';
   process.env.FIREBASE_AUTH_EMULATOR_HOST = process.env.FIREBASE_AUTH_EMULATOR_HOST || '127.0.0.1:9099';
