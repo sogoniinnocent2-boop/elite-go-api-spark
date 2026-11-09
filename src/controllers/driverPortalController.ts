@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import type { Query } from 'firebase-admin/firestore';
+import { FieldValue, type Query } from 'firebase-admin/firestore';
 import { db } from '../config/firebase';
 import { assertActiveAdmin, assertIsDriver } from '../middleware/roles';
 import {
@@ -34,6 +34,10 @@ import {
   authorisedAdminMarkReferralRewarded,
   evaluateReferralEligibility,
 } from '../services/driverPortalIntegrity';
+import {
+  checkEliteDriverOnlineEligibility,
+  forceOfflineIfIneligible,
+} from '../services/driverOnlineEligibility';
 
 function uid(req: Request): string | null {
   return (req as any).user?.uid ?? (req as any).uid ?? null;
@@ -95,13 +99,15 @@ export async function postHeartbeat(req: Request, res: Response) {
       const userSnap = await db.collection('users').doc(driverUid).get();
       const user = userSnap.data() ?? {};
       if (isOnline === true) {
-        if (user.verificationStatus !== 'APPROVED') {
-          res.status(403).json({ error: 'Driver must be approved before going online.' }); return;
-        }
-        const { vehicleYearBlocksOnline } = await import('../services/vehiclePolicy');
-        const yearBlock = vehicleYearBlocksOnline(user.vehicleInfo);
-        if (yearBlock) {
-          res.status(403).json({ error: yearBlock }); return;
+        const eligibility = await checkEliteDriverOnlineEligibility(driverUid, user);
+        if (!eligibility.eligible) {
+          await forceOfflineIfIneligible(driverUid, eligibility, user);
+          res.status(403).json({
+            error: eligibility.reasons[0]?.message || 'You cannot go online yet.',
+            code: 'ONLINE_NOT_ELIGIBLE',
+            reasons: eligibility.reasons,
+          });
+          return;
         }
       }
       await db.collection('users').doc(driverUid).set(
@@ -123,6 +129,16 @@ export async function postHeartbeat(req: Request, res: Response) {
       }
     }
     res.json({ ok: true });
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+}
+
+export async function getOnlineEligibility(req: Request, res: Response) {
+  const driverUid = uid(req);
+  if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
+  try {
+    res.json(await checkEliteDriverOnlineEligibility(driverUid));
   } catch (e: any) {
     res.status(400).json({ error: e.message });
   }
@@ -502,9 +518,14 @@ export async function adminListDocumentReviews(req: Request, res: Response) {
   }
 }
 
+const DOCUMENT_REVIEWER_ROLES = ['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER'];
+
 export async function adminPostDocumentReview(req: Request, res: Response) {
   const adminUid = uid(req);
-  if (!adminUid || !(await assertAdmin(adminUid))) { res.status(403).json({ error: 'Forbidden' }); return; }
+  if (!adminUid || !(await assertActiveAdmin(adminUid, DOCUMENT_REVIEWER_ROLES))) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
   const driverUid = req.params.driverUid;
   try {
     const result = await adminReviewDriverDocument({
@@ -512,12 +533,51 @@ export async function adminPostDocumentReview(req: Request, res: Response) {
       driverUid,
       documentType: req.body?.documentType ?? 'ALL',
       decision: req.body?.decision,
-      notes: req.body?.notes,
+      notes: req.body?.notes ?? req.body?.reason,
     });
     res.json(result);
   } catch (e: any) {
-    res.status(400).json({ error: e.message });
+    const msg = String(e?.message ?? 'Document review failed.');
+    const status = msg.startsWith('NOT_FOUND') ? 404 : msg.startsWith('FAILED_PRECONDITION') ? 409 : 400;
+    res.status(status).json({ error: msg.replace(/^[A-Z_]+: /, ''), code: msg.match(/^([A-Z_]+): /)?.[1] ?? 'INVALID_ARGUMENT' });
   }
+}
+
+export async function adminPatchDriverDispatchEligibility(req: Request, res: Response) {
+  const adminUid = uid(req);
+  if (!adminUid || !(await assertActiveAdmin(adminUid, ['SUPER_ADMIN', 'OPERATIONS_ADMIN']))) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+  const { parseEligibilityPatch } = await import('../services/dispatchEligibility');
+  let parsed: ReturnType<typeof parseEligibilityPatch>;
+  try {
+    parsed = parseEligibilityPatch(req.body ?? {});
+  } catch (e: any) {
+    res.status(400).json({ error: e.message, code: 'INVALID_ARGUMENT' });
+    return;
+  }
+  const driverRef = db.collection('users').doc(req.params.driverUid);
+  const snap = await driverRef.get();
+  if (!snap.exists || snap.data()?.role !== 'DRIVER') {
+    res.status(404).json({ error: 'Driver not found', code: 'NOT_FOUND' });
+    return;
+  }
+  const before = snap.data() ?? {};
+  await driverRef.set({ ...parsed.patch, dispatchEligibilityUpdatedAt: Date.now(), dispatchEligibilityUpdatedBy: adminUid }, { merge: true });
+  await db.collection('admin_audit_logs').add({
+    action: 'DRIVER_DISPATCH_ELIGIBILITY_UPDATED',
+    adminUid,
+    driverUid: req.params.driverUid,
+    before: {
+      femaleOnlyEligible: before.femaleOnlyEligible ?? null,
+      vehicleSeatCapacity: before.vehicleSeatCapacity ?? null,
+    },
+    after: parsed.patch,
+    reason: parsed.reason,
+    timestamp: FieldValue.serverTimestamp(),
+  });
+  res.json({ driverUid: req.params.driverUid, ...parsed.patch });
 }
 
 export async function adminMarkReferralRewarded(req: Request, res: Response) {

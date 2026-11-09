@@ -1,6 +1,7 @@
 import { Router, Response, NextFunction } from 'express';
 import { AuthenticatedRequest, authenticate } from '../middleware/auth';
 import { requireRole } from '../middleware/authorization';
+import { fleetActivationLimiter } from '../middleware/rateLimiter';
 import { db as firestore } from '../config/firebase';
 import { createFirestoreTaxiDb } from '../taxi/firestoreDb';
 import { parseTicketPayload, TaxiError } from '../taxi/domain';
@@ -112,7 +113,10 @@ router.post('/fleet/invitations/:invitationId/respond', authenticate, asyncRoute
 }));
 
 router.post('/fleet/drivers/:applicationId/consent', authenticate, asyncRoute(async (req, res) => {
-  res.json(await taxi.consentFleetDriver(db, req.uid!, req.params.applicationId, req.body || {}));
+  res.json(await taxi.consentFleetDriver(db, req.uid!, req.params.applicationId, req.body || {}, {
+    email: req.user?.email ?? null,
+    emailVerified: req.user?.email_verified === true,
+  }));
 }));
 
 router.get('/fleet/drivers/:applicationId', authenticate, asyncRoute(async (req, res) => {
@@ -131,7 +135,7 @@ router.post('/assignments/suspend', authenticate, asyncRoute(async (req, res) =>
   res.json(await taxi.suspendAssignment(db, req.uid!, req.body?.vehicleId, req.body?.driverUid));
 }));
 
-router.post('/fleet/activate', asyncRoute(async (req, res) => {
+router.post('/fleet/activate', fleetActivationLimiter, asyncRoute(async (req, res) => {
   const saved = await taxi.activateFleetDriver(db, req.body || {});
   if (saved.uid && saved.replayed !== true) {
     await firestore.collection('users').doc(saved.uid).set(taxiUserProfile({
@@ -509,11 +513,7 @@ router.post('/admin/subscriptions/:subscriptionId/record-payment', authenticate,
 router.get('/admin/operators', authenticate, requireRole(support), asyncRoute(async (_req, res) => {
   const rows = await taxi.listForAdmin(db, 'taxi_operators');
   res.json({
-    operators: rows.map((row) => ({
-      ...row,
-      saIdNumber: row.saIdNumber ? 'masked' : '',
-      passportNumber: row.passportNumber ? 'masked' : '',
-    })),
+    operators: rows.map((row) => taxi.publicOperator(row)),
   });
 }));
 

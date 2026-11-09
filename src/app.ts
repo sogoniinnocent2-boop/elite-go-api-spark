@@ -15,6 +15,7 @@ import driverExcellenceRoutes from './routes/driverExcellenceRoutes';
 import driverExpansionRoutes from './routes/driverExpansionRoutes';
 import passengerPortalRoutes from './routes/passengerPortalRoutes';
 import taxiRoutes from './routes/taxiRoutes';
+import { identityRouter, adminIdentityRouter } from './routes/identityRoutes';
 import { publicResolverLimiter } from './middleware/rateLimiter';
 import { trackEliteCourier } from './controllers/eliteSendController';
 
@@ -51,6 +52,8 @@ app.use('/api/v1/safety', safetyRoutes);
 app.use('/api/v1/trips', tripRoutes);
 app.use('/api/v1/passenger', passengerPortalRoutes);
 app.use('/api/v1/users', userRoutes);
+app.use('/api/v1/identity', identityRouter);
+app.use('/api/v1/admin/identity', adminIdentityRouter);
 app.use('/api/v1/admin', adminRoutes);
 app.use('/api/v1/financial', financialRoutes);
 app.use('/api/v1/disc', discRoutes);

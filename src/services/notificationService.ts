@@ -288,6 +288,26 @@ export async function sendNotificationToUser(
 
 // ─── Trip lifecycle notification helpers ─────────────────────────────────────
 
+export const TRIP_REQUEST_NOTIFY_RADIUS_KM = 25;
+export const TRIP_REQUEST_NOTIFY_MAX_DRIVERS = 25;
+
+const CATEGORY_LABELS: Record<string, string> = {
+  standard: 'Standard',
+  faster: 'Faster',
+  female_only: 'Female Only',
+  xl: 'XL',
+  van: 'Van',
+  premium: 'Premium',
+};
+
+/** Driver-facing trip request text. Never includes pickup or drop-off addresses. */
+export function tripRequestBody(rideCategory: string | null | undefined, distanceKm: number): string {
+  const label = CATEGORY_LABELS[String(rideCategory || '').toLowerCase()] ?? 'trip';
+  const subject = label === 'trip' ? 'New trip request' : `New ${label} request`;
+  if (!Number.isFinite(distanceKm)) return `${subject} nearby`;
+  return `${subject} about ${Math.max(1, Math.round(distanceKm))} km away`;
+}
+
 export async function notifyTripRequested(
   tripId: string,
   passengerUid: string,
@@ -298,8 +318,12 @@ export async function notifyTripRequested(
     pickupLongitude?: number | null;
   }
 ): Promise<void> {
-  // Notify all online approved drivers — best effort, fire-and-forget
+  // Best effort, fire-and-forget. Only drivers who could actually accept are
+  // notified, and the message never carries the pickup address.
+  void pickupAddress;
   try {
+    const { isCategoryEligible } = await import('./dispatchEligibility');
+    const { evaluateEliteDriverEligibility, loadDriverDiscs } = await import('./driverOnlineEligibility');
     const driversSnap = await db
       .collection('users')
       .where('role', '==', 'DRIVER')
@@ -307,8 +331,8 @@ export async function notifyTripRequested(
       .where('verificationStatus', '==', 'APPROVED')
       .get();
 
-    type DriverCandidate = { uid: string; distanceKm: number };
-    const candidates: DriverCandidate[] = driversSnap.docs.map((doc) => {
+    type DriverCandidate = { uid: string; distanceKm: number; data: FirebaseFirestore.DocumentData };
+    const allCandidates: DriverCandidate[] = driversSnap.docs.map((doc) => {
       const data = doc.data() || {};
       const loc = data.lastKnownLocation as
         | { latitude?: number; longitude?: number }
@@ -334,23 +358,31 @@ export async function notifyTripRequested(
           Math.cos(toRad(plat)) * Math.cos(toRad(dlat)) * Math.sin(dLon / 2) ** 2;
         distanceKm = R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
       }
-      return { uid: doc.id, distanceKm };
+      return { uid: doc.id, distanceKm, data };
     });
 
-    // Faster category honesty: soft-prefer closer online drivers when notifying.
-    // Safe: still notifies all eligible online drivers; only changes send order.
-    // Does not invent acceptance rates or guarantee pickup ETA.
-    const isFaster = (options?.rideCategory || '').toLowerCase() === 'faster';
-    if (isFaster) {
-      candidates.sort((a, b) => a.distanceKm - b.distanceKm);
+    const pickupKnown =
+      Number.isFinite(Number(options?.pickupLatitude)) && Number.isFinite(Number(options?.pickupLongitude));
+    const nearby = allCandidates
+      .filter((c) => isCategoryEligible(c.data, options?.rideCategory))
+      .filter((c) => !pickupKnown || c.distanceKm <= TRIP_REQUEST_NOTIFY_RADIUS_KM)
+      .sort((a, b) => a.distanceKm - b.distanceKm);
+
+    const nowMs = Date.now();
+    const candidates: DriverCandidate[] = [];
+    for (const c of nearby) {
+      if (candidates.length >= TRIP_REQUEST_NOTIFY_MAX_DRIVERS) break;
+      const discs = await loadDriverDiscs(c.uid);
+      if (evaluateEliteDriverEligibility(c.data, discs, nowMs).eligible) candidates.push(c);
     }
 
+    const isFaster = (options?.rideCategory || '').toLowerCase() === 'faster';
     const driverUids = candidates.map((c) => c.uid);
+    const bodyFor = (c: DriverCandidate) => tripRequestBody(options?.rideCategory, c.distanceKm);
 
     if (isEmulatorMode()) {
       console.log(
-        `[NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to ${driverUids.length} online drivers` +
-          (isFaster ? ' (faster: closer-first order)' : '')
+        `[NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to ${driverUids.length} eligible nearby drivers`
       );
       // Still log one representative entry
       const logId = crypto.createHash('sha256')
@@ -363,7 +395,7 @@ export async function notifyTripRequested(
         recipientUid: 'BROADCAST_DRIVERS',
         recipientRole: 'DRIVER',
         title: 'New Trip Request',
-        body: `Pickup: ${pickupAddress.slice(0, 60)}`,
+        body: tripRequestBody(options?.rideCategory, candidates[0]?.distanceKm ?? Number.POSITIVE_INFINITY),
         status: 'EMULATOR_SKIP',
         fcmMessageIds: [],
         failureReasons: ['FCM not available in emulator environment'],
@@ -373,42 +405,25 @@ export async function notifyTripRequested(
     }
 
     // Sequential for faster (closer first); parallel otherwise — same recipients either way.
-    if (isFaster) {
-      for (const dUid of driverUids) {
-        await sendNotificationToUser(
-          dUid,
-          'DRIVER',
-          {
-            title: '🚗 New Trip Request',
-            body: `Pickup: ${pickupAddress.slice(0, 80)}`,
-            data: { screen: 'DriverHome', tripId },
-          },
-          {
-            tripId,
-            eventType: 'TRIP_REQUESTED',
-            idempotencyKey: `TRIP_REQUESTED-${tripId}-${dUid}`,
-          }
-        );
-      }
-    } else {
-      await Promise.all(
-        driverUids.map((dUid) =>
-          sendNotificationToUser(
-            dUid,
-            'DRIVER',
-            {
-              title: '🚗 New Trip Request',
-              body: `Pickup: ${pickupAddress.slice(0, 80)}`,
-              data: { screen: 'DriverHome', tripId },
-            },
-            {
-              tripId,
-              eventType: 'TRIP_REQUESTED',
-              idempotencyKey: `TRIP_REQUESTED-${tripId}-${dUid}`,
-            }
-          )
-        )
+    const send = (c: DriverCandidate) =>
+      sendNotificationToUser(
+        c.uid,
+        'DRIVER',
+        {
+          title: '🚗 New Trip Request',
+          body: bodyFor(c),
+          data: { screen: 'DriverHome', tripId },
+        },
+        {
+          tripId,
+          eventType: 'TRIP_REQUESTED',
+          idempotencyKey: `TRIP_REQUESTED-${tripId}-${c.uid}`,
+        }
       );
+    if (isFaster) {
+      for (const c of candidates) await send(c);
+    } else {
+      await Promise.all(candidates.map(send));
     }
   } catch (err: any) {
     console.warn('[NotificationService] notifyTripRequested error:', err.message);

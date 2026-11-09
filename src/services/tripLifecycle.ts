@@ -29,6 +29,8 @@ import { assertActivePassenger } from '../middleware/roles';
 import { consumeFareQuote, seatCapacityForCategory } from './fareQuoteService';
 import { awardTripCompletionPoints } from './passengerPortalService';
 import { inferTripCategory } from './driverPortalService';
+import { categoryEligibility } from './dispatchEligibility';
+import { checkEliteDriverOnlineEligibility, forceOfflineIfIneligible } from './driverOnlineEligibility';
 import {
   finalCompanyFinancialPayload,
   saveTripQuote,
@@ -105,6 +107,14 @@ async function assertApprovedOnlineDriver(uid: string): Promise<FirebaseFirestor
   }
   if (user.isOnline !== true) {
     throw new Error('FAILED_PRECONDITION: Driver must be online to accept trips.');
+  }
+  const eligibility = await checkEliteDriverOnlineEligibility(uid, user);
+  if (!eligibility.eligible) {
+    await forceOfflineIfIneligible(uid, eligibility, user);
+    throw Object.assign(
+      new Error(`PERMISSION_DENIED: ${eligibility.reasons[0]?.message ?? 'You cannot accept trips until all requirements are met.'}`),
+      { status: 403, code: 'ONLINE_NOT_ELIGIBLE', reasons: eligibility.reasons }
+    );
   }
   return user;
 }
@@ -550,6 +560,16 @@ export async function acceptTripRequest(tripId: string, driverUid: string) {
     const openStatuses = ['REQUESTED', 'SCHEDULED'];
     if (!openStatuses.includes(String(data.status)) || (data.driverUid != null && data.driverUid !== '')) {
       throw new Error('FAILED_PRECONDITION: Trip is no longer available. It may have been accepted by another driver.');
+    }
+
+    const driverSnap = await transaction.get(db.collection('users').doc(driverUid));
+    const category = categoryEligibility(driverSnap.data(), data.rideCategory);
+    if (!category.eligible) {
+      throw Object.assign(new Error(`PERMISSION_DENIED: ${category.message}`), {
+        status: 403,
+        code: category.code,
+        reasons: [{ code: category.reason, requirement: 'CATEGORY', status: 'NOT_ELIGIBLE', message: category.message }],
+      });
     }
 
     const now = Date.now();
@@ -1374,7 +1394,13 @@ function buildReceiptShareText(p: {
 
 export function mapApiError(error: any, res: import('express').Response): void {
   const msg = error?.message || '';
-  if (msg.startsWith('NOT_FOUND')) {
+  if (typeof error?.status === 'number' && typeof error?.code === 'string') {
+    res.status(error.status).json({
+      error: msg.replace(/^[A-Z_]+: /, ''),
+      code: error.code,
+      ...(Array.isArray(error.reasons) ? { reasons: error.reasons } : {}),
+    });
+  } else if (msg.startsWith('NOT_FOUND')) {
     res.status(404).json({ error: msg.replace('NOT_FOUND: ', '') });
   } else if (msg.startsWith('PERMISSION_DENIED')) {
     res.status(403).json({ error: msg.replace('PERMISSION_DENIED: ', '') });

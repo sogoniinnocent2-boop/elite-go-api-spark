@@ -133,13 +133,14 @@ describe('Elite Taxi long-distance journey', () => {
       fullName: 'Thabo Mokoena',
       phone: '0710000000',
       email: 'thabo@example.com',
+      saIdNumber: '8001015009087',
       servicesRequested: 'LONG_DISTANCE',
       licenceNumber: 'L1',
       prdpNumber: 'P1',
       operatingLicenceNumber: 'OL1',
     });
     await taxi.reviewOperator(db, admin, driver, {
-      documents: { drivingLicence: 'VERIFIED', prdp: 'VERIFIED', operatingLicence: 'VERIFIED' },
+      documents: { identity: 'VERIFIED', drivingLicence: 'VERIFIED', prdp: 'VERIFIED', operatingLicence: 'VERIFIED' },
       servicesApproved: ['LONG_DISTANCE'],
     });
     const vehicle = await taxi.addVehicle(db, driver, {

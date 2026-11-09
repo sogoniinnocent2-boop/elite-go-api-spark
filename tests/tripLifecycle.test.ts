@@ -9,6 +9,7 @@ import {
   isTripExpired,
   REQUEST_TTL_MS
 } from '../src/services/tripLifecycle';
+import { seedCompliantEliteDriver } from './fixtures/eliteDriver';
 
 describe('Trip lifecycle helpers', () => {
   test('generateSecurePickupPin returns 4 digits', () => {
@@ -90,9 +91,7 @@ describe('Trip API happy/unhappy paths with mock tokens', () => {
         fullName: 'Stage3 Passenger',
         email: 'p@example.com'
       });
-      await db.collection('users').doc(driver).set({
-        role: 'DRIVER',
-        verificationStatus: 'APPROVED',
+      await seedCompliantEliteDriver(driver, {
         isOnline: true,
         fullName: 'Stage3 Driver',
         email: 'd@example.com'

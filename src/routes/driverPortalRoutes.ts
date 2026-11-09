@@ -6,6 +6,7 @@ import {
   getPreferences,
   putPreferences,
   postHeartbeat,
+  getOnlineEligibility,
   getOffers,
   getEarnings,
   getReferral,
@@ -30,10 +31,12 @@ import {
   adminListAnnouncements,
   adminListDocumentReviews,
   adminPostDocumentReview,
+  adminPatchDriverDispatchEligibility,
   adminMarkReferralRewarded,
 } from '../controllers/driverPortalController';
 import * as eliteSend from '../controllers/eliteSendController';
 import * as eliteRides from '../controllers/driverJourneyController';
+import * as vehicleChange from '../controllers/vehicleChangeController';
 import {
   createDriverJourneySchema,
   journeyStatusSchema,
@@ -60,6 +63,7 @@ function validateBody(schema: any) {
 router.get('/preferences', authenticate, asDriver, getPreferences);
 router.put('/preferences', authenticate, asDriver, putPreferences);
 router.post('/heartbeat', authenticate, asDriver, postHeartbeat);
+router.get('/online-eligibility', authenticate, asDriver, getOnlineEligibility);
 router.get('/offers', authenticate, asDriver, getOffers);
 router.get('/earnings-dashboard', authenticate, asDriver, getEarnings);
 router.get('/referral', authenticate, asDriver, getReferral);
@@ -77,6 +81,8 @@ router.post('/support-cases', authenticate, asDriver, postSupportCase);
 router.get('/trip-history', authenticate, asDriver, getTripHistory);
 router.get('/vehicle-documents', authenticate, asDriver, getVehicleDocuments);
 router.post('/vehicle-documents/confirm', authenticate, asDriver, postConfirmDocument);
+router.get('/vehicle-change-requests', authenticate, asDriver, vehicleChange.getVehicleChangeRequests);
+router.post('/vehicle-change-requests', authenticate, asDriver, vehicleChange.postVehicleChangeRequest);
 
 // Elite Courier driver lifecycle (legacy elite-send paths retained)
 router.get('/elite-courier/offers', authenticate, asDriver, eliteSend.listEliteSendOffers);
@@ -171,7 +177,30 @@ router.get('/admin/announcements', authenticate, portalAdmin, adminListAnnouncem
 router.post('/admin/announcements', authenticate, portalAdmin, adminCreateAnnouncement);
 router.post('/admin/referral-rules', authenticate, portalAdmin, adminUpsertReferralRule);
 router.get('/admin/document-reviews', authenticate, portalAdmin, adminListDocumentReviews);
-router.post('/admin/document-reviews/:driverUid', authenticate, portalAdmin, adminPostDocumentReview);
+router.post(
+  '/admin/document-reviews/:driverUid',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER']),
+  adminPostDocumentReview
+);
+router.patch(
+  '/admin/drivers/:driverUid/dispatch-eligibility',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']),
+  adminPatchDriverDispatchEligibility
+);
 router.post('/admin/referral-rewards/mark', authenticate, portalAdmin, adminMarkReferralRewarded);
+router.get(
+  '/admin/vehicle-change-requests',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']),
+  vehicleChange.adminGetVehicleChangeRequests
+);
+router.post(
+  '/admin/vehicle-change-requests/:requestId/decide',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']),
+  vehicleChange.adminPostVehicleChangeDecision
+);
 
 export default router;

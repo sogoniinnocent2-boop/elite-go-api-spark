@@ -645,42 +645,119 @@ export async function confirmDriverDocumentUpload(params: {
   };
 }
 
+export const DRIVER_REVIEW_DOCUMENT_TYPES = ['IDENTITY', 'LICENCE', 'PRDP', 'VEHICLE', 'ALL'] as const;
+export const DRIVER_REVIEW_DECISIONS = ['APPROVED', 'REJECTED'] as const;
+export type DriverReviewDocumentType = (typeof DRIVER_REVIEW_DOCUMENT_TYPES)[number];
+export type DriverReviewDecision = (typeof DRIVER_REVIEW_DECISIONS)[number];
+const REVIEW_HISTORY_LIMIT = 50;
+const REVIEWED_DOCUMENT_KEYS = ['identity', 'licence', 'prdp', 'vehicle'] as const;
+
+/** Throws with a 'FAILED_PRECONDITION: ' / 'INVALID_ARGUMENT: ' prefix so callers can map the status. */
 export async function adminReviewDriverDocument(params: {
   adminUid: string;
   driverUid: string;
-  documentType: 'LICENCE' | 'PRDP' | 'VEHICLE' | 'ALL';
-  decision: 'APPROVED' | 'REJECTED';
+  documentType: DriverReviewDocumentType | string;
+  decision: DriverReviewDecision | string;
   notes?: string;
 }): Promise<{ documentReview: any; verificationStatus: string; message: string }> {
+  const documentType = String(params.documentType ?? '').toUpperCase() as DriverReviewDocumentType;
+  const decision = String(params.decision ?? '').toUpperCase() as DriverReviewDecision;
+  if (!DRIVER_REVIEW_DOCUMENT_TYPES.includes(documentType)) {
+    throw new Error('INVALID_ARGUMENT: documentType must be IDENTITY, LICENCE, PRDP, VEHICLE or ALL.');
+  }
+  if (!DRIVER_REVIEW_DECISIONS.includes(decision)) {
+    throw new Error('INVALID_ARGUMENT: decision must be APPROVED or REJECTED.');
+  }
+  const reason = String(params.notes ?? '').trim().slice(0, 500);
+  if (decision === 'REJECTED' && reason.length < 5) {
+    throw new Error('INVALID_ARGUMENT: A rejection reason of at least 5 characters is required.');
+  }
+
   const userRef = db.collection('users').doc(params.driverUid);
   const snap = await userRef.get();
-  if (!snap.exists || snap.data()?.role !== 'DRIVER') throw new Error('Driver not found');
+  if (!snap.exists || snap.data()?.role !== 'DRIVER') throw new Error('NOT_FOUND: Driver not found');
   const user = snap.data()!;
-  const review = { ...(user.documentReview ?? {}) };
-  const types =
-    params.documentType === 'ALL' ? (['licence', 'prdp', 'vehicle'] as const) : ([params.documentType.toLowerCase()] as const);
+  const now = Date.now();
 
-  for (const key of types) {
+  const keys: Array<(typeof REVIEWED_DOCUMENT_KEYS)[number]> =
+    documentType === 'ALL' ? ['licence', 'prdp', 'vehicle'] : [documentType.toLowerCase() as any];
+
+  if (decision === 'APPROVED') {
+    if (keys.includes('vehicle')) {
+      const { vehicleYearBlocksOnline } = await import('./vehiclePolicy');
+      const block = vehicleYearBlocksOnline(user.vehicleInfo);
+      if (block) throw new Error(`FAILED_PRECONDITION: ${block}`);
+    }
+    if (keys.includes('identity')) {
+      const identitySnap = await db.collection('identity_private').doc(params.driverUid).get();
+      if (!identitySnap.exists) {
+        throw new Error('FAILED_PRECONDITION: No restricted identity record exists for this driver. It cannot be approved.');
+      }
+      const record = identitySnap.data() ?? {};
+      const { todayJohannesburg } = await import('../validation/identity');
+      const expiry = String(record.expiryDate ?? '');
+      if (record.documentType === 'PASSPORT' && /^\d{4}-\d{2}-\d{2}$/.test(expiry) && expiry < todayJohannesburg(now)) {
+        throw new Error('FAILED_PRECONDITION: The passport on record has expired. It cannot be approved.');
+      }
+    }
+  }
+
+  const review: Record<string, any> = { ...(user.documentReview ?? {}) };
+  const status = decision === 'APPROVED' ? 'APPROVED' : 'REJECTED';
+  for (const key of keys) {
     review[key] = {
       ...(review[key] ?? {}),
-      status: params.decision === 'APPROVED' ? 'APPROVED' : 'REJECTED',
-      reviewedAt: Date.now(),
+      status,
+      reviewedAt: now,
       reviewedByUid: params.adminUid,
-      notes: (params.notes ?? '').slice(0, 500),
+      notes: reason,
+      rejectionReason: decision === 'REJECTED' ? reason : null,
     };
   }
-  review.overallStatus = params.decision === 'APPROVED' ? 'DOCS_APPROVED' : 'DOCS_REJECTED';
-  review.updatedAt = Date.now();
+  const history = Array.isArray(review.history) ? review.history : [];
+  review.history = [
+    ...history,
+    ...keys.map((key) => ({
+      documentType: key.toUpperCase(),
+      decision,
+      reason: reason || null,
+      reviewedByUid: params.adminUid,
+      reviewedAt: now,
+    })),
+  ].slice(-REVIEW_HISTORY_LIMIT);
 
-  // NEVER flip verificationStatus solely because docs were approved
-  await userRef.set({ documentReview: review }, { merge: true });
+  const statuses = REVIEWED_DOCUMENT_KEYS.map((key) => String(review[key]?.status ?? ''));
+  review.overallStatus = statuses.includes('REJECTED')
+    ? 'DOCS_REJECTED'
+    : statuses.every((s) => s === 'APPROVED')
+      ? 'DOCS_APPROVED'
+      : 'PENDING_REVIEW';
+  review.updatedAt = now;
+
+  // NEVER flip verificationStatus solely because docs were approved.
+  const update: Record<string, any> = { documentReview: review };
+  const licenceSync: Record<string, string> = {};
+  if (keys.includes('licence')) licenceSync.licenceReviewStatus = status;
+  if (keys.includes('prdp')) licenceSync.prdpReviewStatus = status;
+  if (Object.keys(licenceSync).length) update.licenceInfo = licenceSync;
+  if (keys.includes('vehicle') && user.vehicleInfo) update.vehicleInfo = { vehicleApprovalStatus: status };
+  if (keys.includes('identity')) update.identityVerificationStatus = status;
+  await userRef.set(update, { merge: true });
+
+  if (keys.includes('identity')) {
+    await db.collection('identity_private').doc(params.driverUid).set(
+      { verificationStatus: status, reviewedAt: now, reviewedByUid: params.adminUid },
+      { merge: true }
+    );
+  }
+
   await db.collection('admin_audit_logs').add({
     action: 'DRIVER_DOCUMENT_REVIEW',
     adminUid: params.adminUid,
     driverUid: params.driverUid,
-    documentType: params.documentType,
-    decision: params.decision,
-    notes: params.notes ?? null,
+    documentType,
+    decision,
+    notes: reason || null,
     timestamp: FieldValue.serverTimestamp(),
   });
 

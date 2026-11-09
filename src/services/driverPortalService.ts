@@ -274,6 +274,7 @@ export async function getMatchedOffers(driverUid: string): Promise<{
   offers: MatchedOffer[];
   preferences: DriverWorkPreferences;
   matchingNote: string;
+  onlineEligibility?: import('./driverOnlineEligibility').OnlineEligibility;
 }> {
   // Best-effort: promote due scheduled rides into the matching pool.
   try {
@@ -294,6 +295,17 @@ export async function getMatchedOffers(driverUid: string): Promise<{
       offers: [],
       preferences: await getDriverPreferences(driverUid),
       matchingNote: 'You are offline. Go online to receive matching trip offers.',
+    };
+  }
+  const { checkEliteDriverOnlineEligibility, forceOfflineIfIneligible } = await import('./driverOnlineEligibility');
+  const eligibility = await checkEliteDriverOnlineEligibility(driverUid, user);
+  if (!eligibility.eligible) {
+    await forceOfflineIfIneligible(driverUid, eligibility, user);
+    return {
+      offers: [],
+      preferences: await getDriverPreferences(driverUid),
+      matchingNote: `You were taken offline: ${eligibility.reasons[0]?.message ?? 'a requirement is not met.'}`,
+      onlineEligibility: eligibility,
     };
   }
 
@@ -435,18 +447,10 @@ export async function getMatchedOffers(driverUid: string): Promise<{
     });
   }
 
-  // Female Only: only drivers who explicitly opted in via femaleOnlyEligible.
-  // Do not infer gender from name/profile — privacy-preserving eligibility flag only.
-  const femaleEligible = user.femaleOnlyEligible === true;
-  const filteredOffers = offers.filter((o) => {
-    const cat = (o.rideCategory || '').toLowerCase();
-    if (cat === 'female_only' && !femaleEligible) return false;
-    if (cat === 'xl' || cat === 'van') {
-      const seats = Number((user as { vehicleSeatCapacity?: unknown }).vehicleSeatCapacity);
-      if (Number.isFinite(seats) && seats > 0 && seats < 7) return false;
-    }
-    return true;
-  });
+  // Female Only / XL: same fail-closed rule as notifications and accept.
+  // Gender is never inferred — femaleOnlyEligible is an admin-set flag.
+  const { isCategoryEligible } = await import('./dispatchEligibility');
+  const filteredOffers = offers.filter((o) => isCategoryEligible(user, o.rideCategory));
   offers.length = 0;
   offers.push(...filteredOffers);
 

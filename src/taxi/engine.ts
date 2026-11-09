@@ -24,6 +24,15 @@ import {
   subscriptionQuote,
   LOCATION_FRESH_MS,
 } from './domain';
+import {
+  IdentityInput,
+  IdentityPurpose,
+  ValidIdentity,
+  todayJohannesburg,
+  validateIdentity,
+} from '../validation/identity';
+import { newPasswordProblem } from '../validation/password';
+import { IDENTITY_COLLECTION, IdentityStore, buildPrivateRecord } from '../services/identityService';
 
 export const COL = {
   config: 'taxi_commercial_config',
@@ -193,39 +202,83 @@ function clip(value: unknown, max: number) {
   return String(value || '').trim().slice(0, max);
 }
 
-/**
- * Identity for a taxi operator: South African ID or passport. Passport letters are
- * kept and never squeezed into the 13-digit ID field. Expired passports are refused.
- */
-export function operatorIdentity(body: Record<string, any>, today = new Date().toISOString().slice(0, 10)) {
+function taxiIdentityStore(db: TaxiDb): IdentityStore {
+  return {
+    get: (key) => db.get(IDENTITY_COLLECTION, key),
+    set: (key, data) => db.set(IDENTITY_COLLECTION, key, data),
+  };
+}
+
+function maskedTaxiNumber(value: unknown): string {
+  const raw = String(value || '');
+  if (!raw) return '';
+  return raw.startsWith('••••') ? raw : `••••${raw.replace(/[^A-Za-z0-9]/g, '').slice(-4)}`;
+}
+
+/** Masks identity numbers on any taxi record, including legacy rows that still hold full values. */
+function maskTaxiIdentity<T extends Record<string, any>>(row: T): T {
+  const copy: Record<string, any> = { ...row };
+  if (copy.saIdNumber) copy.saIdNumber = maskedTaxiNumber(copy.saIdNumber);
+  if (copy.passportNumber) copy.passportNumber = maskedTaxiNumber(copy.passportNumber);
+  return copy as T;
+}
+
+function identityInputFromBody(body: Record<string, any>): IdentityInput {
   const isPassport = String(body.identityDocumentType || '').toUpperCase() === 'PASSPORT';
-  if (!isPassport) {
-    return {
-      identityDocumentType: 'SA_ID',
-      saIdNumber: body.saIdNumber ? clip(body.saIdNumber, 13) : '',
-      passportNumber: '',
-      passportIssueCountry: '',
-      nationality: '',
-      passportExpiry: '',
-    };
+  return isPassport
+    ? {
+        documentType: 'PASSPORT',
+        number: body.passportNumber,
+        issuingCountryIso2: body.passportIssueCountry,
+        nationalityIso2: body.nationality,
+        expiryDate: body.passportExpiry,
+        dateOfBirth: body.dateOfBirth,
+      }
+    : { documentType: 'SA_ID', number: body.saIdNumber };
+}
+
+function hasIdentityNumber(body: Record<string, any>): boolean {
+  return Boolean(String(body.saIdNumber || body.passportNumber || '').trim());
+}
+
+/**
+ * Identity for a taxi journey: South African ID (13 digits, date, citizenship digit,
+ * check digit) or passport (letters kept, issuing country, nationality, unexpired).
+ * Returns masked record fields plus the validated identity for restricted storage.
+ */
+export function operatorIdentity(
+  body: Record<string, any>,
+  today = todayJohannesburg(),
+  purpose: IdentityPurpose = 'TAXI_DRIVER'
+) {
+  const result = validateIdentity(identityInputFromBody(body), purpose, today);
+  if (!result.ok) {
+    const code = Object.values(result.fieldErrors)[0] || 'IDENTITY_INVALID';
+    throw new TaxiError(400, code, result.message);
   }
-  const passportNumber = String(body.passportNumber || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 15);
-  if (passportNumber.length < 6) {
-    throw new TaxiError(400, 'BAD_PASSPORT', 'Enter a valid passport number (6 to 15 letters or digits).');
-  }
-  const passportExpiry = clip(body.passportExpiry, 10);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(passportExpiry)) {
-    throw new TaxiError(400, 'BAD_PASSPORT_EXPIRY', 'Enter the passport expiry date as YYYY-MM-DD.');
-  }
-  if (passportExpiry < today) {
-    throw new TaxiError(400, 'PASSPORT_EXPIRED', 'This passport has expired. Use a valid passport.');
-  }
-  const passportIssueCountry = clip(body.passportIssueCountry, 2).toUpperCase();
-  const nationality = clip(body.nationality, 2).toUpperCase();
-  if (!passportIssueCountry || !nationality) {
-    throw new TaxiError(400, 'MISSING_FIELD', 'Passport issuing country and nationality are required.');
-  }
-  return { identityDocumentType: 'PASSPORT', saIdNumber: '', passportNumber, passportIssueCountry, nationality, passportExpiry };
+  const identity = result.identity;
+  const isPassport = identity.documentType === 'PASSPORT';
+  return {
+    identityDocumentType: identity.documentType,
+    saIdNumber: isPassport ? '' : maskedTaxiNumber(identity.number),
+    passportNumber: isPassport ? maskedTaxiNumber(identity.number) : '',
+    passportIssueCountry: isPassport ? identity.issuingCountryIso2 : '',
+    nationality: identity.nationalityIso2,
+    passportExpiry: identity.expiryDate,
+    idNumberLast4: identity.numberLast4,
+    identity,
+  };
+}
+
+async function storeTaxiIdentity(
+  db: TaxiDb,
+  key: string,
+  identity: ValidIdentity,
+  meta: { subjectUid?: string | null; applicationId?: string | null; source: string }
+) {
+  const store = taxiIdentityStore(db);
+  const existing = await store.get(key);
+  await store.set(key, buildPrivateRecord(identity, { ...meta, createdAt: existing?.createdAt }));
 }
 
 function saMobile(value: unknown) {
@@ -289,13 +342,38 @@ export async function registerOperator(db: TaxiDb, uid: string, body: Record<str
   }
   const experienceIn = body.experience && typeof body.experience === 'object' ? body.experience : {};
   const keepActive = existing?.accountStatus === 'ACTIVE';
-  const identity = operatorIdentity(body);
+  let identityFields: Record<string, any>;
+  if (hasIdentityNumber(body) || !existing?.identityRef) {
+    if (!hasIdentityNumber(body)) {
+      throw new TaxiError(400, 'IDENTITY_REQUIRED', 'Enter a South African ID number or passport details.');
+    }
+    const { identity, ...masked } = operatorIdentity(body, undefined, accountKind === 'FLEET_OWNER' ? 'FLEET_OWNER' : 'TAXI_DRIVER');
+    const current = existing?.identityRef ? await taxiIdentityStore(db).get(existing.identityRef) : null;
+    const changed = !current || current.documentType !== identity.documentType || current.number !== identity.number;
+    if (changed && existing?.documents?.identity === 'VERIFIED') {
+      throw new TaxiError(409, 'IDENTITY_LOCKED', 'This identity document is already verified. Contact Elite Go support to change it.');
+    }
+    await storeTaxiIdentity(db, uid, identity, { subjectUid: uid, source: accountKind });
+    identityFields = { ...masked, identityRef: uid };
+  } else {
+    identityFields = {
+      identityDocumentType: existing.identityDocumentType,
+      saIdNumber: maskedTaxiNumber(existing.saIdNumber),
+      passportNumber: maskedTaxiNumber(existing.passportNumber),
+      passportIssueCountry: existing.passportIssueCountry || '',
+      nationality: existing.nationality || '',
+      passportExpiry: existing.passportExpiry || '',
+      idNumberLast4: existing.idNumberLast4 || '',
+      identityRef: existing.identityRef,
+    };
+  }
+  const identity = identityFields;
   const operator = {
     operatorId: uid,
     uid,
     accountKind,
     fullName: clip(body.fullName, 120),
-    ...identity,
+    ...identityFields,
     dateOfBirth: clip(body.dateOfBirth, 10),
     phone: saMobile(body.phone),
     languages: languageList(body),
@@ -380,10 +458,7 @@ export async function myOperator(db: TaxiDb, uid: string) {
 }
 
 export function publicOperator(operator: Record<string, any>) {
-  const copy = { ...operator };
-  if (copy.saIdNumber) copy.saIdNumber = `••••${String(copy.saIdNumber).slice(-4)}`;
-  if (copy.passportNumber) copy.passportNumber = `••••${String(copy.passportNumber).slice(-4)}`;
-  return copy;
+  return maskTaxiIdentity(operator);
 }
 
 export async function registerFleet(db: TaxiDb, uid: string, body: Record<string, any>) {
@@ -460,7 +535,7 @@ export async function fleetDashboard(db: TaxiDb, uid: string) {
       pendingVehicles: vehicles.filter((row) => row.operatingStatus !== 'FRESH_CERTIFIED').length,
       activeAssignments: assignments.filter((row) => row.status === 'ACTIVE').length,
     },
-    sponsoredDrivers: (await db.list(COL.sponsoredDrivers)).map((row) => row.data).filter((row) => row.fleetId === fleet.fleetId),
+    sponsoredDrivers: (await db.list(COL.sponsoredDrivers)).map((row) => row.data).filter((row) => row.fleetId === fleet.fleetId).map(maskTaxiIdentity),
     invitations: (await db.list(COL.invitations)).map((row) => row.data).filter((row) => row.fleetId === fleet.fleetId),
     subscription: await billingFor(db, uid),
     note: 'This desk shows only the signed-in fleet. Another fleet cannot read it. Vehicle approval is separate from the fleet application.',
@@ -597,7 +672,10 @@ export async function reviewOperator(
     operator.servicesApproved = body.servicesApproved.filter((item: string) => TAXI_SERVICES.includes(item));
   }
   const docs = operator.documents || {};
-  const verified = ['drivingLicence', 'prdp', 'operatingLicence'].every((k) => docs[k] === 'VERIFIED');
+  const requiredDocs = operator.accountKind === 'FLEET_OWNER'
+    ? ['drivingLicence', 'prdp', 'operatingLicence']
+    : ['identity', 'drivingLicence', 'prdp', 'operatingLicence'];
+  const verified = requiredDocs.every((k) => docs[k] === 'VERIFIED');
   operator.accountStatus = verified ? 'APPROVED_PENDING_PAYMENT' : 'UNDER_REVIEW';
   operator.applicationStatus = verified ? 'APPROVED' : 'UNDER_REVIEW';
   operator.activationBlockedReason = verified
@@ -1450,6 +1528,16 @@ export async function explainOnlineEligibility(db: TaxiDb, uid: string) {
   if (!approvedAccount) {
     return { allowed: false, code: 'NOT_APPROVED', reason: operator.activationBlockedReason || 'This driver application is not approved yet.', nextStep: 'VERIFICATION' };
   }
+  const today = todayJohannesburg();
+  if (operator.identityDocumentType === 'PASSPORT' && operator.passportExpiry && operator.passportExpiry < today) {
+    return { allowed: false, code: 'IDENTITY_DOCUMENT_EXPIRED', reason: 'Your passport has expired. Upload a valid passport for review before going online.', nextStep: 'VERIFICATION' };
+  }
+  if (operator.licenceExpiry && operator.licenceExpiry < today) {
+    return { allowed: false, code: 'LICENCE_EXPIRED', reason: 'Your driving licence has expired. Submit the renewed licence for review.', nextStep: 'VERIFICATION' };
+  }
+  if (operator.prdpExpiry && operator.prdpExpiry < today) {
+    return { allowed: false, code: 'PRDP_EXPIRED', reason: 'Your PrDP has expired. Submit the renewed PrDP for review.', nextStep: 'VERIFICATION' };
+  }
   if (subscriptionStatus !== 'ACTIVE' && subscriptionStatus !== 'COVERED_BY_FLEET' && subscriptionStatus !== 'SANDBOX_RECORDED') {
     return {
       allowed: false,
@@ -1724,9 +1812,39 @@ async function requireVerifiedFleet(db: TaxiDb, ownerUid: string) {
 }
 
 function publicDriverApplication(row: Record<string, any>) {
-  const copy = { ...row };
-  if (copy.saIdNumber) copy.saIdNumber = `••••${String(copy.saIdNumber).slice(-4)}`;
-  return copy;
+  return maskTaxiIdentity(row);
+}
+
+function applicationIdentityKey(applicationId: string) {
+  return `app_${applicationId}`;
+}
+
+/** Moves a fleet application's restricted identity record to the activated driver uid. */
+async function moveApplicationIdentity(db: TaxiDb, application: Record<string, any>, uid: string) {
+  const store = taxiIdentityStore(db);
+  const fromKey = application.identityRef;
+  if (!fromKey || fromKey === uid) return application.identityRef || null;
+  const record = await store.get(fromKey);
+  if (!record || !record.number) return fromKey;
+  const existing = await store.get(uid);
+  if (!existing) {
+    await store.set(uid, { ...record, subjectUid: uid, movedFrom: fromKey, updatedAt: now() });
+  }
+  const copied = existing ?? (await store.get(uid));
+  if (!copied || copied.number !== record.number) {
+    // Keep the application record intact if the copy cannot be confirmed.
+    return fromKey;
+  }
+  await store.set(fromKey, {
+    documentType: record.documentType,
+    numberLast4: record.numberLast4,
+    numberMasked: record.numberMasked,
+    movedTo: uid,
+    applicationId: application.applicationId,
+    updatedAt: now(),
+    createdAt: record.createdAt,
+  });
+  return uid;
 }
 
 async function issueDriverInvitation(db: TaxiDb, ownerUid: string, fleet: Record<string, any>, application: Record<string, any>) {
@@ -1787,8 +1905,9 @@ export async function activateFleetDriver(db: TaxiDb, body: Record<string, any>)
   const password = String(body.password || '');
   const email = String(body.email || '').trim().toLowerCase();
   if (token.length < 20) throw new TaxiError(400, 'BAD_TOKEN', 'The activation link is not valid.');
-  if (password.length < 8 || password.toLowerCase() === email) {
-    throw new TaxiError(400, 'WEAK_PASSWORD', 'Choose a password of at least 8 characters. It is not stored in the invitation.');
+  const passwordProblem = newPasswordProblem(password, email);
+  if (passwordProblem) {
+    throw new TaxiError(400, 'WEAK_PASSWORD', `${passwordProblem} It is not stored in the invitation.`);
   }
   const tokenHash = hash(token);
   const invitation = (await db.list(COL.invitations)).map((row) => row.data).find((row) => row.tokenHash === tokenHash);
@@ -1815,6 +1934,7 @@ export async function activateFleetDriver(db: TaxiDb, body: Record<string, any>)
     }
     throw new TaxiError(503, 'AUTH_UNAVAILABLE', 'The driver sign-in could not be created.');
   }
+  const identityRef = await moveApplicationIdentity(db, application, user.uid);
   const operator = {
     operatorId: user.uid,
     uid: user.uid,
@@ -1822,7 +1942,14 @@ export async function activateFleetDriver(db: TaxiDb, body: Record<string, any>)
     fullName: application.fullName,
     phone: application.phone,
     email,
-    saIdNumber: application.saIdNumber,
+    identityDocumentType: application.identityDocumentType || 'SA_ID',
+    saIdNumber: maskedTaxiNumber(application.saIdNumber),
+    passportNumber: maskedTaxiNumber(application.passportNumber),
+    passportIssueCountry: application.passportIssueCountry || '',
+    nationality: application.nationality || '',
+    passportExpiry: application.passportExpiry || '',
+    idNumberLast4: application.idNumberLast4 || '',
+    identityRef,
     dateOfBirth: application.dateOfBirth,
     residentialAddress: application.residentialAddress,
     emergencyContact: application.emergencyContactName,
@@ -1854,6 +1981,7 @@ export async function activateFleetDriver(db: TaxiDb, body: Record<string, any>)
   invitation.tokenHash = null;
   await db.set(COL.invitations, invitation.invitationId, invitation);
   application.linkedDriverUid = user.uid;
+  application.identityRef = identityRef;
   application.accountState = 'REGISTRATION_REQUIRED';
   application.updatedAt = now();
   await db.set(COL.sponsoredDrivers, application.applicationId, application);
@@ -1874,7 +2002,7 @@ export async function activateFleetDriver(db: TaxiDb, body: Record<string, any>)
 export async function registerFleetDriver(db: TaxiDb, ownerUid: string, body: Record<string, any>): Promise<Record<string, any>> {
   const { fleet } = await requireVerifiedFleet(db, ownerUid);
   const required = [
-    'fullName', 'phone', 'email', 'saIdNumber', 'dateOfBirth', 'residentialAddress',
+    'fullName', 'phone', 'email', 'dateOfBirth', 'residentialAddress',
     'emergencyContactName', 'emergencyContactPhone', 'emergencyRelationship',
     'yearsDriving', 'taxiExperience', 'townsAndRoutes', 'licenceNumber', 'licenceCode', 'licenceExpiry',
     'prdpNumber', 'prdpCategory', 'prdpExpiry', 'employmentStart',
@@ -1891,8 +2019,15 @@ export async function registerFleetDriver(db: TaxiDb, ownerUid: string, body: Re
   if (body.ownerConsent !== true) {
     throw new TaxiError(400, 'CONSENT_REQUIRED', 'The fleet owner must confirm this registration. The owner cannot approve the driver.');
   }
+  if (!hasIdentityNumber(body)) {
+    throw new TaxiError(400, 'IDENTITY_REQUIRED', 'Enter the driver South African ID number or passport details.');
+  }
+  const { identity, ...maskedIdentity } = operatorIdentity(body, undefined, 'FLEET_DRIVER');
+  if (identity.documentType === 'SA_ID' && identity.dateOfBirth !== String(body.dateOfBirth)) {
+    throw new TaxiError(400, 'DOB_MISMATCH', 'The date of birth does not match the South African ID number.');
+  }
   const phone = saMobile(body.phone);
-  const requestKey = String(body.clientRequestId || `${phone}:${clip(body.saIdNumber, 13)}`).slice(0, 80);
+  const requestKey = String(body.clientRequestId || `${phone}:${hash(identity.number).slice(0, 16)}`).slice(0, 80);
   const existing = (await db.list(COL.sponsoredDrivers)).map((row) => row.data).find((row) =>
     row.ownerUid === ownerUid && row.clientRequestId === requestKey && row.applicationStatus !== 'WITHDRAWN'
   );
@@ -1913,7 +2048,8 @@ export async function registerFleetDriver(db: TaxiDb, ownerUid: string, body: Re
     sponsoredByFleetId: ownerUid,
     fullName: clip(body.fullName, 120),
     surname: clip(body.surname, 80),
-    saIdNumber: clip(body.saIdNumber, 13),
+    ...maskedIdentity,
+    identityRef: applicationIdentityKey(applicationId),
     dateOfBirth: clip(body.dateOfBirth, 10),
     phone,
     email: clip(body.email, 120).toLowerCase(),
@@ -1935,6 +2071,7 @@ export async function registerFleetDriver(db: TaxiDb, ownerUid: string, body: Re
       previousOperator: clip(body.previousOperator, 160),
     },
     documents: {
+      identity: 'SUBMITTED',
       drivingLicence: body.licenceNumber ? 'SUBMITTED' : 'NOT_STARTED',
       prdp: body.prdpNumber ? 'SUBMITTED' : 'NOT_STARTED',
       operatingLicence: body.operatingLicenceNumber ? 'SUBMITTED' : 'NOT_STARTED',
@@ -1956,6 +2093,10 @@ export async function registerFleetDriver(db: TaxiDb, ownerUid: string, body: Re
     createdAt: now(),
     updatedAt: now(),
   };
+  await storeTaxiIdentity(db, applicationIdentityKey(applicationId), identity, {
+    applicationId,
+    source: 'FLEET_DRIVER_APPLICATION',
+  });
   await db.set(COL.sponsoredDrivers, applicationId, record);
   const invitation = await issueDriverInvitation(db, ownerUid, fleet, record);
   await audit(db, ownerUid, 'FLEET_DRIVER_REGISTERED', { applicationId, fleetId: fleet.fleetId, invitationId: invitation.invitationId });
@@ -2024,11 +2165,53 @@ export async function respondFleetInvitation(db: TaxiDb, driverUid: string, invi
   return invitation;
 }
 
-export async function consentFleetDriver(db: TaxiDb, driverUid: string, applicationId: string, body: Record<string, any>) {
+export interface ConsentCaller {
+  email?: string | null;
+  emailVerified?: boolean;
+}
+
+/**
+ * Only the invited driver may consent: the uid linked at activation, or — when no uid
+ * is linked yet — a caller whose verified sign-in email matches the application.
+ * A repeat by the same driver is idempotent; anyone else is refused and audited.
+ */
+export async function consentFleetDriver(
+  db: TaxiDb,
+  driverUid: string,
+  applicationId: string,
+  body: Record<string, any>,
+  caller: ConsentCaller = {}
+) {
   const application = await db.get(COL.sponsoredDrivers, applicationId);
   if (!application) throw new TaxiError(404, 'APPLICATION_NOT_FOUND', 'Driver application not found.');
   if (driverUid === application.ownerUid) {
     throw new TaxiError(403, 'OWNER_CANNOT_CONSENT', 'The fleet owner cannot consent to or approve the driver identity.');
+  }
+  const deny = async (reason: string) => {
+    await audit(db, driverUid, 'FLEET_CONSENT_DENIED', { applicationId, reason });
+    return new TaxiError(403, 'NOT_INVITED_DRIVER', 'Only the invited driver can consent to this fleet application.');
+  };
+  if (application.consent?.driverConsent === true) {
+    if (application.consent.driverUid === driverUid) {
+      const operator = await db.get(COL.operators, driverUid);
+      return {
+        application: publicDriverApplication(application),
+        operator: operator ? publicOperator(operator) : null,
+        replayed: true,
+      };
+    }
+    throw await deny('CONSENT_ALREADY_RECORDED');
+  }
+  if (application.linkedDriverUid) {
+    if (application.linkedDriverUid !== driverUid) throw await deny('LINKED_TO_OTHER_UID');
+  } else {
+    const email = String(caller.email || '').trim().toLowerCase();
+    if (caller.emailVerified !== true || !email || email !== String(application.email || '').toLowerCase()) {
+      throw await deny('EMAIL_NOT_VERIFIED_OR_MISMATCH');
+    }
+  }
+  if (application.applicationStatus !== 'AWAITING_DRIVER_CONSENT') {
+    throw new TaxiError(409, 'CONSENT_NOT_OPEN', 'This application is not waiting for driver consent.');
   }
   if (body.declarationAccepted !== true) throw new TaxiError(400, 'CONSENT_REQUIRED', 'The driver must accept the declaration.');
   const existing = await db.get(COL.operators, driverUid);
@@ -2053,11 +2236,18 @@ export async function consentFleetDriver(db: TaxiDb, driverUid: string, applicat
     fullName: application.fullName,
     phone: application.phone,
     email: application.email,
-    saIdNumber: application.saIdNumber,
+    identityDocumentType: existing?.identityRef ? existing.identityDocumentType : application.identityDocumentType || 'SA_ID',
+    saIdNumber: maskedTaxiNumber(existing?.identityRef ? existing.saIdNumber : application.saIdNumber),
+    passportNumber: maskedTaxiNumber(existing?.identityRef ? existing.passportNumber : application.passportNumber),
+    passportIssueCountry: existing?.identityRef ? existing.passportIssueCountry || '' : application.passportIssueCountry || '',
+    nationality: existing?.identityRef ? existing.nationality || '' : application.nationality || '',
+    passportExpiry: existing?.identityRef ? existing.passportExpiry || '' : application.passportExpiry || '',
+    identityRef: existing?.identityRef || application.identityRef || null,
     residentialAddress: application.residentialAddress,
     emergencyContact: application.emergencyContact,
     licenceNumber: application.licenceNumber,
     licenceCode: application.licenceCode,
+    licenceExpiry: application.licenceExpiry,
     prdpNumber: application.prdpNumber,
     prdpCategory: application.prdpCategory,
     prdpExpiry: application.prdpExpiry,

@@ -62,7 +62,17 @@ describe('Elite Taxi registration', () => {
     expect(saved.passportNumber).toBe('••••4567');
     expect(saved.passportIssueCountry).toBe('ZW');
     const stored = await db.get('taxi_operators', 'op-pp');
-    expect(stored?.passportNumber).toBe('ZN1234567');
+    expect(stored?.passportNumber).toBe('••••4567');
+    expect(stored?.identityRef).toBe('op-pp');
+    expect(JSON.stringify(stored)).not.toContain('ZN1234567');
+    const restricted = await db.get('identity_private', 'op-pp');
+    expect(restricted).toMatchObject({
+      documentType: 'PASSPORT',
+      number: 'ZN1234567',
+      issuingCountryIso2: 'ZW',
+      nationalityIso2: 'ZW',
+      expiryDate: '2099-01-31',
+    });
 
     expect(() => taxi.operatorIdentity({
       identityDocumentType: 'PASSPORT',
@@ -88,6 +98,7 @@ describe('Elite Taxi registration', () => {
       businessName: 'Naidoo Taxi CC',
       phone: '0730000000',
       email: 'fleet@example.com',
+      saIdNumber: '8505055002083',
       servicesRequested: ['LOCAL', 'LONG_DISTANCE', 'WORK'],
       fleetSize: 4,
     });
@@ -104,6 +115,55 @@ describe('Elite Taxi registration', () => {
     const workspace = await passenger.myWorkspace(db, 'fleet-1');
     expect(workspace.operator?.accountStatus).toBe('UNDER_REVIEW');
     expect(workspace.vehicles).toHaveLength(1);
-    expect(JSON.stringify(workspace)).not.toMatch(/800101/);
+    expect(JSON.stringify(workspace)).not.toMatch(/850505/);
+  });
+
+  it('requires identity from every registration journey, including fleet owners', async () => {
+    const db = createMemoryDb();
+    await expect(
+      taxi.registerOperator(db, 'fleet-noid', {
+        accountKind: 'FLEET_OWNER',
+        fullName: 'No Identity',
+        businessName: 'Nobody CC',
+        phone: '0730000009',
+        email: 'noid@example.com',
+        servicesRequested: ['LOCAL'],
+      })
+    ).rejects.toMatchObject({ code: 'IDENTITY_REQUIRED' });
+    await expect(
+      taxi.registerOperator(db, 'op-badid', {
+        accountKind: 'INDEPENDENT_DRIVER',
+        fullName: 'Bad Checksum',
+        phone: '0720000009',
+        email: 'bad@example.com',
+        saIdNumber: '8001015009088',
+        servicesRequested: ['LOCAL'],
+      })
+    ).rejects.toMatchObject({ code: 'SA_ID_CHECKSUM' });
+  });
+
+  it('locks a verified identity against silent replacement', async () => {
+    const db = createMemoryDb();
+    await taxi.registerOperator(db, 'op-lock', {
+      accountKind: 'INDEPENDENT_DRIVER',
+      fullName: 'Locked Person',
+      phone: '0720000010',
+      email: 'lock@example.com',
+      saIdNumber: '8001015009087',
+      servicesRequested: ['LOCAL'],
+    });
+    const row = await db.get('taxi_operators', 'op-lock');
+    await db.set('taxi_operators', 'op-lock', { ...row, documents: { ...(row?.documents ?? {}), identity: 'VERIFIED' } });
+    await expect(
+      taxi.registerOperator(db, 'op-lock', {
+        accountKind: 'INDEPENDENT_DRIVER',
+        fullName: 'Locked Person',
+        phone: '0720000010',
+        email: 'lock@example.com',
+        saIdNumber: '9002025001089',
+        servicesRequested: ['LOCAL'],
+      })
+    ).rejects.toMatchObject({ code: 'IDENTITY_LOCKED' });
+    expect((await db.get('identity_private', 'op-lock'))?.number).toBe('8001015009087');
   });
 });

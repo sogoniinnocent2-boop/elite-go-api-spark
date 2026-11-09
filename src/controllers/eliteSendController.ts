@@ -16,7 +16,11 @@ function mapError(error: any, res: Response) {
             : msg.startsWith('FAILED_PRECONDITION')
               ? 409
               : 500;
-  res.status(status).json({ error: msg });
+  res.status(status).json({
+    error: msg,
+    ...(typeof error?.code === 'string' ? { code: error.code } : {}),
+    ...(Array.isArray(error?.reasons) ? { reasons: error.reasons } : {}),
+  });
 }
 
 export async function createEliteSend(req: AuthenticatedRequest, res: Response) {

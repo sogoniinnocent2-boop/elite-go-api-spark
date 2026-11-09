@@ -455,7 +455,7 @@ export async function cancelEliteSend(deliveryId: string, passengerUid: string, 
   return getEliteSendForActor(deliveryId, passengerUid, 'PASSENGER');
 }
 
-async function assertApprovedOnlineDriver(uid: string) {
+async function assertApprovedOnlineDriver(uid: string, requireEligibility = true) {
   const userSnap = await db.collection('users').doc(uid).get();
   if (!userSnap.exists) throw Object.assign(new Error('NOT_FOUND: Driver not found.'), { status: 404 });
   const user = userSnap.data()!;
@@ -466,6 +466,16 @@ async function assertApprovedOnlineDriver(uid: string) {
   if (user.isOnline !== true) {
     throw Object.assign(new Error('FAILED_PRECONDITION: Driver must be online.'), { status: 409 });
   }
+  if (!requireEligibility) return user;
+  const { checkEliteDriverOnlineEligibility, forceOfflineIfIneligible } = await import('./driverOnlineEligibility');
+  const eligibility = await checkEliteDriverOnlineEligibility(uid, user);
+  if (!eligibility.eligible) {
+    await forceOfflineIfIneligible(uid, eligibility, user);
+    throw Object.assign(
+      new Error(`PERMISSION_DENIED: ${eligibility.reasons[0]?.message ?? 'Driver requirements are not met.'}`),
+      { status: 403, code: 'ONLINE_NOT_ELIGIBLE', reasons: eligibility.reasons }
+    );
+  }
   return user;
 }
 
@@ -475,7 +485,7 @@ async function listActiveDeliveryDocs(driverUid: string) {
 }
 
 export async function listDriverActiveEliteSend(driverUid: string) {
-  await assertApprovedOnlineDriver(driverUid);
+  await assertApprovedOnlineDriver(driverUid, false);
   const docs = await listActiveDeliveryDocs(driverUid);
   return {
     deliveries: docs.map((d) => publicDelivery(d.id, d.data())),
@@ -625,7 +635,7 @@ export async function acceptEliteSend(deliveryId: string, driverUid: string) {
 }
 
 export async function declineEliteSend(deliveryId: string, driverUid: string) {
-  await assertApprovedOnlineDriver(driverUid);
+  await assertApprovedOnlineDriver(driverUid, false);
   const ref = db.collection('elite_send_deliveries').doc(deliveryId);
   await db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
