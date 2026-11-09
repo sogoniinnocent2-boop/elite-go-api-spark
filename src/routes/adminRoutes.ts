@@ -1,0 +1,201 @@
+import { db } from '../config/firebase';
+import { Router, Request, Response, NextFunction } from 'express';
+import {
+  approveDriverApplication,
+  rejectDriverApplication,
+  updatePassengerStatus,
+  listAdminStaff,
+  updateSupportCaseStatus,
+  sendBroadcastNotification,
+  cleanupAccounts
+} from '../controllers/adminController';
+import {
+  listPassengerSupportCases,
+  listPassengerSosIncidents,
+  listPassengerRatings,
+  listPassengerPromotions,
+  createPassengerPromotion,
+  patchPassengerPromotion,
+  getPassengerRewardsWallet
+} from '../controllers/passengerAdminController';
+import { authenticate } from '../middleware/auth';
+import { requireRole } from '../middleware/authorization';
+import {
+  rejectDriverSchema,
+  updatePassengerStatusSchema,
+  updateSupportCaseStatusSchema,
+  broadcastNotificationSchema
+} from '../validation/schemas';
+import {
+  checkDriverApprovalGateHandler,
+  decideEliteScanHandler,
+  getEliteScanConfigHandler,
+  getEliteScanHandler,
+  listEliteScansHandler,
+  migrateLegacyEliteScanHandler,
+} from '../controllers/eliteScanController';
+import {
+  adminEliteSendOverview,
+  adminListEliteSend,
+} from '../controllers/eliteSendController';
+import {
+  adminJourneys,
+  adminBookings,
+  runMaintenance,
+} from '../controllers/driverJourneyController';
+
+const router = Router();
+
+function validateBody(schema: any) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const result = schema.safeParse(req.body);
+    if (!result.success) {
+      res.status(400).json({ error: 'Validation error', details: result.error.errors });
+      return;
+    }
+    req.body = result.data;
+    next();
+  };
+}
+
+router.post('/cleanup-accounts', authenticate, requireRole(['SUPER_ADMIN']), cleanupAccounts);
+router.post('/drivers/:driverUid/approve', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']), approveDriverApplication);
+router.post('/drivers/:driverUid/reject', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']), validateBody(rejectDriverSchema), rejectDriverApplication);
+
+router.get('/elite-scan/config', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER']), getEliteScanConfigHandler);
+router.post('/elite-scan/migrate-legacy', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']), migrateLegacyEliteScanHandler);
+router.get('/elite-scan', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER']), listEliteScansHandler);
+router.get('/elite-scan/:scanId', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER']), getEliteScanHandler);
+router.post('/elite-scan/:scanId/decide', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER']), decideEliteScanHandler);
+router.get('/drivers/:driverUid/approval-gate', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']), checkDriverApprovalGateHandler);
+router.patch('/passengers/:passengerUid/status', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER']), validateBody(updatePassengerStatusSchema), updatePassengerStatus);
+router.get('/staff', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']), listAdminStaff);
+router.patch('/support-cases/:caseId/status', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER', 'SUPPORT_AGENT']), validateBody(updateSupportCaseStatusSchema), updateSupportCaseStatus);
+router.post('/notifications/broadcast', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'MARKETING_ADMIN']), validateBody(broadcastNotificationSchema), sendBroadcastNotification);
+
+/** Passenger ops (30-feature programme) — admin list/CRUD surfaces */
+const passengerOpsRoles = [
+  'SUPER_ADMIN',
+  'OPERATIONS_ADMIN',
+  'SAFETY_OFFICER',
+  'SUPPORT_AGENT',
+  'MARKETING_ADMIN',
+] as const;
+const passengerOpsAuth = [authenticate, requireRole([...passengerOpsRoles])];
+const passengerPromoAuth = [
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'MARKETING_ADMIN']),
+];
+
+router.get('/passenger-support-cases', ...passengerOpsAuth, listPassengerSupportCases);
+router.get('/passenger-sos-incidents', ...passengerOpsAuth, listPassengerSosIncidents);
+router.get('/passenger-ratings', ...passengerOpsAuth, listPassengerRatings);
+router.get('/passenger-promotions', ...passengerOpsAuth, listPassengerPromotions);
+router.post('/passenger-promotions', ...passengerPromoAuth, createPassengerPromotion);
+router.patch('/passenger-promotions/:promoId', ...passengerPromoAuth, patchPassengerPromotion);
+router.get('/passenger-rewards/:uid', ...passengerOpsAuth, getPassengerRewardsWallet);
+
+router.get(
+  '/elite-send/overview',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SUPPORT_ADMIN', 'SUPPORT_AGENT']),
+  adminEliteSendOverview
+);
+router.get(
+  '/elite-send',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SUPPORT_ADMIN', 'SUPPORT_AGENT']),
+  adminListEliteSend
+);
+router.get(
+  '/elite-courier/overview',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SUPPORT_ADMIN', 'SUPPORT_AGENT']),
+  adminEliteSendOverview
+);
+router.get(
+  '/elite-courier',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SUPPORT_ADMIN', 'SUPPORT_AGENT']),
+  adminListEliteSend
+);
+router.get(
+  '/elite-rides/journeys',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SUPPORT_ADMIN', 'SUPPORT_AGENT']),
+  adminJourneys
+);
+router.get(
+  '/elite-rides/bookings',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SUPPORT_ADMIN', 'SUPPORT_AGENT']),
+  adminBookings
+);
+router.post(
+  '/elite-rides/maintenance',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']),
+  runMaintenance
+);
+
+async function interveneTrip(req: Request, res: Response): Promise<void> {
+  const adminUid = (req as Request & { uid?: string }).uid || '';
+  const tripId = String(req.params.tripId || '');
+  const action = String(req.body?.action || 'NOTE').toUpperCase();
+  const note = String(req.body?.note || '').slice(0, 500);
+  if (!['NOTE', 'CANCEL'].includes(action)) {
+    res.status(400).json({ error: 'action must be NOTE or CANCEL' });
+    return;
+  }
+  const ref = db.collection('trips').doc(tripId);
+  const snap = await ref.get();
+  if (!snap.exists) {
+    res.status(404).json({ error: 'Trip not found' });
+    return;
+  }
+  const data = snap.data() || {};
+  if (action === 'CANCEL') {
+    if (!['REQUESTED', 'ACCEPTED', 'ARRIVED'].includes(String(data.status))) {
+      res.status(409).json({ error: `Cannot admin-cancel status ${data.status}` });
+      return;
+    }
+    await ref.set(
+      {
+        status: 'CANCELLED',
+        cancelledByRole: 'ADMIN',
+        cancelledByUid: adminUid,
+        adminCancelNote: note,
+        cancelledAt: Date.now(),
+        updatedAt: Date.now(),
+      },
+      { merge: true }
+    );
+  }
+  await db.collection('admin_audit_logs').add({
+    action: action === 'CANCEL' ? 'TRIP_ADMIN_CANCEL' : 'TRIP_ADMIN_NOTE',
+    tripId,
+    adminUid,
+    note,
+    previousStatus: data.status || null,
+    createdAt: Date.now(),
+  });
+  res.json({
+    ok: true,
+    tripId,
+    action,
+    emergencyServicesContacted: false,
+    message:
+      action === 'CANCEL'
+        ? 'Trip cancelled by admin and audited. Emergency services were not contacted.'
+        : 'Investigation note stored. No passenger or driver state was changed.',
+  });
+}
+
+router.post(
+  '/trips/:tripId/intervention',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER']),
+  interveneTrip
+);
+
+export default router;

@@ -1,0 +1,331 @@
+/**
+ * Elite Go — Financial Controller (Stage 6)
+ * Handles wallet balance, transaction history, withdrawal requests.
+ */
+
+import { Request, Response } from 'express';
+import { getDriverBalance, getDriverTransactions } from '../services/ledgerService';
+import {
+  requestWithdrawal,
+  submitWithdrawalToProvider,
+  getWithdrawalHistory,
+  isThursdayInJohannesburg,
+  nextThursdayMidnightJoziMs,
+  EARLY_CASHOUT_FEE_CENTS,
+  reviewWithdrawal,
+  listWithdrawalsForAdmin,
+} from '../services/cashOutService';
+import { getDriverStatements, resendStatementEmail } from '../services/statementService';
+import {
+  buildReconciliationReport,
+  retryPendingFinancialEvents,
+} from '../services/financialReconciliationService';
+import { confirmElectronicSettlement } from '../services/settlementService';
+import { db } from '../config/firebase';
+import { assertActiveAdmin } from '../middleware/roles';
+
+async function assertAdmin(uid: string): Promise<boolean> {
+  return assertActiveAdmin(uid, ['SUPER_ADMIN', 'FOUNDER']);
+}
+
+// ── GET /api/v1/financial/balance ──────────────────────────────────────────────
+export async function getBalance(req: Request, res: Response): Promise<void> {
+  const driverUid = (req as any).user?.uid;
+  if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
+
+  try {
+    const wallet = await getDriverBalance(driverUid);
+    const isThursday = isThursdayInJohannesburg();
+    const nextThursday = nextThursdayMidnightJoziMs();
+    res.json({
+      ...wallet,
+      cashOutInfo: {
+        isThursdayCashOut: isThursday,
+        earlyFeeCents: isThursday ? 0 : EARLY_CASHOUT_FEE_CENTS,
+        nextFreeCashOutMs: isThursday ? null : nextThursday,
+      }
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+// ── GET /api/v1/financial/history ──────────────────────────────────────────────
+export async function getTransactionHistory(req: Request, res: Response): Promise<void> {
+  const driverUid = (req as any).user?.uid;
+  if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
+
+  const limit = Math.min(Number(req.query.limit) || 50, 100);
+  try {
+    const transactions = await getDriverTransactions(driverUid, limit);
+    res.json({ transactions });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+// ── POST /api/v1/financial/withdraw ───────────────────────────────────────────
+export async function withdrawFunds(req: Request, res: Response): Promise<void> {
+  const driverUid = (req as any).user?.uid;
+  if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
+
+  const { amountCents, idempotencyKey } = req.body as { amountCents?: number; idempotencyKey?: string };
+  if (typeof amountCents !== 'number' || !Number.isInteger(amountCents)) {
+    res.status(400).json({ error: 'amountCents must be an integer.' }); return;
+  }
+  if (typeof idempotencyKey !== 'string' || idempotencyKey.trim().length < 8) {
+    res.status(400).json({ error: 'idempotencyKey is required (min 8 characters).' }); return;
+  }
+
+  const key = idempotencyKey.trim();
+  try {
+    const withdrawal = await requestWithdrawal(driverUid, amountCents, key);
+    // Submit to provider queue — remains PROCESSING until provider confirms.
+    // Never mark PAID here without provider evidence.
+    const submitted = await submitWithdrawalToProvider(withdrawal.withdrawalId);
+    res.json({
+      withdrawal: submitted,
+      note: 'Withdrawal reserved from available (settled) balance. Marked PAID only after payment-provider confirmation.',
+    });
+  } catch (err: any) {
+    const status = err.message?.startsWith('Insufficient') ? 422 : 400;
+    res.status(status).json({ error: err.message });
+  }
+}
+
+// ── POST /api/v1/financial/statements/:id/email ───────────────────────────────
+export async function emailStatement(req: Request, res: Response): Promise<void> {
+  const driverUid = (req as any).user?.uid;
+  if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
+  const { id } = req.params;
+  try {
+    const result = await resendStatementEmail(id, driverUid);
+    res.json({
+      emailStatus: result.emailStatus,
+      evidence: result.evidence,
+      note: result.emailStatus === 'SENT' || result.emailStatus === 'ACCEPTED'
+        ? 'Provider accepted the send request.'
+        : 'Email queued or not delivered — see evidence. No paid provider is active unless configured.',
+    });
+  } catch (err: any) {
+    const msg = err.message ?? 'Email failed';
+    const status = msg === 'Forbidden.' ? 403 : msg.includes('not found') ? 404 : 400;
+    res.status(status).json({ error: msg });
+  }
+}
+
+// ── Admin: reconciliation ─────────────────────────────────────────────────────
+export async function getReconciliation(req: Request, res: Response): Promise<void> {
+  const adminUid = (req as any).user?.uid;
+  if (!adminUid || !(await assertAdmin(adminUid))) {
+    res.status(403).json({ error: 'Forbidden.' }); return;
+  }
+  try {
+    const report = await buildReconciliationReport();
+    res.json(report);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+export async function retryFinancialEvents(req: Request, res: Response): Promise<void> {
+  const adminUid = (req as any).user?.uid;
+  if (!adminUid || !(await assertAdmin(adminUid))) {
+    res.status(403).json({ error: 'Forbidden.' }); return;
+  }
+  try {
+    const result = await retryPendingFinancialEvents();
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+/** Trusted backend / admin: confirm electronic settlement with provider evidence. */
+export async function confirmSettlement(req: Request, res: Response): Promise<void> {
+  const adminUid = (req as any).user?.uid;
+  if (!adminUid || !(await assertAdmin(adminUid))) {
+    res.status(403).json({ error: 'Forbidden.' }); return;
+  }
+  const { tripId, driverUid, netReleaseCents, providerReference, providerEventId } = req.body ?? {};
+  if (!tripId || !driverUid || !providerReference || !providerEventId) {
+    res.status(400).json({ error: 'tripId, driverUid, providerReference, providerEventId required.' }); return;
+  }
+  try {
+    const event = await confirmElectronicSettlement({
+      tripId,
+      driverUid,
+      netReleaseCents: Number(netReleaseCents),
+      providerReference,
+      providerEventId,
+    });
+    res.json({ settlement: event });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+}
+
+// ── GET /api/v1/financial/statements ──────────────────────────────────────────
+export async function getStatements(req: Request, res: Response): Promise<void> {
+  const driverUid = (req as any).user?.uid;
+  if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
+
+  const type = req.query.type as 'WEEKLY' | 'MONTHLY' | undefined;
+  try {
+    const statements = await getDriverStatements(driverUid, type);
+    // Strip pdfBase64 from list response (bandwidth)
+    const stripped = statements.map(({ pdfBase64: _pdf, qrDataUrl: _qr, ...s }: any) => s);
+    res.json({ statements: stripped });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+// ── GET /api/v1/financial/statements/:id/pdf ───────────────────────────────────
+export async function getStatementPDF(req: Request, res: Response): Promise<void> {
+  const driverUid = (req as any).user?.uid;
+  if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
+
+  const { id } = req.params;
+  try {
+    const snap = await db.collection('driverStatements').doc(id).get();
+    if (!snap.exists) { res.status(404).json({ error: 'Statement not found.' }); return; }
+    const stmt = snap.data()!;
+
+    // Ownership check
+    if (stmt.driverUid !== driverUid) { res.status(403).json({ error: 'Forbidden.' }); return; }
+    if (!stmt.pdfBase64) { res.status(404).json({ error: 'PDF not yet generated.' }); return; }
+
+    const buf = Buffer.from(stmt.pdfBase64, 'base64');
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="statement-${stmt.statementNumber}.pdf"`);
+    res.send(buf);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+// ── Admin: GET /api/v1/admin/financial/summary ────────────────────────────────
+export async function getAdminFinancialSummary(req: Request, res: Response): Promise<void> {
+  const adminUid = (req as any).user?.uid;
+  if (!adminUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
+
+  try {
+    if (!(await assertAdmin(adminUid))) {
+      res.status(403).json({ error: 'Forbidden.' }); return;
+    }
+
+    // Aggregate from completed trips (last 30 days)
+    const thirtyDaysAgo = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    const financeSnap = await db
+      .collection('company_trip_financials')
+      .where('phase', '==', 'FINAL')
+      .limit(500)
+      .get();
+
+    let totalGrossCents = 0;
+    let totalCommissionCents = 0;
+    let reconciledRevenueCents = 0;
+    let cashTripCount = 0;
+    let electronicTripCount = 0;
+
+    financeSnap.docs.forEach((d) => {
+      const t = d.data();
+      const completedAt = typeof t.completedAt === 'number' ? t.completedAt : 0;
+      if (completedAt < thirtyDaysAgo) return;
+      const fare: number = typeof t.grossFareCents === 'number' ? t.grossFareCents : 0;
+      const commission: number = typeof t.commissionAmountCents === 'number' ? t.commissionAmountCents : 0;
+      const reconciled: number = typeof t.reconciledRevenueCents === 'number' ? t.reconciledRevenueCents : 0;
+      totalGrossCents += fare;
+      totalCommissionCents += commission;
+      reconciledRevenueCents += reconciled;
+      if (t.paymentMethod === 'CASH') cashTripCount++; else electronicTripCount++;
+    });
+
+    // Pending withdrawals
+    const pendingWithdrawalsSnap = await db
+      .collection('withdrawals')
+      .where('status', '==', 'PENDING')
+      .get();
+    const pendingWithdrawalsCents = pendingWithdrawalsSnap.docs.reduce(
+      (sum, d) => sum + (d.data().requestedAmountCents ?? 0), 0
+    );
+
+    res.json({
+      period: '30d',
+      totalGrossCents,
+      grossFareCents: totalGrossCents,
+      commissionEarnedCents: totalCommissionCents,
+      totalCommissionCents,
+      reconciledRevenueCents,
+      companyProfitCents: null,
+      profitNote: 'Company profit is reconciled revenue minus recorded business expenses. It is not commission and it is not calculated here.',
+      totalDriverNetCents: totalGrossCents - totalCommissionCents,
+      cashTripCount,
+      electronicTripCount,
+      totalTripCount: cashTripCount + electronicTripCount,
+      pendingWithdrawalsCents,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+// ── Admin: commission rules ────────────────────────────────────────────────────
+export async function getCommissionRules(req: Request, res: Response): Promise<void> {
+  const adminUid = (req as any).user?.uid;
+  if (!adminUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
+  if (!(await assertAdmin(adminUid))) { res.status(403).json({ error: 'Forbidden.' }); return; }
+
+  const rulesSnap = await db.collection('commissionRules').orderBy('createdAt', 'desc').limit(50).get();
+  res.json({ rules: rulesSnap.docs.map((d) => d.data()) });
+}
+
+export async function createCommissionRule(req: Request, res: Response): Promise<void> {
+  const adminUid = (req as any).user?.uid;
+  if (!adminUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
+  if (!(await assertAdmin(adminUid))) { res.status(403).json({ error: 'Forbidden.' }); return; }
+
+  const { createCommissionRule: create } = await import('../services/commissionService');
+  const { rateType, ratePercent, effectiveFrom, effectiveTo, notes } = req.body;
+  try {
+    const ruleId = await create(adminUid, rateType, ratePercent, effectiveFrom ?? Date.now(), effectiveTo ?? null, notes ?? '');
+    res.json({ ruleId });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+}
+
+export async function listAdminWithdrawals(req: Request, res: Response): Promise<void> {
+  try {
+    const withdrawals = await listWithdrawalsForAdmin(40);
+    res.json({
+      withdrawals,
+      payoutNote: 'APPROVED_AWAITING_PROVIDER is not a paid payout. Live bank transfer is not activated.',
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+export async function reviewAdminWithdrawal(req: Request, res: Response): Promise<void> {
+  const adminUid = (req as any).uid || (req as any).user?.uid;
+  if (!adminUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
+  const decision = req.body?.decision === 'REJECT' ? 'REJECT' : req.body?.decision === 'APPROVE' ? 'APPROVE' : null;
+  if (!decision) { res.status(400).json({ error: 'decision must be APPROVE or REJECT' }); return; }
+  try {
+    const result = await reviewWithdrawal(String(req.params.id), adminUid, decision, req.body?.note);
+    res.json({
+      ...result,
+      paid: false,
+      message:
+        decision === 'APPROVE'
+          ? 'Recorded as approved for a future provider payout. Money has not been paid.'
+          : 'Withdrawal rejected and held funds reversed where applicable.',
+    });
+  } catch (err: any) {
+    const code = String(err.message || '').startsWith('NOT_FOUND') ? 404 : 409;
+    res.status(code).json({ error: err.message });
+  }
+}
+

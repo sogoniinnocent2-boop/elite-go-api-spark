@@ -1,0 +1,42 @@
+import { Router } from 'express';
+import { authenticate } from '../middleware/auth';
+import { requireDriver } from '../middleware/roles';
+import { requireRole } from '../middleware/authorization';
+import {
+  getBalance,
+  getTransactionHistory,
+  withdrawFunds,
+  getStatements,
+  getStatementPDF,
+  emailStatement,
+  getAdminFinancialSummary,
+  getCommissionRules,
+  createCommissionRule,
+  getReconciliation,
+  retryFinancialEvents,
+  confirmSettlement,
+  listAdminWithdrawals,
+  reviewAdminWithdrawal,
+} from '../controllers/financialController';
+
+const router = Router();
+const asDriver = requireDriver();
+const financeAdmin = requireRole(['SUPER_ADMIN', 'FOUNDER']);
+
+router.get('/balance', authenticate, asDriver, getBalance);
+router.get('/history', authenticate, asDriver, getTransactionHistory);
+router.post('/withdraw', authenticate, asDriver, withdrawFunds);
+router.get('/statements', authenticate, asDriver, getStatements);
+router.get('/statements/:id/pdf', authenticate, asDriver, getStatementPDF);
+router.post('/statements/:id/email', authenticate, asDriver, emailStatement);
+
+router.get('/admin/summary', authenticate, financeAdmin, getAdminFinancialSummary);
+router.get('/admin/commission-rules', authenticate, financeAdmin, getCommissionRules);
+router.post('/admin/commission-rules', authenticate, financeAdmin, createCommissionRule);
+router.get('/admin/reconciliation', authenticate, financeAdmin, getReconciliation);
+router.post('/admin/reconciliation/retry', authenticate, financeAdmin, retryFinancialEvents);
+router.post('/admin/settlements/confirm', authenticate, financeAdmin, confirmSettlement);
+router.get('/admin/withdrawals', authenticate, financeAdmin, listAdminWithdrawals);
+router.post('/admin/withdrawals/:id/review', authenticate, financeAdmin, reviewAdminWithdrawal);
+
+export default router;

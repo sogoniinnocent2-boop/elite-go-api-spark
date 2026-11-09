@@ -1,0 +1,732 @@
+/**
+ * Driver Portal integrity: campaign progress, referral eligibility,
+ * durable offer history, document review (never auto-approves drivers).
+ */
+
+import crypto from 'crypto';
+import { FieldValue } from 'firebase-admin/firestore';
+import { db, admin } from '../config/firebase';
+
+export const OFFER_OUTCOMES = ['OFFERED', 'ACCEPTED', 'DECLINED', 'EXPIRED', 'CANCELLED', 'MISSED'] as const;
+export type OfferOutcome = (typeof OFFER_OUTCOMES)[number];
+
+export const PERFORMANCE_WINDOW_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+export const MIN_FAIR_OFFERS_FOR_ACCEPTANCE_RATE = 5;
+
+/** Peak hour heuristic (Africa/Johannesburg wall clock): weekday 06–09 or 16–19 */
+export function isPeakHourJozi(ts: number): boolean {
+  const offset = 2 * 60 * 60 * 1000;
+  const d = new Date(ts + offset);
+  const day = d.getUTCDay(); // 0 Sun … 6 Sat
+  if (day === 0 || day === 6) return false;
+  const hour = d.getUTCHours();
+  return (hour >= 6 && hour < 9) || (hour >= 16 && hour < 19);
+}
+
+export function isWeekendJozi(ts: number): boolean {
+  const offset = 2 * 60 * 60 * 1000;
+  const day = new Date(ts + offset).getUTCDay();
+  return day === 0 || day === 6;
+}
+
+export function campaignContributionId(campaignId: string, tripId: string): string {
+  return crypto.createHash('sha256').update(`${campaignId}:${tripId}`).digest('hex').slice(0, 28);
+}
+
+export function offerEventId(driverUid: string, tripId: string): string {
+  return crypto.createHash('sha256').update(`offer:${driverUid}:${tripId}`).digest('hex').slice(0, 28);
+}
+
+export function isCampaignEligibleForTrip(
+  campaign: {
+    campaignType?: string;
+    startsAt?: number;
+    endsAt?: number | null;
+    isActive?: boolean;
+  },
+  completedAt: number
+): { eligible: boolean; reason: string } {
+  if (campaign.isActive === false) return { eligible: false, reason: 'Campaign inactive' };
+  if ((campaign.startsAt ?? 0) > completedAt) return { eligible: false, reason: 'Before campaign start' };
+  if (campaign.endsAt != null && campaign.endsAt < completedAt) {
+    return { eligible: false, reason: 'After campaign end' };
+  }
+  const type = campaign.campaignType ?? 'GENERAL';
+  if (type === 'PEAK_HOUR' && !isPeakHourJozi(completedAt)) {
+    return { eligible: false, reason: 'Not a peak-hour completion' };
+  }
+  if (type === 'WEEKEND' && !isWeekendJozi(completedAt)) {
+    return { eligible: false, reason: 'Not a weekend completion' };
+  }
+  // MILESTONE / GENERAL: any completed trip in window
+  return { eligible: true, reason: 'Eligible' };
+}
+
+/**
+ * Idempotent: one contribution doc per (campaign, trip). Safe under retries.
+ * Never pays rewards — only advances progress counters / COMPLETED_AWAITING_REWARD.
+ */
+export async function recordCampaignProgressOnTripCompletion(params: {
+  driverUid: string;
+  tripId: string;
+  completedAt: number;
+}): Promise<{
+  processed: Array<{ campaignId: string; status: string; completedCount: number }>;
+  skipped: Array<{ campaignId: string; reason: string }>;
+}> {
+  const { driverUid, tripId, completedAt } = params;
+  const campaignsSnap = await db.collection('driverCampaigns').where('isActive', '==', true).limit(50).get();
+  const processed: Array<{ campaignId: string; status: string; completedCount: number }> = [];
+  const skipped: Array<{ campaignId: string; reason: string }> = [];
+
+  for (const doc of campaignsSnap.docs) {
+    const campaign = doc.data();
+    const campaignId = campaign.campaignId || doc.id;
+    const eligibility = isCampaignEligibleForTrip(campaign, completedAt);
+    if (!eligibility.eligible) {
+      skipped.push({ campaignId, reason: eligibility.reason });
+      continue;
+    }
+
+    const contribId = campaignContributionId(campaignId, tripId);
+    const contribRef = db
+      .collection('users')
+      .doc(driverUid)
+      .collection('campaignContributions')
+      .doc(contribId);
+    const progressRef = db.collection('users').doc(driverUid).collection('campaignProgress').doc(campaignId);
+
+    const result = await db.runTransaction(async (tx) => {
+      const existing = await tx.get(contribRef);
+      if (existing.exists) {
+        return { status: 'DUPLICATE', completedCount: existing.data()?.completedCountSnapshot ?? 0 };
+      }
+
+      const progressSnap = await tx.get(progressRef);
+      const prev = progressSnap.exists ? progressSnap.data()! : { completedCount: 0, status: 'ELIGIBLE' };
+      const nextCount = (prev.completedCount ?? 0) + 1;
+      const target = Math.max(1, Math.floor(campaign.targetTripCount || 1));
+      const nextStatus =
+        nextCount >= target ? 'COMPLETED_AWAITING_REWARD' : (prev.status ?? 'ELIGIBLE');
+
+      tx.set(contribRef, {
+        contributionId: contribId,
+        campaignId,
+        tripId,
+        driverUid,
+        completedAt,
+        rewardCents: campaign.rewardCents ?? 0,
+        targetTripCount: target,
+        createdAt: Date.now(),
+        completedCountSnapshot: nextCount,
+      });
+      tx.set(
+        progressRef,
+        {
+          campaignId,
+          completedCount: nextCount,
+          status: nextStatus,
+          targetTripCount: target,
+          rewardCents: campaign.rewardCents ?? 0,
+          rewardStatus: 'NOT_PAID',
+          updatedAt: Date.now(),
+          note: 'Rewards are never paid automatically — admin authorisation required.',
+        },
+        { merge: true }
+      );
+      return { status: nextStatus, completedCount: nextCount };
+    });
+
+    processed.push({
+      campaignId,
+      status: result.status,
+      completedCount: result.completedCount,
+    });
+  }
+
+  return { processed, skipped };
+}
+
+// ─── Referrals ────────────────────────────────────────────────────────────────
+
+export type ReferralLifecycleStatus =
+  | 'INVITED'
+  | 'REGISTERED'
+  | 'VERIFIED'
+  | 'ELIGIBLE'
+  | 'REWARDED';
+
+/**
+ * Advance referral attribution through REGISTERED → VERIFIED → ELIGIBLE.
+ * Never sets REWARDED — that requires authorisedAdminMarkReferralRewarded.
+ */
+export async function evaluateReferralEligibility(referredUid: string): Promise<{
+  attributionId: string | null;
+  status: string;
+  rewardStatus: string;
+  message: string;
+}> {
+  const snap = await db
+    .collection('referralAttributions')
+    .where('referredUid', '==', referredUid)
+    .limit(1)
+    .get();
+  if (snap.empty) {
+    return {
+      attributionId: null,
+      status: 'NONE',
+      rewardStatus: 'N_A',
+      message: 'No referral attribution for this user.',
+    };
+  }
+
+  const attrRef = snap.docs[0].ref;
+  const attr = snap.docs[0].data();
+  if (attr.rewardStatus === 'REWARDED' || attr.status === 'REWARDED') {
+    return {
+      attributionId: attr.attributionId,
+      status: 'REWARDED',
+      rewardStatus: 'REWARDED',
+      message: 'Already rewarded by authorised process.',
+    };
+  }
+
+  const userSnap = await db.collection('users').doc(referredUid).get();
+  const user = userSnap.data() ?? {};
+  const verified =
+    user.verificationStatus === 'APPROVED' &&
+    (user.role === 'DRIVER' || attr.role === 'DRIVER');
+
+  const completedSnap = await db
+    .collection('trips')
+    .where('driverUid', '==', referredUid)
+    .where('status', '==', 'COMPLETED')
+    .limit(50)
+    .get();
+  const completedCount = completedSnap.size;
+
+  const rulesSnap = await db.collection('referralRewardRules').where('isActive', '==', true).limit(5).get();
+  const rule = rulesSnap.empty ? null : rulesSnap.docs[0].data();
+
+  let nextStatus: ReferralLifecycleStatus = 'REGISTERED';
+  if (verified) nextStatus = 'VERIFIED';
+
+  let rewardStatus = 'PENDING_ELIGIBILITY';
+  if (rule) {
+    const needVerified = rule.requireVerifiedDriver !== false;
+    const needTrips = Math.max(0, Math.floor(rule.requireCompletedTrips ?? 0));
+    const okVerified = !needVerified || verified;
+    const okTrips = completedCount >= needTrips;
+    if (okVerified && okTrips) {
+      nextStatus = 'ELIGIBLE';
+      rewardStatus = 'ELIGIBLE_AWAITING_PAYOUT';
+    }
+  }
+
+  await attrRef.set(
+    {
+      status: nextStatus,
+      rewardStatus,
+      referredCompletedTrips: completedCount,
+      referredVerified: !!verified,
+      eligibilityEvaluatedAt: Date.now(),
+      // Explicit: never auto-pay
+      autoPayoutDisabled: true,
+    },
+    { merge: true }
+  );
+
+  return {
+    attributionId: attr.attributionId,
+    status: nextStatus,
+    rewardStatus,
+    message:
+      nextStatus === 'ELIGIBLE'
+        ? 'Eligible under active rule. Payout requires separate authorised admin action.'
+        : 'Eligibility updated. Automatic payouts remain disabled.',
+  };
+}
+
+/** Authorised reward mark only — does not move money. */
+export async function authorisedAdminMarkReferralRewarded(params: {
+  adminUid: string;
+  attributionId: string;
+  providerReference: string;
+}): Promise<{ ok: boolean; message: string }> {
+  if (!params.providerReference?.trim()) {
+    throw new Error('providerReference required — never mark rewarded without settlement reference.');
+  }
+  const ref = db.collection('referralAttributions').doc(params.attributionId);
+  const snap = await ref.get();
+  if (!snap.exists) throw new Error('Attribution not found.');
+  const data = snap.data()!;
+  if (data.rewardStatus === 'REWARDED') {
+    return { ok: true, message: 'Already marked rewarded (idempotent).' };
+  }
+  if (data.rewardStatus !== 'ELIGIBLE_AWAITING_PAYOUT' && data.status !== 'ELIGIBLE') {
+    throw new Error('Attribution is not eligible for reward.');
+  }
+  await ref.set(
+    {
+      status: 'REWARDED',
+      rewardStatus: 'REWARDED',
+      rewardedAt: Date.now(),
+      rewardedByAdminUid: params.adminUid,
+      providerReference: params.providerReference.trim().slice(0, 120),
+    },
+    { merge: true }
+  );
+  await db.collection('driverReferrals').doc(data.referrerUid).set(
+    { rewardedCount: FieldValue.increment(1) },
+    { merge: true }
+  );
+  await db.collection('admin_audit_logs').add({
+    action: 'MARK_REFERRAL_REWARDED',
+    adminUid: params.adminUid,
+    attributionId: params.attributionId,
+    providerReference: params.providerReference,
+    timestamp: FieldValue.serverTimestamp(),
+  });
+  return { ok: true, message: 'Marked rewarded with provider reference. No automatic transfer executed.' };
+}
+
+// ─── Offer history ────────────────────────────────────────────────────────────
+
+export async function upsertOfferEvent(params: {
+  driverUid: string;
+  tripId: string;
+  outcome: OfferOutcome;
+  fairOpportunity?: boolean;
+  meta?: Record<string, unknown>;
+}): Promise<void> {
+  const id = offerEventId(params.driverUid, params.tripId);
+  const ref = db.collection('driverOfferEvents').doc(id);
+  const now = Date.now();
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) {
+      tx.set(ref, {
+        offerEventId: id,
+        driverUid: params.driverUid,
+        tripId: params.tripId,
+        outcome: params.outcome,
+        fairOpportunity: params.fairOpportunity !== false,
+        firstSeenAt: now,
+        updatedAt: now,
+        history: [{ outcome: params.outcome, at: now }],
+        ...(params.meta ?? {}),
+      });
+      return;
+    }
+    const data = snap.data()!;
+    const terminal = ['ACCEPTED', 'DECLINED', 'EXPIRED', 'CANCELLED', 'MISSED'];
+    // Do not overwrite ACCEPTED with later DECLINED; allow OFFERED → terminal
+    if (terminal.includes(data.outcome) && params.outcome === 'OFFERED') {
+      tx.update(ref, { updatedAt: now, lastPolledAt: now });
+      return;
+    }
+    if (data.outcome === 'ACCEPTED' && params.outcome !== 'ACCEPTED') {
+      tx.update(ref, { updatedAt: now });
+      return;
+    }
+    const history = Array.isArray(data.history) ? data.history.slice(-20) : [];
+    history.push({ outcome: params.outcome, at: now });
+    tx.update(ref, {
+      outcome: params.outcome,
+      fairOpportunity:
+        params.fairOpportunity === false ? false : data.fairOpportunity !== false,
+      updatedAt: now,
+      history,
+      ...(params.meta ?? {}),
+    });
+  });
+}
+
+export const DRIVER_OFFER_TTL_MS = 15 * 1000;
+
+export async function recordOffersShown(
+  driverUid: string,
+  offers: Array<{ tripId: string; expiresAt: number | null; offerExpiresAt?: number | null }>
+): Promise<Array<{ tripId: string; offerExpiresAt: number }>> {
+  const now = Date.now();
+  const results: Array<{ tripId: string; offerExpiresAt: number }> = [];
+  await Promise.all(
+    offers.map(async (o) => {
+      const id = offerEventId(driverUid, o.tripId);
+      const ref = db.collection('driverOfferEvents').doc(id);
+      const snap = await ref.get();
+      let offerExpiresAt =
+        typeof o.offerExpiresAt === 'number'
+          ? o.offerExpiresAt
+          : now + DRIVER_OFFER_TTL_MS;
+      if (snap.exists) {
+        const existing = snap.data()?.offerExpiresAt;
+        if (typeof existing === 'number') {
+          offerExpiresAt = existing;
+        }
+      }
+      const tripExpired = o.expiresAt != null && now >= o.expiresAt;
+      const offerExpired = now >= offerExpiresAt;
+      const expired = tripExpired || offerExpired;
+      await upsertOfferEvent({
+        driverUid,
+        tripId: o.tripId,
+        outcome: expired ? 'EXPIRED' : 'OFFERED',
+        fairOpportunity: !expired,
+        meta: { offerExpiresAt },
+      });
+      results.push({ tripId: o.tripId, offerExpiresAt });
+    })
+  );
+  return results;
+}
+
+export function computeAcceptanceRateFromOffers(
+  events: Array<{ outcome: string; fairOpportunity?: boolean; updatedAt?: number; firstSeenAt?: number }>,
+  now = Date.now(),
+  windowMs = PERFORMANCE_WINDOW_MS
+): {
+  acceptanceRatePercent: number | null;
+  fairOfferCount: number;
+  acceptedCount: number;
+  declinedCount: number;
+  expiredCount: number;
+  cancelledCount: number;
+  missedCount: number;
+  insufficientData: boolean;
+  windowDays: number;
+  methodology: string;
+} {
+  const cutoff = now - windowMs;
+  const inWindow = events.filter((e) => (e.updatedAt ?? e.firstSeenAt ?? 0) >= cutoff);
+  const fair = inWindow.filter((e) => e.fairOpportunity !== false);
+  // Exclude offers driver never had a fair chance (e.g. already expired when shown)
+  const countable = fair.filter((e) =>
+    ['ACCEPTED', 'DECLINED', 'EXPIRED', 'CANCELLED', 'MISSED', 'OFFERED'].includes(e.outcome)
+  );
+  const accepted = countable.filter((e) => e.outcome === 'ACCEPTED').length;
+  const declined = countable.filter((e) => e.outcome === 'DECLINED').length;
+  const expired = countable.filter((e) => e.outcome === 'EXPIRED').length;
+  const cancelled = countable.filter((e) => e.outcome === 'CANCELLED').length;
+  const missed = countable.filter((e) => e.outcome === 'MISSED').length;
+  // Denominator: decisions the driver could make + timed-out fair offers (not still-open OFFERED)
+  const decided = countable.filter((e) => e.outcome !== 'OFFERED');
+  const insufficientData = decided.length < MIN_FAIR_OFFERS_FOR_ACCEPTANCE_RATE;
+  const acceptanceRatePercent = insufficientData
+    ? null
+    : Math.round((accepted / Math.max(decided.length, 1)) * 1000) / 10;
+
+  return {
+    acceptanceRatePercent,
+    fairOfferCount: fair.length,
+    acceptedCount: accepted,
+    declinedCount: declined,
+    expiredCount: expired,
+    cancelledCount: cancelled,
+    missedCount: missed,
+    insufficientData,
+    windowDays: Math.round(windowMs / 86400000),
+    methodology: `Acceptance = accepted / fair offers with a terminal outcome in the last ${Math.round(
+      windowMs / 86400000
+    )} days. Excludes unfair (already-expired) offers and still-open OFFERED rows. Requires ≥${MIN_FAIR_OFFERS_FOR_ACCEPTANCE_RATE} decided fair offers.`,
+  };
+}
+
+export async function getPerformanceFromOfferHistory(driverUid: string) {
+  const since = Date.now() - PERFORMANCE_WINDOW_MS;
+  const offerSnap = await db
+    .collection('driverOfferEvents')
+    .where('driverUid', '==', driverUid)
+    .where('updatedAt', '>=', since)
+    .limit(500)
+    .get()
+    .catch(async () => {
+      // Fallback without composite index
+      const all = await db
+        .collection('driverOfferEvents')
+        .where('driverUid', '==', driverUid)
+        .limit(500)
+        .get();
+      return {
+        docs: all.docs.filter((d) => (d.data().updatedAt ?? 0) >= since),
+      };
+    });
+
+  const events = offerSnap.docs.map((d) => d.data() as any);
+  const acceptance = computeAcceptanceRateFromOffers(events);
+
+  const tripsSnap = await db.collection('trips').where('driverUid', '==', driverUid).limit(200).get();
+  let completed = 0;
+  let cancelledByDriver = 0;
+  let ratingSum = 0;
+  let ratingCount = 0;
+  let onTimeArrivals = 0;
+  let arrivalSamples = 0;
+  let acceptedAssignments = 0;
+
+  for (const doc of tripsSnap.docs) {
+    const t = doc.data();
+    if (t.status === 'COMPLETED') completed++;
+    if (t.status === 'CANCELLED' && t.cancelledBy === 'DRIVER') cancelledByDriver++;
+    if (['ACCEPTED', 'ARRIVED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'].includes(t.status)) {
+      acceptedAssignments++;
+    }
+    if (typeof t.passengerRating === 'number') {
+      ratingSum += t.passengerRating;
+      ratingCount++;
+    }
+    if (typeof t.acceptedAt === 'number' && typeof t.arrivedAt === 'number') {
+      arrivalSamples++;
+      if (t.arrivedAt - t.acceptedAt <= 15 * 60 * 1000) onTimeArrivals++;
+    }
+  }
+
+  const cancellationRatePercent =
+    acceptedAssignments > 0
+      ? Math.round((cancelledByDriver / acceptedAssignments) * 1000) / 10
+      : null;
+
+  return {
+    completedTrips: completed,
+    cancelledByDriver,
+    acceptanceRatePercent: acceptance.acceptanceRatePercent,
+    cancellationRatePercent,
+    averageRating: ratingCount > 0 ? Math.round((ratingSum / ratingCount) * 10) / 10 : null,
+    ratingSampleSize: ratingCount,
+    punctualityRatePercent:
+      arrivalSamples > 0 ? Math.round((onTimeArrivals / arrivalSamples) * 1000) / 10 : null,
+    punctualitySampleSize: arrivalSamples,
+    offerStats: {
+      windowDays: acceptance.windowDays,
+      fairOfferCount: acceptance.fairOfferCount,
+      acceptedCount: acceptance.acceptedCount,
+      declinedCount: acceptance.declinedCount,
+      expiredCount: acceptance.expiredCount,
+      cancelledCount: acceptance.cancelledCount,
+      missedCount: acceptance.missedCount,
+      insufficientData: acceptance.insufficientData,
+    },
+    methodology: {
+      acceptance: acceptance.methodology,
+      cancellation: 'Driver-initiated cancellations / accepted assignments in trip sample.',
+      rating: 'Average of passengerRating when present.',
+      punctuality: 'Arrivals within 15 minutes of accept when both timestamps exist.',
+    },
+    guidance: [
+      acceptance.insufficientData
+        ? 'Insufficient fair offer decisions yet — acceptance rate hidden until enough decided offers accumulate.'
+        : null,
+      completed < 5 ? 'Complete a few more trips to unlock more reliable personal metrics.' : null,
+      cancellationRatePercent != null && cancellationRatePercent > 15
+        ? 'Try accepting only offers you can complete — cancellations after accept affect reliability.'
+        : null,
+    ].filter(Boolean),
+    dataNote:
+      'Acceptance uses durable driverOfferEvents. Missing data is shown as unavailable — never invented.',
+  };
+}
+
+// ─── Documents ────────────────────────────────────────────────────────────────
+
+const ALLOWED_DOC_MIME = new Set(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']);
+const MAX_DOC_BYTES = 5 * 1024 * 1024;
+
+export function validateDocumentConfirmInput(input: {
+  documentType: string;
+  storagePath: string;
+  mimeType: string;
+  byteSize: number;
+  driverUid: string;
+}): { ok: true } | { ok: false; error: string } {
+  const type = (input.documentType || '').toUpperCase();
+  if (!['LICENCE', 'PRDP', 'VEHICLE'].includes(type)) {
+    return { ok: false, error: 'documentType must be LICENCE, PRDP or VEHICLE' };
+  }
+  const mime = (input.mimeType || '').toLowerCase().trim();
+  if (!ALLOWED_DOC_MIME.has(mime)) {
+    return { ok: false, error: 'Invalid mime type' };
+  }
+  if (!Number.isFinite(input.byteSize) || input.byteSize <= 0 || input.byteSize > MAX_DOC_BYTES) {
+    return { ok: false, error: 'File size must be 1 byte–5MB' };
+  }
+  const expectedPrefix = `driver_documents/${input.driverUid}/`;
+  if (!input.storagePath.startsWith(expectedPrefix) || input.storagePath.includes('..')) {
+    return { ok: false, error: 'storagePath must be under driver_documents/{uid}/' };
+  }
+  return { ok: true };
+}
+
+/**
+ * Confirms a client-side Storage upload. Sets document review to PENDING_REVIEW.
+ * Does NOT set verificationStatus=APPROVED.
+ */
+export async function confirmDriverDocumentUpload(params: {
+  driverUid: string;
+  documentType: 'LICENCE' | 'PRDP' | 'VEHICLE';
+  storagePath: string;
+  mimeType: string;
+  byteSize: number;
+}): Promise<{
+  documentReviewStatus: string;
+  verificationStatus: string;
+  message: string;
+}> {
+  const check = validateDocumentConfirmInput({ ...params, driverUid: params.driverUid });
+  if (!check.ok) throw new Error(check.error);
+
+  // Best-effort existence check (works when Storage is available; skip hard-fail on emulator gaps)
+  let storageVerified = false;
+  try {
+    const bucket = admin.storage().bucket();
+    const [exists] = await bucket.file(params.storagePath).exists();
+    storageVerified = !!exists;
+  } catch {
+    storageVerified = false;
+  }
+
+  const userRef = db.collection('users').doc(params.driverUid);
+  const userSnap = await userRef.get();
+  if (!userSnap.exists || userSnap.data()?.role !== 'DRIVER') {
+    throw new Error('Driver not found');
+  }
+  if (params.documentType === 'VEHICLE') {
+    const { vehicleYearBlocksOnline } = await import('./vehiclePolicy');
+    const block = vehicleYearBlocksOnline(userSnap.data()?.vehicleInfo);
+    if (block) throw new Error(block);
+  }
+  const prevVerification = userSnap.data()?.verificationStatus ?? 'PENDING';
+
+  const reviewKey =
+    params.documentType === 'LICENCE'
+      ? 'licence'
+      : params.documentType === 'PRDP'
+        ? 'prdp'
+        : 'vehicle';
+
+  const pathField =
+    params.documentType === 'LICENCE'
+      ? 'licenceDocumentPath'
+      : params.documentType === 'PRDP'
+        ? 'prdpDocumentPath'
+        : 'vehicleDocumentPath';
+
+  const licenceInfo = {
+    ...(userSnap.data()?.licenceInfo ?? {}),
+    [pathField]: params.storagePath,
+  };
+
+  await userRef.set(
+    {
+      licenceInfo,
+      documentReview: {
+        ...(userSnap.data()?.documentReview ?? {}),
+        [reviewKey]: {
+          status: 'PENDING_REVIEW',
+          storagePath: params.storagePath,
+          mimeType: params.mimeType,
+          byteSize: params.byteSize,
+          storageVerified,
+          uploadedAt: Date.now(),
+        },
+        overallStatus: 'PENDING_REVIEW',
+        updatedAt: Date.now(),
+      },
+      // Explicit: upload never approves matching eligibility
+      verificationStatus: prevVerification === 'APPROVED' ? 'APPROVED' : prevVerification,
+    },
+    { merge: true }
+  );
+
+  return {
+    documentReviewStatus: 'PENDING_REVIEW',
+    verificationStatus: prevVerification === 'APPROVED' ? 'APPROVED' : String(prevVerification),
+    message:
+      'Document received for review. Uploading does not approve you for matching. Private storage paths are never exposed publicly.',
+  };
+}
+
+export async function adminReviewDriverDocument(params: {
+  adminUid: string;
+  driverUid: string;
+  documentType: 'LICENCE' | 'PRDP' | 'VEHICLE' | 'ALL';
+  decision: 'APPROVED' | 'REJECTED';
+  notes?: string;
+}): Promise<{ documentReview: any; verificationStatus: string; message: string }> {
+  const userRef = db.collection('users').doc(params.driverUid);
+  const snap = await userRef.get();
+  if (!snap.exists || snap.data()?.role !== 'DRIVER') throw new Error('Driver not found');
+  const user = snap.data()!;
+  const review = { ...(user.documentReview ?? {}) };
+  const types =
+    params.documentType === 'ALL' ? (['licence', 'prdp', 'vehicle'] as const) : ([params.documentType.toLowerCase()] as const);
+
+  for (const key of types) {
+    review[key] = {
+      ...(review[key] ?? {}),
+      status: params.decision === 'APPROVED' ? 'APPROVED' : 'REJECTED',
+      reviewedAt: Date.now(),
+      reviewedByUid: params.adminUid,
+      notes: (params.notes ?? '').slice(0, 500),
+    };
+  }
+  review.overallStatus = params.decision === 'APPROVED' ? 'DOCS_APPROVED' : 'DOCS_REJECTED';
+  review.updatedAt = Date.now();
+
+  // NEVER flip verificationStatus solely because docs were approved
+  await userRef.set({ documentReview: review }, { merge: true });
+  await db.collection('admin_audit_logs').add({
+    action: 'DRIVER_DOCUMENT_REVIEW',
+    adminUid: params.adminUid,
+    driverUid: params.driverUid,
+    documentType: params.documentType,
+    decision: params.decision,
+    notes: params.notes ?? null,
+    timestamp: FieldValue.serverTimestamp(),
+  });
+
+  return {
+    documentReview: review,
+    verificationStatus: user.verificationStatus ?? 'PENDING',
+    message:
+      'Document review saved. Driver matching approval (verificationStatus) was not changed by this action.',
+  };
+}
+
+export async function listPendingDocumentReviews(limitN = 50) {
+  const snap = await db
+    .collection('users')
+    .where('role', '==', 'DRIVER')
+    .where('documentReview.overallStatus', '==', 'PENDING_REVIEW')
+    .limit(limitN)
+    .get()
+    .catch(async () => {
+      const all = await db.collection('users').where('role', '==', 'DRIVER').limit(200).get();
+      return {
+        docs: all.docs.filter((d) => d.data()?.documentReview?.overallStatus === 'PENDING_REVIEW'),
+      };
+    });
+
+  return snap.docs.map((d) => {
+    const u = d.data();
+    const review = u.documentReview ?? {};
+    // Never return download URLs — only path presence flags
+    return {
+      driverUid: d.id,
+      fullName: u.fullName ?? null,
+      email: u.email ?? null,
+      verificationStatus: u.verificationStatus ?? 'PENDING',
+      documentReview: {
+        overallStatus: review.overallStatus,
+        licence: review.licence
+          ? { status: review.licence.status, uploadedAt: review.licence.uploadedAt, hasFile: !!review.licence.storagePath }
+          : null,
+        prdp: review.prdp
+          ? { status: review.prdp.status, uploadedAt: review.prdp.uploadedAt, hasFile: !!review.prdp.storagePath }
+          : null,
+        vehicle: review.vehicle
+          ? { status: review.vehicle.status, uploadedAt: review.vehicle.uploadedAt, hasFile: !!review.vehicle.storagePath }
+          : null,
+      },
+    };
+  });
+}

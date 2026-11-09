@@ -1,0 +1,95 @@
+import { Router, Request, Response, NextFunction } from 'express';
+import { authenticate } from '../middleware/auth';
+import { requirePassenger } from '../middleware/roles';
+import { sensitiveOperationLimiter } from '../middleware/rateLimiter';
+import { fareQuoteSchema, acceptJourneyPriceSchema } from '../validation/schemas';
+import * as c from '../controllers/passengerPortalController';
+import * as eliteSend from '../controllers/eliteSendController';
+import * as eliteRides from '../controllers/driverJourneyController';
+import { requestSeatBookingSchema } from '../validation/schemas';
+
+const router = Router();
+
+function validateBody(schema: any) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const result = schema.safeParse(req.body);
+    if (!result.success) {
+      res.status(400).json({ error: 'Validation error', details: result.error.errors });
+      return;
+    }
+    req.body = result.data;
+    next();
+  };
+}
+
+const authPassenger = [authenticate, requirePassenger()];
+
+router.get('/providers', ...authPassenger, c.providers);
+router.post(
+  '/fare-quote',
+  ...authPassenger,
+  sensitiveOperationLimiter,
+  validateBody(fareQuoteSchema),
+  c.fareQuote
+);
+router.get('/trips/:tripId/driver-card', ...authPassenger, c.driverCard);
+router.get('/trips/:tripId/pin', ...authPassenger, c.pinCentre);
+router.get('/cancel-reasons', ...authPassenger, c.cancelReasons);
+router.post('/emergency-contacts/:contactId/verify/start', ...authPassenger, sensitiveOperationLimiter, c.verifyContactStart);
+router.post('/emergency-contacts/:contactId/verify/confirm', ...authPassenger, sensitiveOperationLimiter, c.verifyContactConfirm);
+router.post('/calls/masked', ...authPassenger, sensitiveOperationLimiter, c.maskedCall);
+router.post('/safety/check-in', ...authPassenger, sensitiveOperationLimiter, c.safetyCheckIn);
+router.get('/rewards', ...authPassenger, c.rewards);
+router.get('/membership', ...authPassenger, c.membership);
+router.get('/promotions', ...authPassenger, c.promotions);
+router.post('/vouchers/validate', ...authPassenger, sensitiveOperationLimiter, c.validateVoucher);
+router.post('/ratings', ...authPassenger, sensitiveOperationLimiter, c.rateTrip);
+router.get('/insights', ...authPassenger, c.insights);
+router.get('/preferences', ...authPassenger, c.getPreferences);
+router.put('/preferences', ...authPassenger, c.putPreferences);
+router.post('/support/cases', ...authPassenger, sensitiveOperationLimiter, c.createSupport);
+router.get('/support/cases', ...authPassenger, c.listSupport);
+router.post('/assistant', ...authPassenger, sensitiveOperationLimiter, c.assistant);
+router.get('/suggestions', ...authPassenger, c.suggestions);
+router.post('/pickup-intelligence', ...authPassenger, c.pickupIntelligence);
+router.post('/profile-photo', ...authPassenger, sensitiveOperationLimiter, c.profilePhoto);
+
+// Elite Courier (legacy path elite-send kept for compatibility)
+router.post('/elite-send', ...authPassenger, sensitiveOperationLimiter, eliteSend.createEliteSend);
+router.get('/elite-send', ...authPassenger, eliteSend.listMyEliteSend);
+router.get('/elite-send/:id', ...authPassenger, eliteSend.getMyEliteSend);
+router.post('/elite-send/:id/cancel', ...authPassenger, sensitiveOperationLimiter, eliteSend.cancelMyEliteSend);
+router.post('/elite-send/:id/return', ...authPassenger, sensitiveOperationLimiter, eliteSend.requestReturnEliteSend);
+router.post('/elite-courier', ...authPassenger, sensitiveOperationLimiter, eliteSend.createEliteSend);
+router.get('/elite-courier', ...authPassenger, eliteSend.listMyEliteSend);
+router.get('/elite-courier/:id', ...authPassenger, eliteSend.getMyEliteSend);
+router.post('/elite-courier/:id/cancel', ...authPassenger, sensitiveOperationLimiter, eliteSend.cancelMyEliteSend);
+router.post('/elite-courier/:id/return', ...authPassenger, sensitiveOperationLimiter, eliteSend.requestReturnEliteSend);
+
+// Elite Rides — passenger search & seat booking
+router.get('/elite-rides/search', ...authPassenger, eliteRides.searchJourneys);
+router.get('/elite-rides/journeys/:id', ...authPassenger, eliteRides.getJourney);
+router.post(
+  '/elite-rides/journeys/:id/waitlist',
+  ...authPassenger,
+  sensitiveOperationLimiter,
+  eliteRides.joinWaitlist
+);
+router.post(
+  '/elite-rides/bookings',
+  ...authPassenger,
+  sensitiveOperationLimiter,
+  validateBody(requestSeatBookingSchema),
+  eliteRides.requestSeat
+);
+router.get('/elite-rides/bookings', ...authPassenger, eliteRides.listPassengerBookings);
+router.get('/elite-rides/bookings/:id', ...authPassenger, eliteRides.getPassengerBooking);
+router.post(
+  '/elite-rides/bookings/:id/accept-price',
+  ...authPassenger,
+  sensitiveOperationLimiter,
+  validateBody(acceptJourneyPriceSchema),
+  eliteRides.acceptPriceIncrease
+);
+
+export default router;

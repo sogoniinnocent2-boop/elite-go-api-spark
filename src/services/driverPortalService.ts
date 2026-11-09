@@ -1,0 +1,1118 @@
+/**
+ * Elite Go — Driver Portal Service
+ * Preferences, matching radius, earnings summaries, referrals, campaigns,
+ * performance, demand, goals, announcements, support tickets.
+ * All money figures come from the Stage 6 ledger — never client-calculated rewards.
+ */
+
+import crypto from 'crypto';
+import { FieldValue } from 'firebase-admin/firestore';
+import { db } from '../config/firebase';
+import { dispatchRadiusKm } from './dispatchRadius';
+import { getDriverBalance, getDriverTransactions } from './ledgerService';
+import { isExcludedFromBusinessReporting } from './ledgerReporting';
+
+// ─── Constants ────────────────────────────────────────────────────────────────
+
+export const SUPPORTED_TRIP_CATEGORIES = ['LOCAL', 'CITY_TO_CITY'] as const;
+export type TripCategory = (typeof SUPPORTED_TRIP_CATEGORIES)[number];
+export const ALLOWED_PICKUP_RADII_KM = [5, 10, 15, 20, 30] as const;
+export type PickupRadiusKm = (typeof ALLOWED_PICKUP_RADII_KM)[number];
+
+export interface DriverWorkPreferences {
+  tripCategories: TripCategory[];
+  pickupRadiusKm: PickupRadiusKm;
+  /** Clarifies UX: radius is pickup distance, not trip distance */
+  radiusMeaning: 'PICKUP_DISTANCE_KM';
+  updatedAt: number;
+}
+
+export const DEFAULT_PREFERENCES: DriverWorkPreferences = {
+  tripCategories: ['LOCAL', 'CITY_TO_CITY'],
+  pickupRadiusKm: 10,
+  radiusMeaning: 'PICKUP_DISTANCE_KM',
+  updatedAt: 0,
+};
+
+// ─── Geo ──────────────────────────────────────────────────────────────────────
+
+export function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371;
+  const toRad = (d: number) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+/** Trip length ≥ 40 km is treated as CITY_TO_CITY when rideCategory is absent. */
+export function inferTripCategory(distanceKm: number | null | undefined): TripCategory {
+  if (distanceKm != null && distanceKm >= 40) return 'CITY_TO_CITY';
+  return 'LOCAL';
+}
+
+export function referralCodeFromUid(uid: string): string {
+  const hash = crypto.createHash('sha256').update(`ref:${uid}`).digest('hex').slice(0, 8).toUpperCase();
+  return `EG-${hash}`;
+}
+
+/** Minimum request count in a ~1.1 km grid cell before demand is shown. */
+export const DEMAND_SUFFICIENT_MIN_REQUESTS = 2;
+
+export interface DemandAreaBucket {
+  label: string;
+  requestCount: number;
+  latitude: number;
+  longitude: number;
+}
+
+/**
+ * Keep only grid cells with enough recent requests, rank by volume, cap at 8.
+ * Documents the sufficient-data threshold used by getDemandSummary.
+ */
+export function selectSufficientDemandAreas(
+  areas: DemandAreaBucket[],
+  minRequests = DEMAND_SUFFICIENT_MIN_REQUESTS,
+  limit = 8
+): DemandAreaBucket[] {
+  return areas
+    .filter((a) => a.requestCount >= minRequests)
+    .sort((a, b) => b.requestCount - a.requestCount)
+    .slice(0, limit);
+}
+
+/**
+ * Validate / normalize preference updates without touching Firestore.
+ * Throws when radius is invalid or no supported categories remain.
+ */
+export function normalizePreferenceUpdate(input: {
+  tripCategories?: string[];
+  pickupRadiusKm?: number;
+}): DriverWorkPreferences {
+  const nextCats = (input.tripCategories ?? DEFAULT_PREFERENCES.tripCategories).filter((c) =>
+    (SUPPORTED_TRIP_CATEGORIES as readonly string[]).includes(c)
+  ) as TripCategory[];
+  if (!nextCats.length) throw new Error('At least one supported trip category is required.');
+  if (input.pickupRadiusKm != null && !(ALLOWED_PICKUP_RADII_KM as readonly number[]).includes(input.pickupRadiusKm)) {
+    throw new Error(`pickupRadiusKm must be one of: ${ALLOWED_PICKUP_RADII_KM.join(', ')}`);
+  }
+  return {
+    tripCategories: nextCats,
+    pickupRadiusKm: (input.pickupRadiusKm as PickupRadiusKm) ?? DEFAULT_PREFERENCES.pickupRadiusKm,
+    radiusMeaning: 'PICKUP_DISTANCE_KM',
+    updatedAt: Date.now(),
+  };
+}
+
+// ─── Preferences ──────────────────────────────────────────────────────────────
+
+export async function getDriverPreferences(driverUid: string): Promise<DriverWorkPreferences> {
+  const snap = await db.collection('users').doc(driverUid).get();
+  const prefs = snap.data()?.workPreferences as Partial<DriverWorkPreferences> | undefined;
+  if (!prefs) return { ...DEFAULT_PREFERENCES, updatedAt: 0 };
+  const cats = Array.isArray(prefs.tripCategories)
+    ? prefs.tripCategories.filter((c): c is TripCategory =>
+        (SUPPORTED_TRIP_CATEGORIES as readonly string[]).includes(c)
+      )
+    : DEFAULT_PREFERENCES.tripCategories;
+  const radius = (ALLOWED_PICKUP_RADII_KM as readonly number[]).includes(prefs.pickupRadiusKm as number)
+    ? (prefs.pickupRadiusKm as PickupRadiusKm)
+    : DEFAULT_PREFERENCES.pickupRadiusKm;
+  return {
+    tripCategories: cats.length ? cats : [...DEFAULT_PREFERENCES.tripCategories],
+    pickupRadiusKm: radius,
+    radiusMeaning: 'PICKUP_DISTANCE_KM',
+    updatedAt: prefs.updatedAt ?? 0,
+  };
+}
+
+export async function updateDriverPreferences(
+  driverUid: string,
+  input: { tripCategories?: string[]; pickupRadiusKm?: number }
+): Promise<DriverWorkPreferences> {
+  const prefs = normalizePreferenceUpdate(input);
+  await db.collection('users').doc(driverUid).set({ workPreferences: prefs }, { merge: true });
+  return prefs;
+}
+
+/** Matching refuses heartbeats / locations older than this (ms). */
+export const MAX_MATCHING_LOCATION_AGE_MS = 120_000;
+
+export function isValidLatLng(lat: number, lng: number): boolean {
+  return (
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lng >= -180 &&
+    lng <= 180 &&
+    !(lat === 0 && lng === 0)
+  );
+}
+
+export function isFreshLocationUpdatedAt(
+  updatedAt: number | null | undefined,
+  now = Date.now(),
+  maxAgeMs = MAX_MATCHING_LOCATION_AGE_MS
+): boolean {
+  if (typeof updatedAt !== 'number' || !Number.isFinite(updatedAt) || updatedAt <= 0) return false;
+  const age = now - updatedAt;
+  return age >= 0 && age <= maxAgeMs;
+}
+
+/**
+ * Persist the exact field consumed by [getMatchedOffers]: users.lastKnownLocation.
+ * Never falls back to seeded currentLat/currentLng.
+ */
+export async function updateDriverHeartbeatLocation(
+  driverUid: string,
+  lat: number,
+  lng: number,
+  options?: { locationUpdatedAt?: number; accuracyMeters?: number; now?: number }
+): Promise<void> {
+  if (!isValidLatLng(lat, lng)) throw new Error('Invalid coordinates.');
+  const now = options?.now ?? Date.now();
+  const locationUpdatedAt =
+    typeof options?.locationUpdatedAt === 'number' && Number.isFinite(options.locationUpdatedAt)
+      ? options.locationUpdatedAt
+      : now;
+  if (!isFreshLocationUpdatedAt(locationUpdatedAt, now)) {
+    throw new Error('Stale GPS fix rejected.');
+  }
+  if (
+    typeof options?.accuracyMeters === 'number' &&
+    Number.isFinite(options.accuracyMeters) &&
+    (options.accuracyMeters <= 0 || options.accuracyMeters > 100)
+  ) {
+    throw new Error('GPS accuracy too low for matching.');
+  }
+  await db.collection('users').doc(driverUid).set(
+    {
+      lastKnownLocation: {
+        latitude: lat,
+        longitude: lng,
+        updatedAt: locationUpdatedAt,
+        accuracyMeters:
+          typeof options?.accuracyMeters === 'number' && Number.isFinite(options.accuracyMeters)
+            ? options.accuracyMeters
+            : null,
+        receivedAt: now,
+      },
+      lastHeartbeat: now,
+    },
+    { merge: true }
+  );
+}
+
+export function resolveMatchingGps(
+  lastKnownLocation: { latitude?: number; longitude?: number; updatedAt?: number } | undefined,
+  now = Date.now()
+): { ok: true; latitude: number; longitude: number } | { ok: false; matchingNote: string } {
+  if (lastKnownLocation?.latitude == null || lastKnownLocation?.longitude == null) {
+    return {
+      ok: false,
+      matchingNote:
+        'Waiting for a recent GPS fix before matching. Pickup radius is measured from your location.',
+    };
+  }
+  const lat = Number(lastKnownLocation.latitude);
+  const lng = Number(lastKnownLocation.longitude);
+  if (!isValidLatLng(lat, lng)) {
+    return {
+      ok: false,
+      matchingNote:
+        'Waiting for a recent GPS fix before matching. Pickup radius is measured from your location.',
+    };
+  }
+  if (!isFreshLocationUpdatedAt(lastKnownLocation.updatedAt, now)) {
+    return {
+      ok: false,
+      matchingNote:
+        'GPS fix is stale. Move outdoors or wait for a fresh location before matching resumes.',
+    };
+  }
+  return { ok: true, latitude: lat, longitude: lng };
+}
+
+// ─── Matching offers ──────────────────────────────────────────────────────────
+
+export interface MatchedOffer {
+  tripId: string;
+  pickupAddress: string;
+  destinationAddress: string;
+  fareEstimate: number;
+  fareEstimateCents: number | null;
+  distanceKm: number | null;
+  tripCategory: TripCategory;
+  pickupDistanceKm: number;
+  commissionRatePercent: number | null;
+  createdAt: number;
+  expiresAt: number | null;
+  /** Per-driver 15s offer window — authoritative for countdown / accept. */
+  offerExpiresAt: number | null;
+  passengerCount: number;
+  rideCategory: string | null;
+  stopCount: number;
+  destinationLatitude?: number | null;
+  destinationLongitude?: number | null;
+  bookingType?: string | null;
+  rideProduct?: string | null;
+  scheduledFor?: number | null;
+  shareStatus?: string | null;
+  seatsRequested?: number | null;
+  seatsAllocated?: number | null;
+  departureCity?: string | null;
+  destinationCity?: string | null;
+  luggageCount?: number | null;
+  bookingReference?: string | null;
+  serviceType?: string | null;
+}
+
+export async function getMatchedOffers(driverUid: string): Promise<{
+  offers: MatchedOffer[];
+  preferences: DriverWorkPreferences;
+  matchingNote: string;
+}> {
+  // Best-effort: promote due scheduled rides into the matching pool.
+  try {
+    const { activateDueScheduledTrips } = await import('./tripLifecycle');
+    await activateDueScheduledTrips();
+  } catch {
+    /* non-blocking */
+  }
+
+  const userSnap = await db.collection('users').doc(driverUid).get();
+  if (!userSnap.exists) throw new Error('Driver not found.');
+  const user = userSnap.data()!;
+  if (user.role !== 'DRIVER' || user.verificationStatus !== 'APPROVED') {
+    throw new Error('Driver is not approved for matching.');
+  }
+  if (user.isOnline !== true) {
+    return {
+      offers: [],
+      preferences: await getDriverPreferences(driverUid),
+      matchingNote: 'You are offline. Go online to receive matching trip offers.',
+    };
+  }
+
+  const prefs = await getDriverPreferences(driverUid);
+  // Matching uses lastKnownLocation only — never seeded currentLat/currentLng.
+  const gps = resolveMatchingGps(
+    user.lastKnownLocation as { latitude?: number; longitude?: number; updatedAt?: number } | undefined
+  );
+  if (!gps.ok) {
+    return {
+      offers: [],
+      preferences: prefs,
+      matchingNote: gps.matchingNote,
+    };
+  }
+  const loc = { latitude: gps.latitude, longitude: gps.longitude };
+
+  const rejected = await db.collection('users').doc(driverUid).collection('rejectedTrips').get();
+  const rejectedIds = new Set(rejected.docs.map((d) => d.id));
+  const now = Date.now();
+  const requestedSnap = await db.collection('trips').where('status', '==', 'REQUESTED').limit(100).get();
+  const scheduledSnap = await db.collection('trips').where('status', '==', 'SCHEDULED').limit(50).get();
+  const candidateDocs = [...requestedSnap.docs, ...scheduledSnap.docs];
+
+  const offers: MatchedOffer[] = [];
+  for (const doc of candidateDocs) {
+    if (rejectedIds.has(doc.id)) continue;
+    const t = doc.data();
+    if (t.driverUid) continue;
+    const isScheduledOpen = t.status === 'SCHEDULED';
+    const expiresAt = typeof t.expiresAt === 'number' ? t.expiresAt : null;
+    const createdAt = typeof t.createdAt === 'number' ? t.createdAt : 0;
+    const scheduledFor = typeof t.scheduledFor === 'number' ? t.scheduledFor : null;
+    if (!isScheduledOpen) {
+      if (expiresAt != null && now >= expiresAt) continue;
+      if (expiresAt == null && createdAt > 0 && now >= createdAt + 5 * 60 * 1000) continue;
+    } else {
+      // Upcoming scheduled bookings — show up to 48h ahead for early accept.
+      if (scheduledFor == null || scheduledFor < now - 60 * 60 * 1000) continue;
+      if (scheduledFor > now + 48 * 60 * 60 * 1000) continue;
+    }
+
+    const pickup = t.pickupLocation ?? {};
+    const plat = Number(pickup.latitude);
+    const plng = Number(pickup.longitude);
+    if (!Number.isFinite(plat) || !Number.isFinite(plng)) continue;
+
+    const pickupDistanceKm = haversineKm(loc.latitude!, loc.longitude!, plat, plng);
+    // Scheduled / city-to-city may be farther; still apply radius for local NOW offers.
+    const rideProduct =
+      t.rideProduct === 'SHARE' || t.rideProduct === 'CITY_TO_CITY' || t.rideProduct === 'STANDARD'
+        ? t.rideProduct
+        : t.tripCategory === 'CITY_TO_CITY'
+          ? 'CITY_TO_CITY'
+          : 'STANDARD';
+    const radiusLimit = dispatchRadiusKm({
+      pickupRadiusKm: prefs.pickupRadiusKm,
+      categoryId: String(t.rideCategory || ''),
+      rideProduct,
+      scheduledOpen: isScheduledOpen,
+    });
+    if (pickupDistanceKm > radiusLimit) continue;
+
+    const distanceKm = typeof t.distanceKm === 'number' ? t.distanceKm : null;
+    const category: TripCategory =
+      (t.tripCategory === 'CITY_TO_CITY' || t.tripCategory === 'LOCAL'
+        ? t.tripCategory
+        : t.rideCategory === 'CITY_TO_CITY' || t.rideCategory === 'LOCAL'
+          ? t.rideCategory
+          : inferTripCategory(distanceKm)) as TripCategory;
+    if (!prefs.tripCategories.includes(category) && rideProduct !== 'CITY_TO_CITY') continue;
+    if (rideProduct === 'CITY_TO_CITY' && !prefs.tripCategories.includes('CITY_TO_CITY') && !prefs.tripCategories.includes('LOCAL')) {
+      continue;
+    }
+
+    // Destination mode: when enabled, only offers ending near the driver's target
+    const destMode = user.destinationMode as
+      | { enabled?: boolean; latitude?: number; longitude?: number; radiusKm?: number }
+      | undefined;
+    if (destMode?.enabled === true && typeof destMode.latitude === 'number' && typeof destMode.longitude === 'number') {
+      const drop = t.destination ?? {};
+      const dlat = Number(drop.latitude);
+      const dlng = Number(drop.longitude);
+      if (!Number.isFinite(dlat) || !Number.isFinite(dlng)) continue;
+      const towardKm = haversineKm(dlat, dlng, destMode.latitude, destMode.longitude);
+      const radiusKm = Math.min(30, Math.max(5, Number(destMode.radiusKm) || 15));
+      if (towardKm > radiusKm) continue;
+    }
+
+    const stops = Array.isArray(t.stops) ? t.stops : [];
+    const serviceType =
+      rideProduct === 'SHARE'
+        ? 'SHARE'
+        : rideProduct === 'CITY_TO_CITY'
+          ? 'CITY_TO_CITY'
+          : isScheduledOpen || t.bookingType === 'SCHEDULED'
+            ? 'SCHEDULED'
+            : 'STANDARD';
+    offers.push({
+      tripId: doc.id,
+      pickupAddress: String(pickup.address ?? ''),
+      destinationAddress: String(t.destination?.address ?? ''),
+      fareEstimate:
+        typeof t.shareFareEstimateZar === 'number'
+          ? t.shareFareEstimateZar
+          : typeof t.fareEstimate === 'number'
+            ? t.fareEstimate
+            : 0,
+      fareEstimateCents: typeof t.fareEstimateCents === 'number' ? t.fareEstimateCents : null,
+      distanceKm,
+      tripCategory: category,
+      pickupDistanceKm: Math.round(pickupDistanceKm * 10) / 10,
+      commissionRatePercent:
+        typeof t.commissionRatePercent === 'number' ? t.commissionRatePercent : null,
+      createdAt,
+      expiresAt,
+      offerExpiresAt: null,
+      passengerCount:
+        typeof t.passengerCount === 'number' && t.passengerCount > 0 ? Math.floor(t.passengerCount) : 1,
+      rideCategory: typeof t.rideCategory === 'string' ? t.rideCategory : null,
+      stopCount: stops.length,
+      destinationLatitude: Number.isFinite(Number(t.destination?.latitude))
+        ? Number(t.destination.latitude)
+        : null,
+      destinationLongitude: Number.isFinite(Number(t.destination?.longitude))
+        ? Number(t.destination.longitude)
+        : null,
+      bookingType: typeof t.bookingType === 'string' ? t.bookingType : null,
+      rideProduct,
+      scheduledFor,
+      shareStatus: typeof t.shareStatus === 'string' ? t.shareStatus : null,
+      seatsRequested: typeof t.seatsRequested === 'number' ? t.seatsRequested : null,
+      seatsAllocated: typeof t.seatsAllocated === 'number' ? t.seatsAllocated : null,
+      departureCity: typeof t.departureCity === 'string' ? t.departureCity : null,
+      destinationCity: typeof t.destinationCity === 'string' ? t.destinationCity : null,
+      luggageCount: typeof t.luggageCount === 'number' ? t.luggageCount : null,
+      bookingReference: typeof t.bookingReference === 'string' ? t.bookingReference : null,
+      serviceType,
+    });
+  }
+
+  // Female Only: only drivers who explicitly opted in via femaleOnlyEligible.
+  // Do not infer gender from name/profile — privacy-preserving eligibility flag only.
+  const femaleEligible = user.femaleOnlyEligible === true;
+  const filteredOffers = offers.filter((o) => {
+    const cat = (o.rideCategory || '').toLowerCase();
+    if (cat === 'female_only' && !femaleEligible) return false;
+    if (cat === 'xl' || cat === 'van') {
+      const seats = Number((user as { vehicleSeatCapacity?: unknown }).vehicleSeatCapacity);
+      if (Number.isFinite(seats) && seats > 0 && seats < 7) return false;
+    }
+    return true;
+  });
+  offers.length = 0;
+  offers.push(...filteredOffers);
+
+  // Primary: closer pickup. Soft bump: priority > faster float ahead of equal-distance
+  // standard offers. Safe: does not invent ETA, does not skip radius/GPS eligibility.
+  const categoryRank = (cat: string | null | undefined) => {
+    const c = (cat || '').toLowerCase();
+    if (c === 'priority') return 0;
+    if (c === 'faster') return 1;
+    return 2;
+  };
+  offers.sort((a, b) => {
+    const distDelta = a.pickupDistanceKm - b.pickupDistanceKm;
+    if (Math.abs(distDelta) > 0.05) return distDelta;
+    return categoryRank(a.rideCategory) - categoryRank(b.rideCategory);
+  });
+
+  // Durable offer history — sets/returns per-driver 15s offerExpiresAt (NOW requests only)
+  try {
+    const { recordOffersShown } = await import('./driverPortalIntegrity');
+    const nowOffers = offers.filter((o) => o.serviceType === 'STANDARD' || !o.bookingType || o.bookingType === 'NOW');
+    const advanceOffers = offers.filter((o) => !nowOffers.includes(o));
+    const shown = await recordOffersShown(
+      driverUid,
+      nowOffers.map((o) => ({ tripId: o.tripId, expiresAt: o.expiresAt }))
+    );
+    const byTrip = new Map(shown.map((s) => [s.tripId, s.offerExpiresAt]));
+    for (const o of nowOffers) {
+      o.offerExpiresAt = byTrip.get(o.tripId) ?? null;
+    }
+    // Scheduled / share / city advance bookings stay visible until pickup window — no 15s kill.
+    for (const o of advanceOffers) {
+      o.offerExpiresAt = o.scheduledFor ?? now + 48 * 60 * 60 * 1000;
+    }
+    const alive = [
+      ...nowOffers.filter((o) => o.offerExpiresAt == null || now < o.offerExpiresAt),
+      ...advanceOffers,
+    ];
+    offers.length = 0;
+    offers.push(...alive);
+  } catch {
+    /* non-blocking */
+  }
+
+  const { hydrateOfferCommission } = await import('./companyTripFinancials');
+  await hydrateOfferCommission(offers);
+
+  const destOn = user.destinationMode?.enabled === true;
+  return {
+    offers,
+    preferences: prefs,
+    matchingNote: destOn
+      ? 'Destination mode is ON: only trips ending near your chosen target are shown. Pickup radius still applies. Priority offers use 1.5× radius; Fast uses 1.25×. Neither guarantees a faster arrival.'
+      : 'Radius is pickup distance from your location, not trip length. Priority offers use 1.5× your radius and Fast 1.25× versus Standard. Arrival time is not guaranteed.',
+  };
+}
+
+// ─── Earnings dashboard (ledger-backed) ───────────────────────────────────────
+
+function startOfDayJoziMs(now = Date.now()): number {
+  const offset = 2 * 60 * 60 * 1000;
+  const jozi = new Date(now + offset);
+  return Date.UTC(jozi.getUTCFullYear(), jozi.getUTCMonth(), jozi.getUTCDate()) - offset;
+}
+
+export async function getEarningsDashboard(driverUid: string) {
+  const wallet = await getDriverBalance(driverUid);
+  const txs = await getDriverTransactions(driverUid, 200);
+  const now = Date.now();
+  const dayStart = startOfDayJoziMs(now);
+  const weekStart = dayStart - 6 * 24 * 60 * 60 * 1000;
+  const monthStart = (() => {
+    const offset = 2 * 60 * 60 * 1000;
+    const jozi = new Date(now + offset);
+    return Date.UTC(jozi.getUTCFullYear(), jozi.getUTCMonth(), 1) - offset;
+  })();
+
+  function summarize(from: number) {
+    let gross = 0;
+    let commission = 0;
+    let tips = 0;
+    let cashOwed = 0;
+    let trips = 0;
+    const tripIds = new Set<string>();
+    for (const t of txs) {
+      if (t.createdAt < from) continue;
+      if (t.status === 'REVERSED') continue;
+      if (isExcludedFromBusinessReporting(t.tripId)) continue;
+      switch (t.type) {
+        case 'TRIP_EARNING':
+          // Gross trip fare only — authoritative for Today’s Earnings + tripCount.
+          gross += t.amountCents;
+          if (t.tripId) tripIds.add(t.tripId);
+          break;
+        case 'PLATFORM_COMMISSION':
+          commission += Math.abs(t.amountCents);
+          break;
+        case 'TIP_CREDIT':
+          tips += t.amountCents;
+          break;
+        case 'CASH_COMMISSION_OWED':
+          cashOwed += t.amountCents;
+          // Do NOT count trips here — legacy rows without TRIP_EARNING are backfilled
+          // via scripts/backfill-trip-earnings.js so tripCount stays aligned with gross.
+          break;
+      }
+    }
+    trips = tripIds.size;
+    return { grossCents: gross, commissionCents: commission, tipsCents: tips, cashCommissionOwedCents: cashOwed, tripCount: trips };
+  }
+
+  return {
+    currency: 'ZAR',
+    wallet: {
+      availableBalanceCents: wallet.availableBalanceCents,
+      pendingBalanceCents: wallet.pendingBalanceCents,
+      cashCommissionOwedCents: wallet.cashCommissionOwedCents,
+      totalEarnedCents: wallet.totalEarnedCents,
+      totalWithdrawnCents: wallet.totalWithdrawnCents,
+    },
+    labels: {
+      available: 'Withdrawable (settled electronic earnings)',
+      pending: 'Pending settlement — not withdrawable yet',
+      cashOwed: 'Cash-trip commission owed to Elite Go (not held as driver funds)',
+    },
+    today: summarize(dayStart),
+    week: summarize(weekStart),
+    month: summarize(monthStart),
+    source: 'driverTransactions + driverWallets (Stage 6 ledger)',
+  };
+}
+
+// ─── Referrals ────────────────────────────────────────────────────────────────
+
+export async function getOrCreateReferralProfile(driverUid: string) {
+  const code = referralCodeFromUid(driverUid);
+  const ref = db.collection('driverReferrals').doc(driverUid);
+  const snap = await ref.get();
+  if (!snap.exists) {
+    const profile = {
+      driverUid,
+      referralCode: code,
+      referralLink: `https://elitego.app/r/${code}`,
+      createdAt: Date.now(),
+      invitedCount: 0,
+      registeredCount: 0,
+      rewardedCount: 0,
+    };
+    await ref.set(profile);
+    await db.collection('referralCodes').doc(code).set({ driverUid, code, createdAt: Date.now() });
+    return profile;
+  }
+  return snap.data()!;
+}
+
+export async function attributeReferral(params: {
+  referralCode: string;
+  newUserUid: string;
+  newUserRole: string;
+}): Promise<{ status: string; message: string }> {
+  const code = params.referralCode.trim().toUpperCase();
+  const codeSnap = await db.collection('referralCodes').doc(code).get();
+  if (!codeSnap.exists) return { status: 'INVALID', message: 'Unknown referral code.' };
+  const referrerUid = codeSnap.data()!.driverUid as string;
+  if (referrerUid === params.newUserUid) {
+    return { status: 'REJECTED', message: 'Self-referrals are not allowed.' };
+  }
+
+  const existing = await db
+    .collection('referralAttributions')
+    .where('referredUid', '==', params.newUserUid)
+    .limit(1)
+    .get();
+  if (!existing.empty) {
+    return { status: 'DUPLICATE', message: 'This account is already attributed to a referral.' };
+  }
+
+  const attrId = crypto.createHash('sha256').update(`${referrerUid}:${params.newUserUid}`).digest('hex').slice(0, 24);
+  await db.collection('referralAttributions').doc(attrId).set({
+    attributionId: attrId,
+    referrerUid,
+    referredUid: params.newUserUid,
+    referralCode: code,
+    status: 'REGISTERED',
+    rewardStatus: 'PENDING_ELIGIBILITY',
+    createdAt: Date.now(),
+    role: params.newUserRole,
+  });
+  await db.collection('driverReferrals').doc(referrerUid).set(
+    { registeredCount: FieldValue.increment(1), invitedCount: FieldValue.increment(1) },
+    { merge: true }
+  );
+  return { status: 'REGISTERED', message: 'Referral attributed. Rewards require verified eligibility and admin rule.' };
+}
+
+export async function listReferralAttributions(driverUid: string) {
+  const snap = await db
+    .collection('referralAttributions')
+    .where('referrerUid', '==', driverUid)
+    .orderBy('createdAt', 'desc')
+    .limit(50)
+    .get();
+  return snap.docs.map((d) => d.data());
+}
+
+export async function getReferralRewardRules() {
+  const snap = await db.collection('referralRewardRules').where('isActive', '==', true).limit(10).get();
+  return snap.docs.map((d) => d.data());
+}
+
+export async function upsertReferralRewardRule(adminUid: string, rule: {
+  rewardCents: number;
+  requireVerifiedDriver: boolean;
+  requireCompletedTrips: number;
+  notes?: string;
+}) {
+  if (!Number.isInteger(rule.rewardCents) || rule.rewardCents < 0) {
+    throw new Error('rewardCents must be a non-negative integer.');
+  }
+  const id = crypto.randomBytes(8).toString('hex');
+  const doc = {
+    ruleId: id,
+    rewardCents: rule.rewardCents,
+    requireVerifiedDriver: !!rule.requireVerifiedDriver,
+    requireCompletedTrips: Math.max(0, Math.floor(rule.requireCompletedTrips ?? 0)),
+    isActive: true,
+    notes: (rule.notes ?? '').slice(0, 500),
+    createdByUid: adminUid,
+    createdAt: Date.now(),
+  };
+  await db.collection('referralRewardRules').doc(id).set(doc);
+  await db.collection('admin_audit_logs').add({
+    action: 'UPSERT_REFERRAL_RULE',
+    adminUid,
+    ruleId: id,
+    timestamp: FieldValue.serverTimestamp(),
+  });
+  return doc;
+}
+
+// ─── Campaigns ────────────────────────────────────────────────────────────────
+
+export async function listActiveCampaigns(driverUid: string) {
+  const now = Date.now();
+  const snap = await db.collection('driverCampaigns').where('isActive', '==', true).limit(50).get();
+  const progressSnap = await db.collection('users').doc(driverUid).collection('campaignProgress').get();
+  const progressById = new Map(progressSnap.docs.map((d) => [d.id, d.data()]));
+
+  return snap.docs
+    .map((d) => d.data())
+    .filter((c) => (c.startsAt ?? 0) <= now && (c.endsAt == null || c.endsAt >= now))
+    .map((c) => {
+      const progress = progressById.get(c.campaignId) ?? { completedCount: 0, status: 'ELIGIBLE' };
+      return {
+        ...c,
+        progress: {
+          completedCount: progress.completedCount ?? 0,
+          status: progress.status ?? 'ELIGIBLE',
+          note: 'Progress is based on verified completed trips only. Rewards require backend eligibility checks.',
+        },
+      };
+    });
+}
+
+export async function createCampaign(adminUid: string, body: {
+  title: string;
+  description: string;
+  campaignType: 'PEAK_HOUR' | 'WEEKEND' | 'MILESTONE' | 'GENERAL';
+  startsAt: number;
+  endsAt: number;
+  targetTripCount: number;
+  rewardCents: number;
+  terms: string;
+}) {
+  if (!body.title?.trim()) throw new Error('title required');
+  if (!Number.isInteger(body.rewardCents) || body.rewardCents < 0) throw new Error('rewardCents invalid');
+  const id = crypto.randomBytes(8).toString('hex');
+  const doc = {
+    campaignId: id,
+    title: body.title.slice(0, 120),
+    description: body.description.slice(0, 1000),
+    campaignType: body.campaignType,
+    startsAt: body.startsAt,
+    endsAt: body.endsAt,
+    targetTripCount: Math.max(1, Math.floor(body.targetTripCount || 1)),
+    rewardCents: body.rewardCents,
+    terms: (body.terms ?? '').slice(0, 2000),
+    isActive: true,
+    createdByUid: adminUid,
+    createdAt: Date.now(),
+  };
+  await db.collection('driverCampaigns').doc(id).set(doc);
+  await db.collection('admin_audit_logs').add({
+    action: 'CREATE_DRIVER_CAMPAIGN',
+    adminUid,
+    campaignId: id,
+    timestamp: FieldValue.serverTimestamp(),
+  });
+  return doc;
+}
+
+// ─── Performance ──────────────────────────────────────────────────────────────
+
+export async function getDriverPerformance(driverUid: string) {
+  const { getPerformanceFromOfferHistory } = await import('./driverPortalIntegrity');
+  return getPerformanceFromOfferHistory(driverUid);
+}
+
+// ─── Demand (aggregated, real data only) ──────────────────────────────────────
+
+export async function getDemandSummary() {
+  const since = Date.now() - 2 * 60 * 60 * 1000; // last 2 hours
+  const snap = await db
+    .collection('trips')
+    .where('createdAt', '>=', since)
+    .limit(200)
+    .get();
+
+  const buckets = new Map<string, { count: number; latSum: number; lngSum: number; label: string }>();
+  for (const doc of snap.docs) {
+    const t = doc.data();
+    const pickup = t.pickupLocation ?? {};
+    const lat = Number(pickup.latitude);
+    const lng = Number(pickup.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+    // ~1.1km grid
+    const key = `${lat.toFixed(2)},${lng.toFixed(2)}`;
+    const addr = String(pickup.address ?? key).split(',')[0].slice(0, 40);
+    const b = buckets.get(key) ?? { count: 0, latSum: 0, lngSum: 0, label: addr };
+    b.count++;
+    b.latSum += lat;
+    b.lngSum += lng;
+    buckets.set(key, b);
+  }
+
+  const areas = selectSufficientDemandAreas(
+    [...buckets.entries()].map(([, b]) => ({
+      label: b.label,
+      requestCount: b.count,
+      latitude: b.latSum / b.count,
+      longitude: b.lngSum / b.count,
+    }))
+  );
+
+  const sufficient = areas.length > 0;
+  return {
+    windowHours: 2,
+    generatedAt: Date.now(),
+    sufficient,
+    status: sufficient ? 'AVAILABLE' : 'INSUFFICIENT_DATA',
+    areas,
+    note: sufficient
+      ? 'Areas with at least 2 trip requests in the last 2 hours. Does not guarantee new offers.'
+      : 'Not enough recent trip requests to show demand areas. Check back later.',
+  };
+}
+
+// ─── Goals ────────────────────────────────────────────────────────────────────
+
+export async function getDriverGoals(driverUid: string) {
+  const snap = await db.collection('users').doc(driverUid).collection('goals').doc('weekly').get();
+  const goal = snap.exists
+    ? snap.data()!
+    : { tripGoal: 0, earningsGoalCents: 0, enabled: false, updatedAt: 0 };
+  const dash = await getEarningsDashboard(driverUid);
+  return {
+    goal: {
+      tripGoal: goal.tripGoal ?? 0,
+      earningsGoalCents: goal.earningsGoalCents ?? 0,
+      enabled: !!goal.enabled,
+      updatedAt: goal.updatedAt ?? 0,
+    },
+    progress: {
+      tripsCompletedThisWeek: dash.week.tripCount,
+      grossEarningsCentsThisWeek: dash.week.grossCents,
+    },
+    message:
+      goal.enabled && goal.tripGoal > 0 && dash.week.tripCount >= goal.tripGoal
+        ? 'Weekly trip goal reached — well done.'
+        : goal.enabled
+          ? 'Keep going — progress is based on completed trips and ledger earnings only.'
+          : 'Optional goals are off. Enable them anytime — no pressure.',
+  };
+}
+
+export async function setDriverGoals(
+  driverUid: string,
+  input: { tripGoal?: number; earningsGoalCents?: number; enabled?: boolean }
+) {
+  const doc = {
+    tripGoal: Math.max(0, Math.floor(input.tripGoal ?? 0)),
+    earningsGoalCents: Math.max(0, Math.floor(input.earningsGoalCents ?? 0)),
+    enabled: input.enabled ?? false,
+    updatedAt: Date.now(),
+  };
+  await db.collection('users').doc(driverUid).collection('goals').doc('weekly').set(doc);
+  return doc;
+}
+
+// ─── Announcements ────────────────────────────────────────────────────────────
+
+export async function listAnnouncements(driverUid: string) {
+  // Single-field order only. A where+orderBy pair needs a composite index that
+  // production does not have, and that made the driver announcements screen fail.
+  const snap = await db
+    .collection('driverAnnouncements')
+    .orderBy('createdAt', 'desc')
+    .limit(40)
+    .get();
+  const reads = await db.collection('users').doc(driverUid).collection('announcementReads').get();
+  const readIds = new Set(reads.docs.map((d) => d.id));
+  return snap.docs.filter((d) => d.data().isActive !== false).map((d) => {
+    const a = d.data();
+    return {
+      ...a,
+      announcementId: d.id,
+      isRead: readIds.has(d.id),
+    };
+  });
+}
+
+export async function markAnnouncementRead(driverUid: string, announcementId: string) {
+  await db
+    .collection('users')
+    .doc(driverUid)
+    .collection('announcementReads')
+    .doc(announcementId)
+    .set({ readAt: Date.now() });
+}
+
+export async function createAnnouncement(adminUid: string, body: {
+  title: string;
+  body: string;
+  importance?: 'NORMAL' | 'IMPORTANT';
+}) {
+  const id = crypto.randomBytes(8).toString('hex');
+  const doc = {
+    announcementId: id,
+    title: body.title.slice(0, 120),
+    body: body.body.slice(0, 4000),
+    importance: body.importance === 'IMPORTANT' ? 'IMPORTANT' : 'NORMAL',
+    isActive: true,
+    createdByUid: adminUid,
+    createdAt: Date.now(),
+  };
+  await db.collection('driverAnnouncements').doc(id).set(doc);
+  return doc;
+}
+
+// ─── Support tickets (Communication & Escalation — not Founder Inbox) ─────────
+
+export const SUPPORT_CATEGORIES = [
+  'PAYMENTS',
+  'TRIPS',
+  'ACCOUNT',
+  'VEHICLE',
+  'SAFETY',
+  'TECHNICAL',
+  'SUGGESTIONS',
+  'OTHER',
+] as const;
+
+export const SUPPORT_PRIORITIES = ['NORMAL', 'HIGH', 'URGENT'] as const;
+
+export const SUPPORT_STATUSES = [
+  'RECEIVED',
+  'OPEN',
+  'IN_PROGRESS',
+  'AWAITING_DRIVER',
+  'RESOLVED',
+] as const;
+
+export async function createDriverSupportCase(driverUid: string, input: {
+  category: string;
+  subject: string;
+  description: string;
+  tripId?: string | null;
+  type?: 'SUPPORT' | 'LOST_ITEM' | 'TRIP_ISSUE';
+  priority?: string;
+  attachmentStoragePaths?: string[];
+}) {
+  const id = crypto.randomBytes(10).toString('hex');
+  const referenceNumber = `SUP-${id.slice(0, 8).toUpperCase()}`;
+  const category = (SUPPORT_CATEGORIES as readonly string[]).includes(String(input.category || '').toUpperCase())
+    ? String(input.category).toUpperCase()
+    : 'OTHER';
+  const priority = (SUPPORT_PRIORITIES as readonly string[]).includes(String(input.priority || '').toUpperCase())
+    ? String(input.priority).toUpperCase()
+    : 'NORMAL';
+  const paths = (input.attachmentStoragePaths ?? [])
+    .map((p) => String(p))
+    .filter((p) => p.startsWith(`support_attachments/${driverUid}/`))
+    .slice(0, 5);
+  const now = Date.now();
+  const doc = {
+    caseId: id,
+    referenceNumber,
+    driverUid,
+    passengerUid: null,
+    category,
+    priority,
+    type: input.type ?? 'SUPPORT',
+    subject: input.subject.slice(0, 160),
+    description: input.description.slice(0, 4000),
+    tripId: input.tripId ?? null,
+    attachmentStoragePaths: paths,
+    status: 'RECEIVED',
+    assignedAdminUid: null,
+    escalated: false,
+    thread: [] as any[],
+    receivedAt: now,
+    firstOpenedAt: null as number | null,
+    resolvedAt: null as number | null,
+    staffingNote: 'Response times depend on staffed support hours — not advertised as 24/7.',
+    channel: 'DRIVER_SUPPORT',
+    // Safety reports and identity docs stay in separate workflows
+    createdAt: now,
+    updatedAt: now,
+  };
+  await db.collection('support_cases').doc(id).set(doc);
+  return doc;
+}
+
+export async function listDriverSupportCases(driverUid: string) {
+  const snap = await db
+    .collection('support_cases')
+    .where('driverUid', '==', driverUid)
+    .orderBy('createdAt', 'desc')
+    .limit(40)
+    .get()
+    .catch(async () => {
+      const all = await db.collection('support_cases').where('driverUid', '==', driverUid).limit(40).get();
+      return { docs: all.docs };
+    });
+  return snap.docs.map((d) => d.data());
+}
+
+export async function getDriverSupportCase(driverUid: string, caseId: string) {
+  const snap = await db.collection('support_cases').doc(caseId).get();
+  if (!snap.exists || snap.data()?.driverUid !== driverUid) {
+    throw Object.assign(new Error('Support case not found.'), { status: 404 });
+  }
+  return snap.data();
+}
+
+export async function driverReplySupportCase(driverUid: string, caseId: string, bodyText: string) {
+  const text = String(bodyText || '').trim().slice(0, 4000);
+  if (!text) throw new Error('Reply body required.');
+  const ref = db.collection('support_cases').doc(caseId);
+  const snap = await ref.get();
+  if (!snap.exists || snap.data()?.driverUid !== driverUid) {
+    throw Object.assign(new Error('Support case not found.'), { status: 404 });
+  }
+  const status = snap.data()?.status;
+  if (status === 'RESOLVED') {
+    throw new Error('Case is resolved — reopen before replying.');
+  }
+  const now = Date.now();
+  await ref.update({
+    thread: FieldValue.arrayUnion({
+      entryId: crypto.randomBytes(4).toString('hex'),
+      authorUid: driverUid,
+      authorRole: 'DRIVER',
+      body: text,
+      createdAt: now,
+    }),
+    status: 'OPEN',
+    updatedAt: now,
+  });
+  return (await ref.get()).data();
+}
+
+export async function reopenSupportCase(driverUid: string, caseId: string, note?: string) {
+  const ref = db.collection('support_cases').doc(caseId);
+  const snap = await ref.get();
+  if (!snap.exists || snap.data()?.driverUid !== driverUid) {
+    throw Object.assign(new Error('Support case not found.'), { status: 404 });
+  }
+  if (snap.data()?.status !== 'RESOLVED') {
+    throw new Error('Only resolved cases can be reopened.');
+  }
+  const now = Date.now();
+  await ref.update({
+    status: 'OPEN',
+    resolvedAt: null,
+    reopenedAt: now,
+    thread: FieldValue.arrayUnion({
+      entryId: crypto.randomBytes(4).toString('hex'),
+      authorUid: driverUid,
+      authorRole: 'DRIVER',
+      body: String(note || 'Driver reopened case.').slice(0, 1000),
+      createdAt: now,
+    }),
+    updatedAt: now,
+  });
+  return (await ref.get()).data();
+}
+
+export async function adminListSupportCases(status?: string) {
+  const snap = await db.collection('support_cases').limit(100).get();
+  let rows = snap.docs.map((d) => d.data());
+  if (status) rows = rows.filter((r) => r.status === status);
+  return rows.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+}
+
+export async function adminPatchSupportCase(
+  adminUid: string,
+  caseId: string,
+  body: {
+    status?: string;
+    reply?: string;
+    assignToUid?: string | null;
+    escalate?: boolean;
+    escalateReason?: string;
+  }
+) {
+  const ref = db.collection('support_cases').doc(caseId);
+  const snap = await ref.get();
+  if (!snap.exists) throw new Error('Support case not found.');
+  const data = snap.data()!;
+  if (data.channel === 'FOUNDER' || data.type === 'FOUNDER') {
+    throw Object.assign(new Error('Founder conversations are not accessible via ordinary support tools.'), {
+      status: 403,
+    });
+  }
+  const updates: Record<string, unknown> = { updatedAt: Date.now(), lastAdminUid: adminUid };
+  if (body.status && (SUPPORT_STATUSES as readonly string[]).includes(body.status)) {
+    updates.status = body.status;
+    if (body.status === 'OPEN' && !data.firstOpenedAt) updates.firstOpenedAt = Date.now();
+    if (body.status === 'RESOLVED') {
+      updates.resolvedAt = Date.now();
+      const received = data.receivedAt ?? data.createdAt ?? Date.now();
+      updates.resolutionTimeMs = Date.now() - received;
+    }
+  }
+  if (body.assignToUid !== undefined) updates.assignedAdminUid = body.assignToUid;
+  if (body.escalate) {
+    updates.escalated = true;
+    updates.escalateReason = String(body.escalateReason || '').slice(0, 500);
+    updates.escalatedAt = Date.now();
+    updates.escalatedByUid = adminUid;
+    if (!body.status) updates.status = 'IN_PROGRESS';
+  }
+  if (body.reply) {
+    updates.thread = FieldValue.arrayUnion({
+      entryId: crypto.randomBytes(4).toString('hex'),
+      authorUid: adminUid,
+      authorRole: 'SUPPORT',
+      body: String(body.reply).slice(0, 4000),
+      createdAt: Date.now(),
+    });
+    if (!body.status) updates.status = 'AWAITING_DRIVER';
+    if (!data.firstOpenedAt && !updates.firstOpenedAt) {
+      updates.firstOpenedAt = Date.now();
+      updates.responseTimeMs = Date.now() - (data.receivedAt ?? data.createdAt ?? Date.now());
+    }
+  }
+  await ref.update(updates);
+  await db.collection('admin_audit_logs').add({
+    action: 'SUPPORT_CASE_PATCHED',
+    actorUid: adminUid,
+    caseId,
+    status: body.status ?? null,
+    escalated: !!body.escalate,
+    at: Date.now(),
+    timestamp: FieldValue.serverTimestamp(),
+  });
+  return (await ref.get()).data();
+}

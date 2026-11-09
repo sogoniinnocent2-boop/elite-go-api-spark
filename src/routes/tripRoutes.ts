@@ -1,0 +1,98 @@
+import { Router, Request, Response, NextFunction } from 'express';
+import {
+  generateTripShareToken,
+  revokeTripShareToken,
+  getPassengerTripShares,
+  resolveTripShare,
+  verifyPickupPin,
+  createTrip,
+  acceptTrip,
+  declineTrip,
+  markArrived,
+  completeTrip,
+  cancelTrip,
+  expireTrip,
+  getTripWaiting,
+  tipTrip,
+  confirmTip,
+  changePickup,
+  tripReceipt
+} from '../controllers/tripController';
+import { authenticate } from '../middleware/auth';
+import { requirePassenger, requireDriver } from '../middleware/roles';
+import { sensitiveOperationLimiter, publicResolverLimiter } from '../middleware/rateLimiter';
+import {
+  generateTripShareSchema,
+  verifyPinSchema,
+  createTripSchema,
+  cancelTripSchema,
+  tipTripSchema,
+  changePickupSchema
+} from '../validation/schemas';
+
+const router = Router();
+
+function validateBody(schema: any) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const result = schema.safeParse(req.body);
+    if (!result.success) {
+      console.error('[createTrip validation]', JSON.stringify(result.error.errors));
+      res.status(400).json({
+        error: `Validation error: ${result.error.errors.map((e: any) => `${(e.path || []).join('.')}: ${e.message}`).join('; ')}`,
+        details: result.error.errors
+      });
+      return;
+    }
+    req.body = result.data;
+    next();
+  };
+}
+
+router.post(
+  '/',
+  authenticate,
+  requirePassenger(),
+  sensitiveOperationLimiter,
+  validateBody(createTripSchema),
+  createTrip
+);
+router.get('/:tripId/waiting', authenticate, getTripWaiting);
+router.get('/:tripId/receipt', authenticate, tripReceipt);
+router.post(
+  '/:tripId/tip',
+  authenticate,
+  requirePassenger(),
+  sensitiveOperationLimiter,
+  validateBody(tipTripSchema),
+  tipTrip
+);
+router.post(
+  '/:tripId/tip/confirm',
+  authenticate,
+  requireDriver(),
+  sensitiveOperationLimiter,
+  confirmTip
+);
+router.post(
+  '/:tripId/pickup',
+  authenticate,
+  requirePassenger(),
+  sensitiveOperationLimiter,
+  validateBody(changePickupSchema),
+  changePickup
+);
+router.post('/:tripId/accept', authenticate, sensitiveOperationLimiter, acceptTrip);
+router.post('/:tripId/decline', authenticate, sensitiveOperationLimiter, declineTrip);
+router.post('/:tripId/arrive', authenticate, sensitiveOperationLimiter, markArrived);
+router.post('/:tripId/complete', authenticate, sensitiveOperationLimiter, completeTrip);
+router.post('/:tripId/cancel', authenticate, sensitiveOperationLimiter, validateBody(cancelTripSchema), cancelTrip);
+router.post('/:tripId/expire', authenticate, expireTrip);
+
+router.post('/share', authenticate, sensitiveOperationLimiter, validateBody(generateTripShareSchema), generateTripShareToken);
+router.delete('/share/:shareId', authenticate, revokeTripShareToken);
+router.get('/share', authenticate, getPassengerTripShares);
+router.get('/share/resolve/:token', publicResolverLimiter, resolveTripShare);
+router.get('/share/resolve', publicResolverLimiter, resolveTripShare);
+router.post('/verify-pin', authenticate, sensitiveOperationLimiter, validateBody(verifyPinSchema), verifyPickupPin);
+
+export default router;

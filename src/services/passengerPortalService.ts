@@ -1,0 +1,726 @@
+import crypto from 'crypto';
+import { FieldValue } from 'firebase-admin/firestore';
+import { db } from '../config/firebase';
+import { assertActivePassenger } from '../middleware/roles';
+import { createFareQuote, FareQuoteRequest } from './fareQuoteService';
+
+/** Provider ports — real SMS/call/PSP adapters are not activated in this environment. */
+export interface SmsProvider {
+  readonly name: string;
+  readonly available: boolean;
+  sendOtp(phoneE164: string, code: string): Promise<{ accepted: boolean; providerMessageId?: string; reason?: string }>;
+}
+
+export interface CallMaskingProvider {
+  readonly name: string;
+  readonly available: boolean;
+  createSession(input: {
+    tripId: string;
+    passengerUid: string;
+    driverUid: string;
+  }): Promise<{ accepted: boolean; proxyNumber?: string; reason?: string }>;
+}
+
+export const UnavailableSmsAdapter: SmsProvider = {
+  name: 'unavailable-sms',
+  available: false,
+  async sendOtp() {
+    return {
+      accepted: false,
+      reason: 'SMS provider not configured. Contact verification UI works; delivery is blocked until a gateway is connected.'
+    };
+  }
+};
+
+export const UnavailableCallMaskingAdapter: CallMaskingProvider = {
+  name: 'unavailable-call-mask',
+  available: false,
+  async createSession() {
+    return {
+      accepted: false,
+      reason: 'Masked calling provider not configured. In-app chat remains available.'
+    };
+  }
+};
+
+let smsProvider: SmsProvider = UnavailableSmsAdapter;
+let callProvider: CallMaskingProvider = UnavailableCallMaskingAdapter;
+
+export function setPassengerProviders(opts: { sms?: SmsProvider; call?: CallMaskingProvider }) {
+  if (opts.sms) smsProvider = opts.sms;
+  if (opts.call) callProvider = opts.call;
+}
+
+export function getProviderStatus() {
+  return {
+    sms: { name: smsProvider.name, available: smsProvider.available },
+    callMasking: { name: callProvider.name, available: callProvider.available },
+    payments: { available: false, reason: 'No passenger PSP connected (Stage 3 cash / UNPAID).' }
+  };
+}
+
+export async function quoteFare(passengerUid: string, body: Omit<FareQuoteRequest, 'passengerUid'>) {
+  await assertActivePassenger(passengerUid);
+  return createFareQuote({ ...body, passengerUid });
+}
+
+export async function getPublicDriverCard(passengerUid: string, tripId: string) {
+  await assertActivePassenger(passengerUid);
+  const tripSnap = await db.collection('trips').doc(tripId).get();
+  if (!tripSnap.exists) throw Object.assign(new Error('Trip not found.'), { status: 404 });
+  const trip = tripSnap.data()!;
+  if (trip.passengerUid !== passengerUid) {
+    throw Object.assign(new Error('Trip ownership mismatch.'), { status: 403 });
+  }
+  const driverUid = trip.driverUid as string | undefined;
+  if (!driverUid) {
+    return { tripId, status: trip.status, driver: null };
+  }
+  const driverSnap = await db.collection('users').doc(driverUid).get();
+  const d = driverSnap.exists ? driverSnap.data()! : {};
+  const vehicle = d.vehicleInfo || d.vehicle || {};
+  return {
+    tripId,
+    status: trip.status,
+    driver: {
+      uid: driverUid,
+      displayName: d.fullName || d.displayName || 'Elite Driver',
+      ratingAverage: typeof d.ratingAverage === 'number' ? d.ratingAverage : null,
+      ratingCount: typeof d.ratingCount === 'number' ? d.ratingCount : null,
+      vehicle: {
+        make: vehicle.make || null,
+        model: vehicle.model || null,
+        color: vehicle.color || vehicle.colour || null,
+        registrationNumber: vehicle.registrationNumber || vehicle.plate || null
+      },
+      // Never expose phone/email to passenger card
+      photoUrl: d.photoUrl || d.profilePhotoUrl || null
+    },
+    driverLocation:
+      trip.driverLocation && typeof trip.driverLocation.latitude === 'number'
+        ? {
+            latitude: trip.driverLocation.latitude,
+            longitude: trip.driverLocation.longitude,
+            updatedAt: trip.driverLocation.updatedAt || trip.updatedAt || null
+          }
+        : null
+  };
+}
+
+export async function getPickupPinCentre(passengerUid: string, tripId: string) {
+  await assertActivePassenger(passengerUid);
+  const tripSnap = await db.collection('trips').doc(tripId).get();
+  if (!tripSnap.exists) throw Object.assign(new Error('Trip not found.'), { status: 404 });
+  const trip = tripSnap.data()!;
+  if (trip.passengerUid !== passengerUid) {
+    throw Object.assign(new Error('Trip ownership mismatch.'), { status: 403 });
+  }
+  const active = ['REQUESTED', 'ACCEPTED', 'ARRIVED', 'IN_PROGRESS'].includes(trip.status);
+  let pickupPin: string | null = null;
+  if (active) {
+    const pinSnap = await db.collection('trips').doc(tripId).collection('secure').doc('pin').get();
+    pickupPin = pinSnap.exists ? (pinSnap.data()?.pickupPin as string) || null : null;
+  }
+  return {
+    tripId,
+    status: trip.status,
+    pickupPin,
+    pinVisible: pickupPin != null,
+    guidance:
+      trip.status === 'ARRIVED'
+        ? 'Share this PIN only with the driver who matches the vehicle details.'
+        : 'Your PIN unlocks when the driver is assigned. Keep it private.'
+  };
+}
+
+export const CANCEL_REASON_CODES = [
+  { code: 'CHANGED_PLANS', label: 'Changed my plans' },
+  { code: 'WAIT_TOO_LONG', label: 'Waited too long' },
+  { code: 'WRONG_PICKUP', label: 'Wrong pickup or destination' },
+  { code: 'FOUND_ALTERNATIVE', label: 'Found another ride' },
+  { code: 'DRIVER_ISSUE', label: 'Issue with driver or vehicle' },
+  { code: 'OTHER', label: 'Other' }
+];
+
+export async function requestContactVerification(passengerUid: string, contactId: string) {
+  await assertActivePassenger(passengerUid);
+  const ref = db.collection('users').doc(passengerUid).collection('emergencyContacts').doc(contactId);
+  const snap = await ref.get();
+  if (!snap.exists) throw Object.assign(new Error('Emergency contact not found.'), { status: 404 });
+  const contact = snap.data()!;
+  const phone = String(contact.phone || '');
+  const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+  const expiresAt = Date.now() + 10 * 60 * 1000;
+  const codeHash = crypto.createHash('sha256').update(code).digest('hex');
+  await ref.set(
+    {
+      verification: {
+        status: 'CODE_ISSUED',
+        codeHash,
+        expiresAt,
+        attempts: 0,
+        consentRequired: true,
+        lastRequestedAt: Date.now()
+      }
+    },
+    { merge: true }
+  );
+  const send = await smsProvider.sendOtp(phone, code);
+  // Never return the code in production responses. In unavailable-provider mode we still
+  // omit the code from the API body; emulator tests may read Firestore hash only.
+  return {
+    contactId,
+    verificationStatus: send.accepted ? 'SMS_ACCEPTED' : 'SMS_UNAVAILABLE',
+    provider: smsProvider.name,
+    providerAvailable: smsProvider.available,
+    reason: send.reason || null,
+    expiresAt
+  };
+}
+
+export async function confirmContactVerification(
+  passengerUid: string,
+  contactId: string,
+  code: string,
+  consentToNotify: boolean
+) {
+  await assertActivePassenger(passengerUid);
+  if (!consentToNotify) {
+    throw Object.assign(new Error('Explicit consent is required to verify this contact for trip alerts.'), {
+      status: 400
+    });
+  }
+  const ref = db.collection('users').doc(passengerUid).collection('emergencyContacts').doc(contactId);
+  const snap = await ref.get();
+  if (!snap.exists) throw Object.assign(new Error('Emergency contact not found.'), { status: 404 });
+  const contact = snap.data()!;
+  const verification = contact.verification || {};
+  if (!verification.codeHash || !verification.expiresAt) {
+    throw Object.assign(new Error('No verification in progress. Request a code first.'), { status: 400 });
+  }
+  if (Date.now() > verification.expiresAt) {
+    throw Object.assign(new Error('Verification code expired.'), { status: 400 });
+  }
+  const attempts = (verification.attempts || 0) + 1;
+  if (attempts > 5) {
+    throw Object.assign(new Error('Too many verification attempts.'), { status: 429 });
+  }
+  const hash = crypto.createHash('sha256').update(String(code).trim()).digest('hex');
+  if (hash !== verification.codeHash) {
+    await ref.set({ verification: { ...verification, attempts } }, { merge: true });
+    throw Object.assign(new Error('Incorrect verification code.'), { status: 400 });
+  }
+  await ref.set(
+    {
+      verification: {
+        status: 'VERIFIED',
+        verifiedAt: Date.now(),
+        consentToNotify: true,
+        consentAt: Date.now(),
+        codeHash: FieldValue.delete(),
+        expiresAt: FieldValue.delete(),
+        attempts
+      },
+      isVerified: true
+    },
+    { merge: true }
+  );
+  return { contactId, verified: true, consentToNotify: true };
+}
+
+export async function createMaskedCallSession(passengerUid: string, tripId: string) {
+  await assertActivePassenger(passengerUid);
+  const tripSnap = await db.collection('trips').doc(tripId).get();
+  if (!tripSnap.exists) throw Object.assign(new Error('Trip not found.'), { status: 404 });
+  const trip = tripSnap.data()!;
+  if (trip.passengerUid !== passengerUid) {
+    throw Object.assign(new Error('Trip ownership mismatch.'), { status: 403 });
+  }
+  if (!trip.driverUid) {
+    throw Object.assign(new Error('No driver assigned yet.'), { status: 400 });
+  }
+  if (!['ACCEPTED', 'ARRIVED', 'IN_PROGRESS'].includes(trip.status)) {
+    throw Object.assign(new Error('Calling is only available during an active trip.'), { status: 400 });
+  }
+  const session = await callProvider.createSession({
+    tripId,
+    passengerUid,
+    driverUid: trip.driverUid
+  });
+  const record = {
+    tripId,
+    passengerUid,
+    driverUid: trip.driverUid,
+    provider: callProvider.name,
+    available: callProvider.available,
+    accepted: session.accepted,
+    proxyNumber: session.proxyNumber || null,
+    reason: session.reason || null,
+    createdAt: Date.now()
+  };
+  const id = crypto.randomBytes(8).toString('hex');
+  await db.collection('callMaskSessions').doc(id).set(record);
+  return { sessionId: id, ...record };
+}
+
+export async function submitSafetyCheckIn(passengerUid: string, body: {
+  tripId: string;
+  feelingSafe: boolean;
+  note?: string;
+  latitude?: number;
+  longitude?: number;
+}) {
+  await assertActivePassenger(passengerUid);
+  const tripSnap = await db.collection('trips').doc(body.tripId).get();
+  if (!tripSnap.exists) throw Object.assign(new Error('Trip not found.'), { status: 404 });
+  const trip = tripSnap.data()!;
+  if (trip.passengerUid !== passengerUid) {
+    throw Object.assign(new Error('Trip ownership mismatch.'), { status: 403 });
+  }
+  const id = crypto.randomBytes(8).toString('hex');
+  const record = {
+    checkInId: id,
+    tripId: body.tripId,
+    passengerUid,
+    feelingSafe: body.feelingSafe === true,
+    note: body.note || null,
+    location:
+      typeof body.latitude === 'number' && typeof body.longitude === 'number'
+        ? { latitude: body.latitude, longitude: body.longitude }
+        : null,
+    createdAt: Date.now()
+  };
+  await db.collection('safetyCheckIns').doc(id).set(record);
+  if (!record.feelingSafe) {
+    await db.collection('safety_incidents').add({
+      type: 'CHECK_IN_UNSAFE',
+      source: 'PASSENGER_CHECK_IN',
+      tripId: body.tripId,
+      passengerUid,
+      status: 'SUBMITTED',
+      note: body.note || null,
+      createdAt: Date.now()
+    });
+  }
+  return record;
+}
+
+export async function getOrCreateRewardsWallet(passengerUid: string) {
+  await assertActivePassenger(passengerUid);
+  const ref = db.collection('passengerRewards').doc(passengerUid);
+  const snap = await ref.get();
+  if (!snap.exists) {
+    const fresh = {
+      passengerUid,
+      pointsBalance: 0,
+      lifetimePoints: 0,
+      tier: 'MEMBER',
+      currencyNote: 'Points have no cash value until a rewards redemption partner is connected.',
+      updatedAt: Date.now()
+    };
+    await ref.set(fresh);
+    return fresh;
+  }
+  return snap.data();
+}
+
+export async function awardTripCompletionPoints(passengerUid: string, tripId: string, fareCents: number) {
+  // Called from completion path optionally — idempotent per trip
+  const ledgerRef = db.collection('passengerRewardLedger').doc(`${passengerUid}_${tripId}`);
+  const existing = await ledgerRef.get();
+  if (existing.exists) return existing.data();
+  const points = Math.max(0, Math.floor((fareCents || 0) / 100)); // 1 point per ZAR
+  const walletRef = db.collection('passengerRewards').doc(passengerUid);
+  await db.runTransaction(async (tx) => {
+    const w = await tx.get(walletRef);
+    const cur = w.exists ? w.data()! : { pointsBalance: 0, lifetimePoints: 0, tier: 'MEMBER' };
+    const next = {
+      passengerUid,
+      pointsBalance: (cur.pointsBalance || 0) + points,
+      lifetimePoints: (cur.lifetimePoints || 0) + points,
+      tier: cur.tier || 'MEMBER',
+      currencyNote: 'Points have no cash value until a rewards redemption partner is connected.',
+      updatedAt: Date.now()
+    };
+    tx.set(walletRef, next, { merge: true });
+    tx.set(ledgerRef, {
+      passengerUid,
+      tripId,
+      points,
+      fareCents,
+      createdAt: Date.now(),
+      type: 'TRIP_COMPLETION'
+    });
+  });
+  return (await ledgerRef.get()).data();
+}
+
+export async function getMembership(passengerUid: string) {
+  await assertActivePassenger(passengerUid);
+  const ref = db.collection('passengerMemberships').doc(passengerUid);
+  const snap = await ref.get();
+  if (!snap.exists) {
+    return {
+      passengerUid,
+      tier: 'FREE',
+      status: 'INACTIVE',
+      paid: false,
+      paymentAvailable: false,
+      message: 'Membership entitlements require a payment provider before paid activation.'
+    };
+  }
+  return snap.data();
+}
+
+export async function listPromotions(passengerUid: string) {
+  await assertActivePassenger(passengerUid);
+  const snap = await db.collection('passengerPromotions').where('active', '==', true).limit(50).get();
+  return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+}
+
+export async function validateVoucher(passengerUid: string, code: string) {
+  await assertActivePassenger(passengerUid);
+  const normalized = code.trim().toUpperCase();
+  const snap = await db
+    .collection('passengerPromotions')
+    .where('code', '==', normalized)
+    .where('active', '==', true)
+    .limit(1)
+    .get();
+  if (snap.empty) {
+    return { valid: false, reason: 'Voucher not found or inactive.' };
+  }
+  const promo = snap.docs[0].data();
+  return {
+    valid: true,
+    promotionId: snap.docs[0].id,
+    code: normalized,
+    percentOff: promo.percentOff ?? null,
+    amountOffCents: promo.amountOffCents ?? null,
+    message: promo.description || 'Voucher accepted for eligible trips.'
+  };
+}
+
+export async function submitTripRating(passengerUid: string, body: {
+  tripId: string;
+  rating: number;
+  compliments?: string[];
+  comment?: string;
+}) {
+  await assertActivePassenger(passengerUid);
+  if (!Number.isFinite(body.rating) || body.rating < 1 || body.rating > 5) {
+    throw Object.assign(new Error('Rating must be between 1 and 5.'), { status: 400 });
+  }
+  const tripSnap = await db.collection('trips').doc(body.tripId).get();
+  if (!tripSnap.exists) throw Object.assign(new Error('Trip not found.'), { status: 404 });
+  const trip = tripSnap.data()!;
+  if (trip.passengerUid !== passengerUid) {
+    throw Object.assign(new Error('Trip ownership mismatch.'), { status: 403 });
+  }
+  if (trip.status !== 'COMPLETED') {
+    throw Object.assign(new Error('Only completed trips can be rated.'), { status: 400 });
+  }
+  const ratingId = `${body.tripId}_${passengerUid}`;
+  const existing = await db.collection('tripRatings').doc(ratingId).get();
+  if (existing.exists) {
+    throw Object.assign(new Error('This trip has already been rated.'), { status: 409 });
+  }
+  if (typeof trip.passengerRating === 'number') {
+    throw Object.assign(new Error('This trip has already been rated.'), { status: 409 });
+  }
+  const record = {
+    ratingId,
+    tripId: body.tripId,
+    passengerUid,
+    driverUid: trip.driverUid || null,
+    rating: Math.round(body.rating),
+    compliments: Array.isArray(body.compliments) ? body.compliments.slice(0, 8) : [],
+    comment: body.comment ? String(body.comment).slice(0, 500) : null,
+    createdAt: Date.now()
+  };
+  await db.collection('tripRatings').doc(ratingId).set(record);
+  // Mirror onto trip so Activity history can hide the Rate CTA without a second join.
+  await tripSnap.ref.update({
+    passengerRating: record.rating,
+    ratedAt: record.createdAt,
+    updatedAt: record.createdAt
+  });
+  return record;
+}
+
+export async function getJourneyInsights(passengerUid: string) {
+  await assertActivePassenger(passengerUid);
+  const snap = await db.collection('trips').where('passengerUid', '==', passengerUid).get();
+  let completed = 0;
+  let cancelled = 0;
+  let spendCents = 0;
+  snap.docs.forEach((d) => {
+    const t = d.data();
+    if (t.status === 'COMPLETED') {
+      completed += 1;
+      spendCents += typeof t.finalFareCents === 'number' ? t.finalFareCents : fareEstimateCents(t);
+    } else if (t.status === 'CANCELLED') {
+      cancelled += 1;
+    }
+  });
+  return {
+    passengerUid,
+    completedTrips: completed,
+    cancelledTrips: cancelled,
+    estimatedSpendCents: spendCents,
+    currency: 'ZAR',
+    note: 'Insights are derived from your trip history on this account.'
+  };
+}
+
+function fareEstimateCents(t: FirebaseFirestore.DocumentData): number {
+  if (typeof t.fareEstimateCents === 'number') return t.fareEstimateCents;
+  if (typeof t.fareEstimate === 'number') return Math.round(t.fareEstimate * 100);
+  return 0;
+}
+
+export async function getPassengerPreferences(passengerUid: string) {
+  await assertActivePassenger(passengerUid);
+  const snap = await db.collection('users').doc(passengerUid).collection('private').doc('preferences').get();
+  return snap.exists
+    ? snap.data()
+    : {
+        quietRide: false,
+        temperaturePreference: 'NORMAL',
+        accessibilityNotes: '',
+        preferredLanguage: 'en',
+        tripUpdatePush: true,
+        marketingPush: false
+      };
+}
+
+export async function updatePassengerPreferences(passengerUid: string, prefs: Record<string, unknown>) {
+  await assertActivePassenger(passengerUid);
+  const allowed = [
+    'quietRide',
+    'temperaturePreference',
+    'accessibilityNotes',
+    'preferredLanguage',
+    'tripUpdatePush',
+    'marketingPush'
+  ];
+  const clean: Record<string, unknown> = { updatedAt: Date.now() };
+  for (const key of allowed) {
+    if (key in prefs) clean[key] = prefs[key];
+  }
+  await db
+    .collection('users')
+    .doc(passengerUid)
+    .collection('private')
+    .doc('preferences')
+    .set(clean, { merge: true });
+  return getPassengerPreferences(passengerUid);
+}
+
+export async function createSupportCase(passengerUid: string, body: {
+  subject: string;
+  category: string;
+  message: string;
+  tripId?: string;
+}) {
+  await assertActivePassenger(passengerUid);
+  const id = crypto.randomBytes(10).toString('hex');
+  const record = {
+    caseId: id,
+    passengerUid,
+    subject: String(body.subject || '').slice(0, 120),
+    category: String(body.category || 'GENERAL').slice(0, 40),
+    message: String(body.message || '').slice(0, 2000),
+    tripId: body.tripId || null,
+    status: 'OPEN',
+    createdAt: Date.now(),
+    updatedAt: Date.now()
+  };
+  await db.collection('support_cases').doc(id).set(record);
+  return record;
+}
+
+export async function listSupportCases(passengerUid: string) {
+  await assertActivePassenger(passengerUid);
+  const snap = await db.collection('support_cases').where('passengerUid', '==', passengerUid).limit(50).get();
+  return snap.docs.map((d) => d.data());
+}
+
+export async function runPersonalAssistant(passengerUid: string, prompt: string) {
+  await assertActivePassenger(passengerUid);
+  const q = String(prompt || '').toLowerCase();
+  let reply =
+    'I can help with booking tips, safety, PIN sharing, cancellations, and account settings. Ask me a specific question.';
+  if (q.includes('pin')) {
+    reply = 'Your pickup PIN is shown on the active trip card when a driver is assigned. Share it only with that driver.';
+  } else if (q.includes('cancel')) {
+    reply = 'Open the Cancellation Centre on your active trip or Activity card, choose a reason, then confirm. Policies may apply after the driver accepts.';
+  } else if (q.includes('sos') || q.includes('emergency')) {
+    reply = 'Open Safety Centre → hold SOS. Verified emergency contacts can receive share links. SOS creates an incident for Elite Go support — it does not auto-dial 10111 unless a dispatch provider is connected.';
+  } else if (q.includes('fare') || q.includes('price')) {
+    reply = 'Fares are quoted by the server before you request. Look for the fare breakdown and protection badge on the booking sheet.';
+  } else if (q.includes('reward') || q.includes('point')) {
+    reply = 'Elite Rewards points accrue after completed trips. Points have no cash value until a redemption partner is connected.';
+  } else if (q.includes('lost') || q.includes('left behind') || q.includes('forgot')) {
+    reply =
+      'Open Support Centre → choose category LOST_ITEM, describe the item and trip if known. Elite Go cannot guarantee recovery; we route the case to operations.';
+  } else if (q.includes('share') || q.includes('trip link')) {
+    reply =
+      'On an accepted trip, open Share, pick a verified emergency contact, then generate a link. Links expire after 4 hours, when revoked, or when the trip ends.';
+  } else if (q.includes('chat') || q.includes('message driver')) {
+    reply =
+      'Chat opens from the active trip banner after a driver accepts. Messages are only for that trip and require ACCEPTED, ARRIVED, or IN_PROGRESS status.';
+  } else if (q.includes('membership') || q.includes('subscribe')) {
+    reply =
+      'Membership status is shown under Services. Paid plans need a payment provider — Elite Go will not simulate a successful payment.';
+  } else if (q.includes('language') || q.includes('isizulu') || q.includes('afrikaans') || q.includes('zul')) {
+    reply =
+      'Open Profile → Settings → Language Preference to switch English, isiZulu, or Afrikaans. The choice is saved on this device.';
+  } else if (q.includes('pickup') || q.includes('pin on map')) {
+    reply =
+      'Before confirming, tap the map or drag the pickup pin to the legal curb, then tap Confirm Pickup Location for Pickup Intelligence tips.';
+  } else if (q.includes('voucher') || q.includes('promo') || q.includes('promotion') || q.includes('discount')) {
+    reply =
+      'Open Promotions under Services, enter a voucher code, then Validate. Invalid or expired codes are rejected by the server — Elite Go never invents a discount.';
+  } else if (q.includes('check-in') || q.includes('check in') || q.includes('feel safe')) {
+    reply =
+      'During an active trip, open Safety Centre → Safety Check-In. Feeling unsafe creates a support incident for Elite Go operations; it does not auto-dial 10111.';
+  } else if (q.includes('preference') || q.includes('cabin') || q.includes('quiet ride')) {
+    reply =
+      'Open Ride Preferences under Services to save cabin notes and driver notes. Preferences sync to your passenger profile for future trips.';
+  } else if (q.includes('insight') || q.includes('journey history') || q.includes('stats')) {
+    reply =
+      'Journey Insights under Services summarises completed trips from your account. Counts come from the server, not estimated on-device.';
+  }
+  const logId = crypto.randomBytes(6).toString('hex');
+  await db.collection('assistantLogs').doc(logId).set({
+    passengerUid,
+    prompt: String(prompt).slice(0, 500),
+    reply,
+    createdAt: Date.now(),
+    mode: 'RULE_BASED'
+  });
+  return { reply, mode: 'RULE_BASED', providers: getProviderStatus() };
+}
+
+export async function getSuggestions(passengerUid: string) {
+  await assertActivePassenger(passengerUid);
+  const places = await db.collection('users').doc(passengerUid).collection('savedPlaces').limit(5).get();
+  const history = await db
+    .collection('trips')
+    .where('passengerUid', '==', passengerUid)
+    .limit(20)
+    .get();
+  const recentDest = history.docs
+    .map((d) => d.data()?.destination)
+    .filter(Boolean)
+    .slice(0, 3);
+  return {
+    savedPlaces: places.docs.map((d) => ({ id: d.id, ...d.data() })),
+    recentDestinations: recentDest,
+    tips: [
+      'Save Home and Work for one-tap booking.',
+      'Confirm your pickup pin on the map before requesting.',
+      'Add a verified emergency contact in Safety Centre.'
+    ]
+  };
+}
+
+/**
+ * Pickup Intelligence — contextual tips for meeting the driver (no paid map-provider dependency).
+ */
+export async function getPickupIntelligence(
+  passengerUid: string,
+  input: {
+    address?: string;
+    latitude?: number;
+    longitude?: number;
+    pickupNotes?: string;
+    confirmed?: boolean;
+  }
+) {
+  await assertActivePassenger(passengerUid);
+  const address = String(input.address || '').trim();
+  const notes = String(input.pickupNotes || '').trim();
+  const tips: string[] = [];
+  const hazards: string[] = [];
+
+  if (!input.confirmed) {
+    tips.push('Confirm the map pin so the driver navigates to the exact curb, not a nearby street.');
+  } else {
+    tips.push('Pickup pin confirmed. Stay visible and keep your phone available for the driver.');
+  }
+
+  if (!notes) {
+    tips.push('Add a landmark (gate, colour of wall, shop name) if the entrance is hard to spot.');
+  } else if (notes.length < 8) {
+    tips.push('Make the landmark note more specific — drivers scan notes while approaching.');
+  } else {
+    tips.push('Landmark note will be shared with your matched driver.');
+  }
+
+  const lower = `${address} ${notes}`.toLowerCase();
+  if (/(school|clinic|hospital|mall|station|taxi)/.test(lower)) {
+    tips.push('Busy venue detected — meet at a legal passenger loading bay, not in the travel lane.');
+  }
+  if (/(highway|freeway|n4|r24|on-ramp)/.test(lower)) {
+    hazards.push('Avoid requesting pickup on highway shoulders or on-ramps.');
+  }
+  if (!(Number.isFinite(input.latitude) && Number.isFinite(input.longitude))) {
+    hazards.push('Pickup coordinates missing — re-select the pin on the map.');
+  }
+
+  return {
+    address: address || null,
+    confirmed: input.confirmed === true,
+    hasNotes: notes.length > 0,
+    tips,
+    hazards,
+    meetingHint: notes
+      ? `Meet at: ${notes.slice(0, 120)}`
+      : address
+        ? `Meet near: ${address.slice(0, 80)}`
+        : 'Confirm pickup on the map before requesting.'
+  };
+}
+
+/** Confirm a passenger profile selfie already uploaded to private Storage. */
+export async function confirmPassengerProfilePhoto(
+  passengerUid: string,
+  body: { storagePath: string; mimeType?: string; byteSize?: number }
+) {
+  await assertActivePassenger(passengerUid);
+  const path = String(body.storagePath || '').trim();
+  const prefix = `passengers/${passengerUid}/`;
+  if (!path.startsWith(prefix) || !path.includes('profile_selfie_')) {
+    throw Object.assign(
+      new Error('storagePath must be under passengers/{uid}/profile_selfie_*.jpg'),
+      { status: 400 }
+    );
+  }
+  try {
+    const { getStorage } = await import('firebase-admin/storage');
+    const [exists] = await getStorage().bucket().file(path).exists();
+    if (!exists) {
+      throw Object.assign(new Error('Storage object does not exist.'), { status: 400 });
+    }
+  } catch (e: any) {
+    if (String(e.message || '').includes('does not exist')) throw e;
+    // Soft-continue when Storage Admin is unavailable in local/dev — path still recorded.
+  }
+  const userRef = db.collection('users').doc(passengerUid);
+  await userRef.set(
+    {
+      photoUrl: path,
+      profilePhotoStoragePath: path,
+      profilePhotoUpdatedAt: Date.now(),
+      updatedAt: FieldValue.serverTimestamp()
+    },
+    { merge: true }
+  );
+  return {
+    photoUrl: path,
+    storagePath: path,
+    note: 'Profile photo updated. This is not identity verification.'
+  };
+}
