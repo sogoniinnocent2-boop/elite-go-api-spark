@@ -147,7 +147,7 @@ export async function sendNotificationToUser(
   recipientRole: string,
   payload: NotificationPayload,
   options: SendToUserOptions
-): Promise<void> {
+): Promise<NotificationStatus> {
   const idempotencyKey =
     options.idempotencyKey ??
     `${options.eventType}-${uid}-${options.tripId ?? 'no-trip'}-${Date.now()}`;
@@ -157,7 +157,7 @@ export async function sendNotificationToUser(
     // Dedup check
     const existing = await db.collection('notificationLogs').doc(logId).get();
     if (existing.exists && existing.data()?.status === 'SENT') {
-      return; // Already delivered — skip
+      return 'SENT'; // Already delivered — skip
     }
 
     const tokens = await getActiveTokensForUser(uid);
@@ -178,7 +178,7 @@ export async function sendNotificationToUser(
       console.log(
         `[NotificationService] EMULATOR_SKIP — ${options.eventType} to ${uid} (${tokens.length} tokens)`
       );
-      return;
+      return 'EMULATOR_SKIP';
     }
 
     if (tokens.length === 0) {
@@ -194,7 +194,7 @@ export async function sendNotificationToUser(
         failureReasons: ['No active device tokens registered for this user'],
         tokenCount: 0,
       });
-      return;
+      return 'NO_TOKENS';
     }
 
     const message: admin.messaging.MulticastMessage = {
@@ -264,6 +264,7 @@ export async function sendNotificationToUser(
       failureReasons,
       tokenCount: tokens.length,
     });
+    return status;
   } catch (err: any) {
     console.error(`[NotificationService] Unexpected error for ${options.eventType} → ${uid}:`, err.message);
     // Attempt to log the failure without re-throwing
@@ -283,6 +284,7 @@ export async function sendNotificationToUser(
         createdAt: FieldValue.serverTimestamp(),
       }, { merge: true });
     } catch { /* swallow */ }
+    return 'FAILED';
   }
 }
 

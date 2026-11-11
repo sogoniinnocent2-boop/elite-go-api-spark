@@ -5,9 +5,12 @@
   "main": "dist/server.js",
   "scripts": {
     "build": "tsc",
+    "build:verify": "npm run build && node scripts/verifyOfferTtlConsistency.js",
+    "verify:offer-ttl": "node scripts/verifyOfferTtlConsistency.js",
     "start": "node dist/server.js",
     "dev": "ts-node-dev --respawn --transpile-only src/server.ts",
-    "test": "jest --runInBand --detectOpenHandles"
+    "test": "jest --runInBand --detectOpenHandles",
+    "test:offer-safety": "jest --runInBand --detectOpenHandles --testPathPattern=offerSafetyRegression && jest --runInBand --detectOpenHandles --testPathPattern=offerTtlLifecycle && jest --runInBand --detectOpenHandles --testPathPattern=buildOfferTtlConsistency"
   },
   "dependencies": {
     "cors": "^2.8.5",

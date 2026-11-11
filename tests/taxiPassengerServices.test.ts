@@ -60,7 +60,7 @@ describe('local taxi requests', () => {
 });
 
 describe('school and work contracts', () => {
-  it('hides another parent\'s learner and requires a code before handover', async () => {
+  it('runs school request → accept → confirm, records absence, and keeps learner PII first-name-only', async () => {
     const db = createMemoryDb();
     await db.set(COL.operators, 'driver-1', {
       uid: 'driver-1',
@@ -71,6 +71,7 @@ describe('school and work contracts', () => {
     const learner = await passenger.saveLearner(db, 'parent-1', {
       firstName: 'Lerato',
       schoolName: 'Boitekong Primary',
+      grade: 'Grade 4',
       pickupArea: 'Boitekong',
       dropoffArea: 'Boitekong Primary',
     });
@@ -79,7 +80,14 @@ describe('school and work contracts', () => {
       learnerId: learner.learnerId,
       plan: 'MONTHLY',
       direction: 'BOTH',
+      days: ['MON', 'TUE', 'WED', 'THU', 'FRI'],
+      morningTime: '06:30',
+      afternoonTime: '14:00',
     });
+    expect(request.learnerFirstName).toBe('Lerato');
+    expect(request.grade).toBe('Grade 4');
+    expect(JSON.stringify(request)).not.toMatch(/surname|idNumber|address/i);
+    expect(await passenger.mySchoolRequests(db, 'parent-1')).toHaveLength(1);
     await expect(passenger.acceptSchoolRequest(db, 'local-only', request.requestId, 80000)).rejects.toMatchObject({
       code: 'NOT_SCHOOL_DRIVER',
     });
@@ -88,9 +96,22 @@ describe('school and work contracts', () => {
       code: 'ALREADY_TAKEN',
     });
     expect(proposed.paymentLabel).toBe('Pending');
+    expect(proposed.grade).toBe('Grade 4');
     const confirmed = await passenger.confirmSchoolContract(db, 'parent-1', proposed.contractId);
     expect(confirmed.paymentStatus).toBe('DUE');
     expect(confirmed.paymentLabel).not.toMatch(/^Paid$/);
+    const absenceDate = new Date().toISOString().slice(0, 10);
+    const absence = await passenger.reportSchoolAbsence(db, 'parent-1', proposed.contractId, {
+      date: absenceDate,
+      reason: 'Clinic appointment',
+    });
+    expect(absence.reason).toBe('Clinic appointment');
+    await expect(
+      passenger.reportSchoolAbsence(db, 'parent-2', proposed.contractId, { date: absenceDate, reason: 'Nope' })
+    ).rejects.toMatchObject({ code: 'NOT_YOUR_CONTRACT' });
+    const manifest = await passenger.schoolDailyManifest(db, 'driver-1', absenceDate);
+    expect(manifest.absent).toHaveLength(1);
+    expect(manifest.learners.find((row: any) => row.contractId === proposed.contractId)).toBeUndefined();
     await expect(
       passenger.recordSchoolAttendance(db, 'driver-1', proposed.contractId, { event: 'PICKUP', code: 'WRONG' })
     ).rejects.toMatchObject({ code: 'BAD_CODE' });
@@ -99,40 +120,87 @@ describe('school and work contracts', () => {
       code: confirmed.pickupCode,
     });
     expect(attendance.event).toBe('PICKUP');
+    const history = await passenger.schoolContractHistory(db, 'parent-1', proposed.contractId);
+    expect(history.attendance).toHaveLength(1);
+    expect(history.absences).toHaveLength(1);
     const paid = await passenger.confirmSchoolPayment(db, 'driver-1', proposed.contractId, 'CASH-WEEK-1');
     expect(paid.paymentLabel).toBe(paymentLabel('PAID_OPERATOR_CONFIRMED'));
     expect(paid.independentlyVerified).toBe(false);
   });
 
-  it('lets one driver accept a work request and blocks a second', async () => {
+  it('runs work request → accept → confirm with employer registration and payment model label', async () => {
     const db = createMemoryDb();
     await db.set(COL.operators, 'driver-1', {
       uid: 'driver-1',
       accountStatus: 'ACTIVE',
       servicesApproved: ['WORK'],
     });
+    const employer = await passenger.saveEmployer(db, 'employee-1', {
+      businessName: 'Elite Crew',
+      registrationNumber: '2020/123456/07',
+    });
+    expect(await passenger.myEmployers(db, 'employee-1')).toHaveLength(1);
+    expect(await passenger.myEmployers(db, 'stranger')).toHaveLength(0);
     const request = await passenger.createWorkRequest(db, 'employee-1', {
-      employerName: 'Elite Crew',
+      employerId: employer.employerId,
       workplace: 'Rustenburg CBD',
       pickupArea: 'Boitekong',
       shift: 'DAY',
+      startTime: '06:00',
+      endTime: '17:00',
+      days: ['MON', 'TUE', 'WED', 'THU', 'FRI'],
       plan: 'WEEKLY',
       employeeCount: 3,
       group: true,
+      paymentModel: 'COMPANY_PAID',
     });
+    expect(request.employerName).toBe('Elite Crew');
+    expect(request.paymentModel).toBe('COMPANY_PAID');
+    expect(request.paymentModelLabel).toBe('Company paid');
+    expect(await passenger.myWorkRequests(db, 'employee-1')).toHaveLength(1);
     const proposed = await passenger.acceptWorkRequest(db, 'driver-1', request.requestId, 45000);
     expect(proposed.status).toBe('PROPOSED');
     expect(proposed.paymentStatus).toBe('PENDING');
+    expect(proposed.paymentModel).toBe('COMPANY_PAID');
     await expect(passenger.acceptWorkRequest(db, 'driver-1', request.requestId, 45000)).rejects.toMatchObject({
       code: 'ALREADY_TAKEN',
     });
     const active = await passenger.confirmWorkContract(db, 'employee-1', proposed.contractId);
     expect(active.status).toBe('ACTIVE');
     expect(active.paymentLabel).toBe('Due');
-    const pickup = await passenger.recordWorkAttendance(db, 'driver-1', proposed.contractId, { event: 'PICKUP' });
+    expect(active.paymentModel).toBe('COMPANY_PAID');
+    expect(active.paymentModelLabel).toBe('Company paid');
+    expect(active.boardingCode).toMatch(/^[0-9A-F]+$/i);
+    await expect(
+      passenger.recordWorkAttendance(db, 'driver-1', proposed.contractId, { event: 'PICKUP', code: 'WRONG' })
+    ).rejects.toMatchObject({ code: 'BAD_CODE' });
+    const pickup = await passenger.recordWorkAttendance(db, 'driver-1', proposed.contractId, {
+      event: 'PICKUP',
+      code: active.boardingCode,
+    });
     expect(pickup.event).toBe('PICKUP');
-    await expect(passenger.recordWorkAttendance(db, 'other-driver', proposed.contractId, { event: 'DROPOFF' })).rejects.toMatchObject({
+    await expect(passenger.recordWorkAttendance(db, 'other-driver', proposed.contractId, { event: 'DROPOFF', code: active.boardingCode })).rejects.toMatchObject({
       code: 'NOT_YOUR_CONTRACT',
     });
+    const recurring = await passenger.myRecurring(db, 'employee-1');
+    expect(JSON.stringify(recurring.work)).not.toMatch(/boardingCodeHash/i);
+  });
+});
+
+describe('groupBookingsByStatus', () => {
+  it('groups operator bookings without inventing fees', () => {
+    const grouped = passenger.groupBookingsByStatus([
+      { bookingId: 'a', status: 'REQUESTED', cashStatus: 'FARE_DUE' },
+      { bookingId: 'b', status: 'CONFIRMED', cashStatus: 'FARE_DUE' },
+      { bookingId: 'c', status: 'CONFIRMED', cashStatus: 'CASH_COLLECTED_DRIVER_REPORTED' },
+      { bookingId: 'd', status: 'BOARDED', cashStatus: 'FARE_DUE' },
+      { bookingId: 'e', status: 'DECLINED', cashStatus: 'FARE_DUE' },
+    ]);
+    expect(grouped.pending).toHaveLength(1);
+    expect(grouped.confirmed).toHaveLength(2);
+    expect(grouped.paid).toHaveLength(1);
+    expect(grouped.unpaid).toHaveLength(2);
+    expect(grouped.boarded).toHaveLength(1);
+    expect(grouped.cancelled).toHaveLength(1);
   });
 });

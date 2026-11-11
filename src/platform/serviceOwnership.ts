@@ -37,10 +37,10 @@ export const SERVICE_OWNERSHIP = {
     note: 'FCM send path is Express NotificationService. Emulator mode records EMULATOR_SKIP and does not claim device delivery.',
   },
   pickupPin: {
-    authoritative: 'CLOUD_FUNCTIONS',
-    express: [],
+    authoritative: 'EXPRESS',
+    express: ['POST /api/v1/trips/verify-pin', 'src/services/tripLifecycle.ts#verifyPickupPinTrusted'],
     cloudFunctions: ['verifyPickupPin'],
-    note: 'E-hailing PIN verification remains on Functions until an Express replacement is wired in the Android trip flow.',
+    note: 'Android e-hailing PIN uses TripRepositoryImpl → Express POST /api/v1/trips/verify-pin. Legacy callable verifyPickupPin remains deployed for older clients but is not the current Android path and must not be removed without a separate impact assessment.',
   },
   accountDeletion: {
     authoritative: 'CLOUD_FUNCTIONS',
@@ -62,9 +62,9 @@ export const SERVICE_OWNERSHIP = {
   },
   trips: {
     authoritative: 'EXPRESS',
-    express: ['src/services/tripLifecycle.ts'],
+    express: ['src/services/tripLifecycle.ts', 'POST /api/v1/trips/verify-pin'],
     cloudFunctions: ['verifyPickupPin'],
-    note: 'Trip create/accept/complete are Express. Pickup PIN remains on Functions.',
+    note: 'Trip create/accept/complete and Android pickup PIN verification are Express. Legacy Functions verifyPickupPin is not used by current Android.',
   },
   taxiBookings: {
     authoritative: 'EXPRESS',

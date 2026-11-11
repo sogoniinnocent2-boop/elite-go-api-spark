@@ -56,18 +56,22 @@ export async function authenticate(req: AuthenticatedRequest, res: Response, nex
       /incorrect "aud" \(audience\) claim/i.test(message) ||
       /Firebase ID token has incorrect "aud"/i.test(message);
 
+    // Do not echo Firebase verifier strings or raw token audience to clients (info leakage).
+    // Emulator/pilot diagnostics stay in server logs only.
     if (wrongProject) {
+      console.warn(
+        `[auth] Wrong-project ID token rejected: tokenAud=${tokenAud || 'unknown'} expected=${expectedProject} detail=${message}`
+      );
       res.status(401).json({
         error:
           'Unauthenticated: Wrong-project ID token rejected. ' +
-          `Token audience '${tokenAud || 'unknown'}' does not match API FIREBASE_PROJECT_ID ` +
-          `(expected ${expectedProject}). ` +
-          'Ensure Auth emulator, Admin Dashboard, Android, and API all use the same local project ID. ' +
-          message
+          'Ensure Auth, Android, Admin, and API use the same Firebase project ID.',
+        code: 'WRONG_PROJECT_TOKEN',
       });
       return;
     }
-    res.status(401).json({ error: `Unauthenticated: Invalid ID token. ${message}` });
+    console.warn(`[auth] Invalid ID token: ${message}`);
+    res.status(401).json({ error: 'Unauthenticated: Invalid ID token.', code: 'INVALID_ID_TOKEN' });
     return;
   }
 }

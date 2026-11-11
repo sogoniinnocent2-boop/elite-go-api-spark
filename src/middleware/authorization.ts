@@ -42,7 +42,8 @@ export function requireRole(allowedRoles: string[]) {
 
       next();
     } catch (error: any) {
-      res.status(500).json({ error: `Internal authorization error: ${error.message || ''}` });
+      console.error('[authorization] Internal error:', error?.message || error);
+      res.status(500).json({ error: 'Internal authorization error.', code: 'AUTHORIZATION_INTERNAL' });
     }
   };
 }

@@ -1,4 +1,4 @@
-import { Router, Request, Response, NextFunction } from 'express';
+﻿import { Router, Request, Response, NextFunction } from 'express';
 import { authenticate } from '../middleware/auth';
 import { requirePassenger } from '../middleware/roles';
 import { sensitiveOperationLimiter } from '../middleware/rateLimiter';
@@ -6,6 +6,7 @@ import { fareQuoteSchema, acceptJourneyPriceSchema } from '../validation/schemas
 import * as c from '../controllers/passengerPortalController';
 import * as eliteSend from '../controllers/eliteSendController';
 import * as eliteRides from '../controllers/driverJourneyController';
+import * as bookingChat from '../controllers/bookingConversationController';
 import { requestSeatBookingSchema } from '../validation/schemas';
 
 const router = Router();
@@ -84,6 +85,17 @@ router.post(
 );
 router.get('/elite-rides/bookings', ...authPassenger, eliteRides.listPassengerBookings);
 router.get('/elite-rides/bookings/:id', ...authPassenger, eliteRides.getPassengerBooking);
+router.get(
+  '/elite-rides/bookings/:bookingId/driver-card',
+  ...authPassenger,
+  bookingChat.eliteRequestDriverCard
+);
+router.post(
+  '/elite-rides/bookings/:id/cancel',
+  ...authPassenger,
+  sensitiveOperationLimiter,
+  eliteRides.cancelPassengerSeat
+);
 router.post(
   '/elite-rides/bookings/:id/accept-price',
   ...authPassenger,
@@ -91,5 +103,11 @@ router.post(
   validateBody(acceptJourneyPriceSchema),
   eliteRides.acceptPriceIncrease
 );
+
+// Booking-scoped chat (multi-service fabric — not Ride Now trip messages)
+router.post('/conversations/open', ...authPassenger, sensitiveOperationLimiter, bookingChat.openConversation);
+router.get('/conversations/:conversationId/messages', ...authPassenger, bookingChat.listConversationMessages);
+router.post('/conversations/:conversationId/messages', ...authPassenger, sensitiveOperationLimiter, bookingChat.postConversationMessage);
+router.post('/conversations/:conversationId/read', ...authPassenger, bookingChat.markConversationRead);
 
 export default router;

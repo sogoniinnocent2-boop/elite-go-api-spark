@@ -8,7 +8,9 @@ import {
   SeatCell,
   TaxiError,
   assertTransition,
+  assertLocalTransition,
   assertPassengerCanCancel,
+  assertDepartureStillOpen,
   assertRequestsOpen,
   canOperate,
   cashLabel,
@@ -23,6 +25,7 @@ import {
   sosView,
   subscriptionQuote,
   LOCATION_FRESH_MS,
+  REQUEST_CLOSE_MS,
 } from './domain';
 import {
   IdentityInput,
@@ -66,6 +69,10 @@ export const COL = {
   workRequests: 'taxi_work_requests',
   workContracts: 'taxi_work_contracts',
   attendance: 'taxi_attendance',
+  absences: 'taxi_school_absences',
+  employers: 'taxi_employers',
+  workEmployees: 'taxi_work_employees',
+  workEmployeeInvitations: 'taxi_work_employee_invitations',
   payments: 'taxi_payment_records',
   watches: 'taxi_route_watches',
   messages: 'taxi_booking_messages',
@@ -73,6 +80,9 @@ export const COL = {
   lostItems: 'taxi_lost_items',
   trustedContacts: 'taxi_trusted_contacts',
   rankTickets: 'taxi_rank_tickets',
+  complaints: 'taxi_complaints',
+  passengerAdminState: 'taxi_passenger_admin_state',
+  schoolCalendars: 'taxi_school_calendars',
 } as const;
 
 const DEFAULT_CONFIG = {
@@ -130,20 +140,9 @@ async function notify(
   title: string,
   body: string
 ) {
-  const notificationId = id('ntf');
-  await db.set(COL.notifications, notificationId, {
-    notificationId,
-    uid,
-    type,
-    title,
-    body,
-    status: 'DELIVERY_RECORDED',
-    channel: 'IN_APP',
-    attempts: 1,
-    lastError: null,
-    createdAt: now(),
-  });
-  return notificationId;
+  const { taxiNotify } = await import('./notify');
+  const result = await taxiNotify(db, uid, type, title, body);
+  return result.notificationId;
 }
 
 function quantumLayout(capacity: number): SeatCell[] {
@@ -416,6 +415,15 @@ export async function registerOperator(db: TaxiDb, uid: string, body: Record<str
       prdp: documentState(body, 'prdp', Boolean(body.prdpNumber)),
       operatingLicence: documentState(body, 'operatingLicence', Boolean(body.operatingLicenceNumber)),
       association: documentState(body, 'association', Boolean(body.associationName)),
+      ...(accountKind === 'FLEET_OWNER'
+        ? {
+            businessRegistration: documentState(
+              body,
+              'businessRegistration',
+              Boolean(body.companyRegistration || body.businessName)
+            ),
+          }
+        : {}),
     },
     documentNote: 'A captured photo is recorded as submitted metadata. It is not verified and the image is not stored in this application record.',
     operatingLicenceNumber: clip(body.operatingLicenceNumber, 40),
@@ -525,20 +533,62 @@ export async function fleetDashboard(db: TaxiDb, uid: string) {
     const operator = await db.get(COL.operators, assignment.driverUid);
     if (operator) drivers.push({ assignmentStatus: assignment.status, vehicleId: assignment.vehicleId, operator: publicOperator(operator) });
   }
+  const invitations = (await db.list(COL.invitations)).map((row) => row.data).filter((row) => row.fleetId === fleet.fleetId);
+  const sponsoredDrivers = (await db.list(COL.sponsoredDrivers)).map((row) => row.data).filter((row) => row.fleetId === fleet.fleetId).map(maskTaxiIdentity);
+  const assignedDriverUids = new Set(assignments.filter((row) => row.status === 'ACTIVE').map((row) => row.driverUid));
+  const linkedDrivers = (await db.list(COL.operators))
+    .map((row) => row.data)
+    .filter(
+      (row) =>
+        row.sponsoredByFleetId === uid &&
+        row.accountKind !== 'FLEET_OWNER' &&
+        (row.uid === row.operatorId || row.uid || row.operatorId)
+    )
+    .map((operator) => {
+      const driverUid = operator.uid || operator.operatorId;
+      return {
+        linkStatus: 'FLEET_LINKED',
+        sponsoredByFleetId: operator.sponsoredByFleetId,
+        fleetId: operator.fleetId || fleet.fleetId,
+        hasActiveAssignment: assignedDriverUids.has(driverUid),
+        operator: publicOperator(operator),
+        // Operational membership visibility only — never payment secrets or provider credentials.
+        membershipSummaryPromiseUid: driverUid,
+      };
+    });
+  const linkedWithMembership = [];
+  for (const row of linkedDrivers) {
+    const billing = await billingFor(db, row.membershipSummaryPromiseUid);
+    const covered = billing.find((item) => item.status === 'COVERED_BY_FLEET');
+    const payable = billing.find((item) => item.kind === 'INDEPENDENT' && item.coverage !== 'COVERED_BY_FLEET');
+    const membershipStatus = covered?.status || payable?.status || 'AWAITING_PAYMENT';
+    const { membershipSummaryPromiseUid, ...rest } = row;
+    linkedWithMembership.push({
+      ...rest,
+      membershipStatus,
+      membershipKind: covered?.kind || payable?.kind || null,
+      membershipInvoiceReference: covered?.invoiceReference || payable?.invoiceReference || null,
+      operationalStatus: rest.operator?.operationalStatus || 'OFFLINE',
+    });
+  }
   return {
     fleet,
     vehicles,
     assignments,
     drivers,
+    linkedDrivers: linkedWithMembership,
     counts: {
       vehicles: vehicles.length,
       pendingVehicles: vehicles.filter((row) => row.operatingStatus !== 'FRESH_CERTIFIED').length,
       activeAssignments: assignments.filter((row) => row.status === 'ACTIVE').length,
+      linkedDrivers: linkedDrivers.length,
+      pendingInvitations: invitations.filter((row) => row.status === 'INVITED').length,
+      driverApplications: sponsoredDrivers.length,
     },
-    sponsoredDrivers: (await db.list(COL.sponsoredDrivers)).map((row) => row.data).filter((row) => row.fleetId === fleet.fleetId).map(maskTaxiIdentity),
-    invitations: (await db.list(COL.invitations)).map((row) => row.data).filter((row) => row.fleetId === fleet.fleetId),
+    sponsoredDrivers,
+    invitations,
     subscription: await billingFor(db, uid),
-    note: 'This desk shows only the signed-in fleet. Another fleet cannot read it. Vehicle approval is separate from the fleet application.',
+    note: 'This desk shows only the signed-in fleet. Another fleet cannot read it. Vehicle approval is separate from the fleet application. Pending invitations are not accepted drivers. Linked drivers are not vehicle assignments.',
   };
 }
 
@@ -672,8 +722,9 @@ export async function reviewOperator(
     operator.servicesApproved = body.servicesApproved.filter((item: string) => TAXI_SERVICES.includes(item));
   }
   const docs = operator.documents || {};
+  // Fleet Owners are businesses — do not require driver licence / PrDP documents.
   const requiredDocs = operator.accountKind === 'FLEET_OWNER'
-    ? ['drivingLicence', 'prdp', 'operatingLicence']
+    ? ['identity', 'personal', 'businessRegistration']
     : ['identity', 'drivingLicence', 'prdp', 'operatingLicence'];
   const verified = requiredDocs.every((k) => docs[k] === 'VERIFIED');
   operator.accountStatus = verified ? 'APPROVED_PENDING_PAYMENT' : 'UNDER_REVIEW';
@@ -774,6 +825,87 @@ export async function billingFor(db: TaxiDb, uid: string): Promise<Array<Record<
   return rows.map((row) => ({ ...row, status: derivedBillingStatus(row), paid: false, paymentCollectedByApp: false }));
 }
 
+const MEMBERSHIP_PAYMENT_PURPOSE = 'TAXI_MEMBERSHIP';
+const SANDBOX_PROVIDER = 'ELITE_GO_SANDBOX';
+const CHECKOUT_TTL_MS = 30 * 60 * 1000;
+
+function publicPaymentView(row: Record<string, any>, includeSecret = false) {
+  return {
+    paymentId: row.paymentId,
+    subscriptionId: row.subscriptionId,
+    uid: row.uid,
+    associationId: row.associationId || null,
+    membershipId: row.membershipId || null,
+    amountCents: row.amountCents,
+    currency: row.currency || 'ZAR',
+    purpose: row.purpose,
+    status: row.status,
+    provider: row.provider,
+    providerReference: row.providerReference || null,
+    paymentReference: row.paymentReference || null,
+    invoiceReference: row.invoiceReference || null,
+    environment: row.environment || 'SANDBOX_ONLY',
+    sandbox: true,
+    paymentCollectedByApp: false,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    confirmedAt: row.confirmedAt || null,
+    expiresAt: row.expiresAt || null,
+    failureReason: row.failureReason || null,
+    receipt: row.receipt || null,
+    ...(includeSecret ? { checkoutSecret: row.checkoutSecret } : {}),
+  };
+}
+
+async function activateSubscriptionFromVerifiedPayment(
+  db: TaxiDb,
+  actorUid: string,
+  subscriptionId: string,
+  paymentReference: string,
+  paymentId?: string
+) {
+  const sub = await db.get(COL.subscriptions, subscriptionId);
+  if (!sub) throw new TaxiError(404, 'SUBSCRIPTION_NOT_FOUND', 'Subscription not found.');
+  const sandboxRef = paymentReference.startsWith('SANDBOX:') ? paymentReference : `SANDBOX:${paymentReference}`;
+  if (sub.paymentReference === sandboxRef && (sub.status === 'SANDBOX_RECORDED' || derivedBillingStatus(sub) === 'SANDBOX_RECORDED')) {
+    return { ...sub, status: derivedBillingStatus(sub), replayed: true, message: 'Sandbox reference already recorded for this membership.' };
+  }
+  if (sub.paymentReference && sub.paymentReference !== sandboxRef && ['SANDBOX_RECORDED', 'ACTIVE'].includes(derivedBillingStatus(sub))) {
+    throw new TaxiError(409, 'MEMBERSHIP_ALREADY_PAID', 'This membership already has a recorded payment reference.');
+  }
+  sub.paymentReference = sandboxRef;
+  sub.status = 'SANDBOX_RECORDED';
+  sub.paid = false;
+  sub.paymentCollectedByApp = false;
+  sub.sandboxNote = 'Sandbox reference only. This is not a collected live payment.';
+  sub.recordedBy = actorUid;
+  sub.recordedAt = now();
+  if (paymentId) sub.lastPaymentId = paymentId;
+  sub.paymentHistory = Array.isArray(sub.paymentHistory) ? sub.paymentHistory : [];
+  sub.paymentHistory.push({
+    reference: sub.paymentReference,
+    paymentId: paymentId || null,
+    recordedAt: now(),
+    sandbox: true,
+    collected: false,
+  });
+  await db.set(COL.subscriptions, subscriptionId, sub);
+  const operator = await db.get(COL.operators, sub.uid);
+  if (operator && (operator.accountStatus === 'APPROVED_PENDING_PAYMENT' || operator.applicationStatus === 'APPROVED')) {
+    operator.accountStatus = 'ACTIVE';
+    operator.activationBlockedReason =
+      'Sandbox membership payment verified. This is not a collected live payment and it does not replace a municipal permit.';
+    await db.set(COL.operators, sub.uid, operator);
+  }
+  await audit(db, actorUid, 'SUBSCRIPTION_SANDBOX_RECORDED', { subscriptionId, paymentId: paymentId || null });
+  return {
+    ...sub,
+    status: derivedBillingStatus(sub),
+    replayed: false,
+    message: 'Sandbox reference stored. No live money was collected. Membership payment gate cleared for sandbox eligibility.',
+  };
+}
+
 export async function recordExternalPayment(
   db: TaxiDb,
   actorUid: string,
@@ -783,26 +915,373 @@ export async function recordExternalPayment(
   if (!paymentReference || paymentReference.trim().length < 4) {
     throw new TaxiError(400, 'PAYMENT_REFERENCE_REQUIRED', 'A verified external payment reference is required.');
   }
-  const sub = await db.get(COL.subscriptions, subscriptionId);
-  if (!sub) throw new TaxiError(404, 'SUBSCRIPTION_NOT_FOUND', 'Subscription not found.');
-  sub.paymentReference = `SANDBOX:${paymentReference.trim()}`;
-  sub.status = 'SANDBOX_RECORDED';
-  sub.paid = false;
-  sub.paymentCollectedByApp = false;
-  sub.sandboxNote = 'Sandbox reference only. This is not a collected payment.';
-  sub.recordedBy = actorUid;
-  sub.recordedAt = now();
-  sub.paymentHistory = Array.isArray(sub.paymentHistory) ? sub.paymentHistory : [];
-  sub.paymentHistory.push({ reference: sub.paymentReference, recordedAt: now(), sandbox: true, collected: false });
-  await db.set(COL.subscriptions, subscriptionId, sub);
-  const operator = await db.get(COL.operators, sub.uid);
-  if (operator && (operator.accountStatus === 'APPROVED_PENDING_PAYMENT' || operator.applicationStatus === 'APPROVED')) {
-    operator.accountStatus = 'ACTIVE';
-    operator.activationBlockedReason = 'Sandbox reference recorded. This is not a collected payment and it does not replace a permit.';
-    await db.set(COL.operators, sub.uid, operator);
+  return activateSubscriptionFromVerifiedPayment(db, actorUid, subscriptionId, paymentReference.trim());
+}
+
+function payableMembershipStatuses(status: string) {
+  return ['AWAITING_PAYMENT', 'OVERDUE', 'SUSPENDED', 'FLEET_AWAITING_PAYMENT'].includes(status);
+}
+
+export async function initiateMembershipSandboxCheckout(
+  db: TaxiDb,
+  uid: string,
+  body: Record<string, any> = {}
+) {
+  if (!isEmulatorPilotRuntime()) {
+    throw new TaxiError(
+      403,
+      'PILOT_ONLY',
+      'Driver-initiated sandbox membership checkout is available only in EMULATOR_PILOT / sandbox tests. Production requires an authorised ops payment record or a live PSP that is not configured.'
+    );
   }
-  await audit(db, actorUid, 'SUBSCRIPTION_SANDBOX_RECORDED', { subscriptionId });
-  return { ...sub, status: derivedBillingStatus(sub), message: 'Sandbox reference stored. No money was collected. This is not a paid membership.' };
+  const commercial = await configOf(db);
+  const independentQuote = subscriptionQuote({
+    kind: 'INDEPENDENT',
+    vehicleCount: 1,
+    independentMonthlyCents: commercial.independentMonthlyCents,
+    fleetVehicleMonthlyCents: commercial.fleetVehicleMonthlyCents,
+  });
+  const rows = await billingFor(db, uid);
+  const activeCover = rows.find((row) => row.status === 'COVERED_BY_FLEET' || row.status === 'SANDBOX_RECORDED' || row.status === 'ACTIVE');
+  if (activeCover && (activeCover.status === 'COVERED_BY_FLEET' || activeCover.status === 'SANDBOX_RECORDED' || activeCover.status === 'ACTIVE')) {
+    // Already membership-clear — except FLEET_AWAITING_PAYMENT must remain payable.
+    if (activeCover.status !== 'FLEET_AWAITING_PAYMENT') {
+      throw new TaxiError(409, 'MEMBERSHIP_ALREADY_PAID', 'This membership is already recorded as paid or covered. No new charge was created.');
+    }
+  }
+  let sub: Record<string, any> | undefined;
+  if (body.subscriptionId) {
+    const requested = await db.get(COL.subscriptions, String(body.subscriptionId));
+    if (!requested) {
+      throw new TaxiError(404, 'SUBSCRIPTION_NOT_FOUND', 'Subscription not found.');
+    }
+    if (requested.uid !== uid) {
+      throw new TaxiError(403, 'NOT_YOUR_MEMBERSHIP', 'You can only pay your own membership invoice.');
+    }
+    sub = { ...requested, status: derivedBillingStatus(requested) };
+  } else {
+    // Prefer a self-pay independent invoice. Fleet coverage that is not yet active must not
+    // force a R0 checkout — restore the commercial independent quote for the driver.
+    sub =
+      rows.find(
+        (row) =>
+          row.kind === 'INDEPENDENT' &&
+          row.coverage !== 'COVERED_BY_FLEET' &&
+          Number(row.amountCents) > 0 &&
+          payableMembershipStatuses(row.status)
+      ) ||
+      rows.find((row) => row.kind === 'INDEPENDENT' && row.coverage !== 'COVERED_BY_FLEET');
+  }
+  if (!sub || Number(sub.amountCents || 0) <= 0 || sub.coverage === 'COVERED_BY_FLEET' || sub.coverage === 'SUPERSEDED_BY_FLEET' || sub.status === 'FLEET_AWAITING_PAYMENT' || sub.status === 'NOT_CHARGED') {
+    // Re-open independent self-pay when fleet coverage is awaiting payment or amount was zeroed.
+    const existingIndependent = (await db.list(COL.subscriptions))
+      .map((row) => row.data)
+      .find((row) => row.uid === uid && row.kind === 'INDEPENDENT');
+    const opened = existingIndependent?.periodStart || now();
+    sub = {
+      ...(existingIndependent || {}),
+      subscriptionId: existingIndependent?.subscriptionId || id('sub'),
+      uid,
+      kind: 'INDEPENDENT',
+      coverage: 'SELF',
+      amountCents: independentQuote.amountCents,
+      currency: 'ZAR',
+      coversAssignedDriver: false,
+      enrolledVehicleIds: existingIndependent?.enrolledVehicleIds || [],
+      vehicleCount: 1,
+      invoiceReference: existingIndependent?.invoiceReference || `INV-${randomBytes(3).toString('hex').toUpperCase()}`,
+      invoiceDate: existingIndependent?.invoiceDate || opened,
+      status: 'AWAITING_PAYMENT',
+      periodStart: opened,
+      periodEnd: opened + BILLING_MONTH_MS,
+      dueAt: existingIndependent?.dueAt || opened + BILLING_DUE_MS,
+      graceUntil: existingIndependent?.graceUntil || opened + BILLING_GRACE_MS,
+      paymentCollectedByApp: false,
+      paid: false,
+      paymentReference: null,
+      label: independentQuote.label,
+      createdAt: existingIndependent?.createdAt || opened,
+      updatedAt: now(),
+      note: 'Independent membership invoice restored for sandbox self-pay because fleet coverage is not active.',
+    };
+    await db.set(COL.subscriptions, sub.subscriptionId, sub);
+    // Keep fleet-awaiting coverage row for audit, but eligibility will prefer SANDBOX_RECORDED independent once paid.
+  }
+  if (sub.uid !== uid) {
+    throw new TaxiError(403, 'NOT_YOUR_MEMBERSHIP', 'You can only pay your own membership invoice.');
+  }
+  const status = derivedBillingStatus(sub);
+  if (status === 'SANDBOX_RECORDED' || status === 'ACTIVE' || status === 'COVERED_BY_FLEET') {
+    throw new TaxiError(409, 'MEMBERSHIP_ALREADY_PAID', 'This membership is already recorded as paid or covered. No new charge was created.');
+  }
+  // Amount is always taken from the trusted subscription/commercial quote — never from the client.
+  const amountCents = Number(sub.amountCents);
+  if (!Number.isFinite(amountCents) || amountCents <= 0) {
+    throw new TaxiError(500, 'INVALID_MEMBERSHIP_AMOUNT', 'Membership amount is not configured on the server.');
+  }
+  const existingPending = (await db.list(COL.payments))
+    .map((row) => row.data)
+    .find(
+      (row) =>
+        row.uid === uid &&
+        row.subscriptionId === sub.subscriptionId &&
+        row.purpose === MEMBERSHIP_PAYMENT_PURPOSE &&
+        ['INITIATED', 'PENDING'].includes(row.status) &&
+        (!row.expiresAt || row.expiresAt > now())
+    );
+  if (existingPending) {
+    return {
+      ...publicPaymentView(existingPending, true),
+      replayed: true,
+      checkout: {
+        provider: SANDBOX_PROVIDER,
+        environment: 'SANDBOX_ONLY',
+        amountCents: existingPending.amountCents,
+        currency: existingPending.currency,
+        instructions:
+          'Complete the Elite Go sandbox checkout in-app. No live card charge occurs. Confirmation must be verified by the API using the checkout secret.',
+      },
+      message: 'Existing pending sandbox checkout returned. Duplicate initiation did not create a second charge.',
+    };
+  }
+  const paymentId = id('pay');
+  const checkoutSecret = randomBytes(24).toString('hex');
+  const createdAt = now();
+  const payment = {
+    paymentId,
+    subscriptionId: sub.subscriptionId,
+    uid,
+    associationId: sub.associationId || null,
+    membershipId: sub.membershipId || sub.subscriptionId,
+    amountCents,
+    currency: sub.currency || 'ZAR',
+    purpose: MEMBERSHIP_PAYMENT_PURPOSE,
+    status: 'PENDING',
+    provider: SANDBOX_PROVIDER,
+    providerReference: null,
+    paymentReference: null,
+    invoiceReference: sub.invoiceReference || null,
+    environment: 'SANDBOX_ONLY',
+    checkoutSecret,
+    checkoutSecretHash: hash(checkoutSecret),
+    createdAt,
+    updatedAt: createdAt,
+    expiresAt: createdAt + CHECKOUT_TTL_MS,
+    confirmedAt: null,
+    failureReason: null,
+    receipt: null,
+    events: [{ type: 'INITIATED', at: createdAt, actorUid: uid }],
+  };
+  await db.set(COL.payments, paymentId, payment);
+  await audit(db, uid, 'MEMBERSHIP_SANDBOX_CHECKOUT_INITIATED', {
+    paymentId,
+    subscriptionId: sub.subscriptionId,
+    amountCents,
+  });
+  return {
+    ...publicPaymentView(payment, true),
+    replayed: false,
+    checkout: {
+      provider: SANDBOX_PROVIDER,
+      environment: 'SANDBOX_ONLY',
+      amountCents,
+      currency: payment.currency,
+      instructions:
+        'Complete the Elite Go sandbox checkout in-app. No live card charge occurs. Confirmation must be verified by the API using the checkout secret.',
+    },
+    message: 'Sandbox checkout initiated. Amount and purpose are server-controlled.',
+  };
+}
+
+export async function confirmMembershipSandboxCheckout(
+  db: TaxiDb,
+  uid: string,
+  paymentId: string,
+  body: Record<string, any> = {}
+) {
+  if (!isEmulatorPilotRuntime()) {
+    throw new TaxiError(
+      403,
+      'PILOT_ONLY',
+      'Sandbox checkout confirmation is available only in EMULATOR_PILOT / sandbox tests.'
+    );
+  }
+  const payment = await db.get(COL.payments, paymentId);
+  if (!payment || payment.purpose !== MEMBERSHIP_PAYMENT_PURPOSE) {
+    throw new TaxiError(404, 'PAYMENT_NOT_FOUND', 'Membership payment not found.');
+  }
+  if (payment.uid !== uid) {
+    throw new TaxiError(403, 'NOT_YOUR_PAYMENT', 'You cannot confirm another driver\'s membership payment.');
+  }
+  const outcome = String(body.outcome || 'SUCCESS').toUpperCase();
+  if (!['SUCCESS', 'FAILED', 'CANCELLED'].includes(outcome)) {
+    throw new TaxiError(400, 'BAD_OUTCOME', 'outcome must be SUCCESS, FAILED or CANCELLED.');
+  }
+  if (payment.status === 'SUCCESSFUL' && outcome === 'SUCCESS') {
+    return {
+      payment: publicPaymentView(payment),
+      subscription: await db.get(COL.subscriptions, payment.subscriptionId),
+      receipt: payment.receipt || null,
+      eligibility: await explainOnlineEligibility(db, uid),
+      replayed: true,
+      message: 'Payment already verified. Membership activation was not repeated.',
+    };
+  }
+  const secret = String(body.checkoutSecret || '');
+  if (!secret || hash(secret) !== payment.checkoutSecretHash) {
+    throw new TaxiError(403, 'INVALID_CHECKOUT_SECRET', 'Checkout secret is invalid. Client success alone cannot confirm payment.');
+  }
+  if (['FAILED', 'CANCELLED', 'EXPIRED'].includes(payment.status)) {
+    throw new TaxiError(409, 'PAYMENT_NOT_CONFIRMABLE', `Payment is ${payment.status} and cannot be confirmed as successful.`);
+  }
+  if (payment.expiresAt && payment.expiresAt < now() && payment.status !== 'SUCCESSFUL') {
+    payment.status = 'EXPIRED';
+    payment.updatedAt = now();
+    payment.failureReason = 'Checkout expired before verification.';
+    payment.events = Array.isArray(payment.events) ? payment.events : [];
+    payment.events.push({ type: 'EXPIRED', at: now(), actorUid: uid });
+    await db.set(COL.payments, paymentId, payment);
+    throw new TaxiError(410, 'PAYMENT_EXPIRED', 'Sandbox checkout expired. Initiate a new payment.');
+  }
+
+  if (outcome !== 'SUCCESS') {
+    payment.status = outcome === 'CANCELLED' ? 'CANCELLED' : 'FAILED';
+    payment.updatedAt = now();
+    payment.failureReason = String(body.reason || (outcome === 'CANCELLED' ? 'Driver cancelled sandbox checkout.' : 'Sandbox payment declined.'));
+    payment.events = Array.isArray(payment.events) ? payment.events : [];
+    payment.events.push({ type: payment.status, at: now(), actorUid: uid, reason: payment.failureReason });
+    await db.set(COL.payments, paymentId, payment);
+    await audit(db, uid, 'MEMBERSHIP_SANDBOX_CHECKOUT_' + payment.status, { paymentId });
+    return {
+      payment: publicPaymentView(payment),
+      subscription: await db.get(COL.subscriptions, payment.subscriptionId),
+      replayed: false,
+      message: 'Sandbox checkout did not succeed. Membership remains unpaid.',
+    };
+  }
+
+  const sub = await db.get(COL.subscriptions, payment.subscriptionId);
+  if (!sub || sub.uid !== uid) {
+    throw new TaxiError(409, 'MEMBERSHIP_MISMATCH', 'Payment does not belong to an active membership for this driver.');
+  }
+  if (Number(payment.amountCents) !== Number(sub.amountCents)) {
+    payment.status = 'FAILED';
+    payment.failureReason = 'Amount mismatch between payment and membership invoice.';
+    payment.updatedAt = now();
+    await db.set(COL.payments, paymentId, payment);
+    throw new TaxiError(409, 'AMOUNT_MISMATCH', payment.failureReason);
+  }
+  if ((payment.currency || 'ZAR') !== (sub.currency || 'ZAR')) {
+    payment.status = 'FAILED';
+    payment.failureReason = 'Currency mismatch between payment and membership invoice.';
+    payment.updatedAt = now();
+    await db.set(COL.payments, paymentId, payment);
+    throw new TaxiError(409, 'CURRENCY_MISMATCH', payment.failureReason);
+  }
+
+  const providerReference = `SBX-${randomBytes(4).toString('hex').toUpperCase()}`;
+  const paymentReference = `SANDBOX:${providerReference}`;
+  const confirmedAt = now();
+  const activated = await activateSubscriptionFromVerifiedPayment(db, uid, payment.subscriptionId, paymentReference, paymentId);
+  payment.status = 'SUCCESSFUL';
+  payment.providerReference = providerReference;
+  payment.paymentReference = paymentReference;
+  payment.confirmedAt = confirmedAt;
+  payment.updatedAt = confirmedAt;
+  payment.failureReason = null;
+  payment.receipt = {
+    receiptId: `RCP-${randomBytes(3).toString('hex').toUpperCase()}`,
+    paymentId,
+    paymentReference,
+    providerReference,
+    subscriptionId: payment.subscriptionId,
+    membershipId: payment.membershipId || payment.subscriptionId,
+    invoiceReference: payment.invoiceReference,
+    amountCents: payment.amountCents,
+    currency: payment.currency,
+    paidAt: confirmedAt,
+    environment: 'SANDBOX_ONLY',
+    sandbox: true,
+    collectedLive: false,
+    description: sub.label || 'Taxi association / operator membership (sandbox)',
+  };
+  payment.events = Array.isArray(payment.events) ? payment.events : [];
+  payment.events.push({ type: 'SUCCESSFUL', at: confirmedAt, actorUid: uid, providerReference });
+  // Strip secret after success so it cannot be reused for a second membership.
+  payment.checkoutSecret = null;
+  await db.set(COL.payments, paymentId, payment);
+  await audit(db, uid, 'MEMBERSHIP_SANDBOX_PAYMENT_VERIFIED', { paymentId, subscriptionId: payment.subscriptionId });
+  return {
+    payment: publicPaymentView(payment),
+    subscription: { ...activated, status: derivedBillingStatus(activated) },
+    receipt: payment.receipt,
+    eligibility: await explainOnlineEligibility(db, uid),
+    replayed: !!activated.replayed,
+    message:
+      'Sandbox payment verified by the API. Membership gate updated. Live funds were not collected. Going online still requires every other eligibility rule.',
+  };
+}
+
+export async function cancelMembershipSandboxCheckout(db: TaxiDb, uid: string, paymentId: string, reason?: string) {
+  const payment = await db.get(COL.payments, paymentId);
+  if (!payment || payment.purpose !== MEMBERSHIP_PAYMENT_PURPOSE) {
+    throw new TaxiError(404, 'PAYMENT_NOT_FOUND', 'Membership payment not found.');
+  }
+  if (payment.uid !== uid) {
+    throw new TaxiError(403, 'NOT_YOUR_PAYMENT', 'You cannot cancel another driver\'s membership payment.');
+  }
+  if (payment.status === 'SUCCESSFUL') {
+    throw new TaxiError(409, 'PAYMENT_ALREADY_SUCCESSFUL', 'A verified payment cannot be cancelled.');
+  }
+  if (['CANCELLED', 'FAILED', 'EXPIRED'].includes(payment.status)) {
+    return {
+      payment: publicPaymentView(payment),
+      subscription: await db.get(COL.subscriptions, payment.subscriptionId),
+      replayed: true,
+      message: `Payment already ${payment.status}. Membership remains unpaid.`,
+    };
+  }
+  payment.status = 'CANCELLED';
+  payment.updatedAt = now();
+  payment.failureReason = reason || 'Driver cancelled sandbox checkout.';
+  payment.events = Array.isArray(payment.events) ? payment.events : [];
+  payment.events.push({ type: 'CANCELLED', at: now(), actorUid: uid, reason: payment.failureReason });
+  await db.set(COL.payments, paymentId, payment);
+  await audit(db, uid, 'MEMBERSHIP_SANDBOX_CHECKOUT_CANCELLED', { paymentId });
+  return {
+    payment: publicPaymentView(payment),
+    subscription: await db.get(COL.subscriptions, payment.subscriptionId),
+    replayed: false,
+    message: 'Sandbox checkout cancelled. Membership remains unpaid.',
+  };
+}
+
+export async function listMembershipPayments(db: TaxiDb, uid: string) {
+  const rows = (await db.list(COL.payments))
+    .map((row) => row.data)
+    .filter((row) => row.uid === uid && row.purpose === MEMBERSHIP_PAYMENT_PURPOSE)
+    .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
+    .map((row) => publicPaymentView(row));
+  return {
+    payments: rows,
+    environment: 'SANDBOX_ONLY',
+    provider: SANDBOX_PROVIDER,
+    note: 'Elite Go taxi membership uses the first-party SANDBOX provider. No live PSP is configured. Sandbox success is not a collected live payment.',
+  };
+}
+
+export async function membershipPaymentReceipt(db: TaxiDb, uid: string, paymentId: string) {
+  const payment = await db.get(COL.payments, paymentId);
+  if (!payment || payment.purpose !== MEMBERSHIP_PAYMENT_PURPOSE) {
+    throw new TaxiError(404, 'PAYMENT_NOT_FOUND', 'Membership payment not found.');
+  }
+  if (payment.uid !== uid) {
+    throw new TaxiError(403, 'NOT_YOUR_PAYMENT', 'You cannot read another driver\'s payment receipt.');
+  }
+  if (payment.status !== 'SUCCESSFUL' || !payment.receipt) {
+    throw new TaxiError(409, 'RECEIPT_UNAVAILABLE', 'A successful receipt is only available after backend-verified payment.');
+  }
+  return { receipt: payment.receipt, payment: publicPaymentView(payment) };
 }
 
 export async function publishRoute(db: TaxiDb, actorUid: string, body: Record<string, any>) {
@@ -823,13 +1302,142 @@ export async function publishRoute(db: TaxiDb, actorUid: string, body: Record<st
     destinationPoint: clip(body.destinationPoint, 160),
     restrictions: clip(body.restrictions, 300),
     authorisedOperatorUids: Array.isArray(body.authorisedOperatorUids) ? body.authorisedOperatorUids.map((item: unknown) => String(item)).slice(0, 40) : [],
-    stops: Array.isArray(body.stops) ? body.stops : [],
+    stops: Array.isArray(body.stops) ? body.stops.map((s: unknown) => String(s).slice(0, 120)).filter(Boolean).slice(0, 20) : [],
+    luggageAllowance: clip(body.luggageAllowance, 200),
     createdBy: actorUid,
     createdAt: now(),
   };
   await db.set(COL.routes, routeId, route);
   await audit(db, actorUid, 'ROUTE_PUBLISHED', { routeId });
   return route;
+}
+
+/**
+ * EMULATOR_PILOT only — ensures an APPROVED LOCAL route exists so Phase 4 dispatch can be tested
+ * without inventing passenger-side fake availability. Production still uses /admin/routes.
+ */
+export async function pilotEnsureLocalRoute(db: TaxiDb, actorUid: string, body: Record<string, any> = {}) {
+  if (!isEmulatorPilotRuntime()) {
+    throw new TaxiError(403, 'PILOT_ONLY', 'Pilot local route seeding is available only in EMULATOR_PILOT / sandbox tests.');
+  }
+  const origin = String(body.origin || 'Boitekong').slice(0, 120);
+  const destination = String(body.destination || 'Rustenburg Taxi Rank').slice(0, 120);
+  const existing = (await db.list(COL.routes))
+    .map((row) => row.data)
+    .find(
+      (row) =>
+        row.status === 'APPROVED' &&
+        (row.serviceType === 'LOCAL' || row.serviceType === 'BOTH') &&
+        String(row.origin).toLowerCase() === origin.toLowerCase() &&
+        String(row.destination).toLowerCase() === destination.toLowerCase()
+    );
+  if (existing) {
+    const authorised = Array.isArray(existing.authorisedOperatorUids) ? existing.authorisedOperatorUids : [];
+    if (authorised.length && !authorised.includes(actorUid)) {
+      existing.authorisedOperatorUids = [...authorised, actorUid].slice(0, 40);
+      existing.updatedAt = now();
+      await db.set(COL.routes, existing.routeId, existing);
+    }
+    return {
+      routeId: existing.routeId,
+      origin: existing.origin,
+      destination: existing.destination,
+      serviceType: existing.serviceType,
+      farePerPassengerCents: existing.farePerPassengerCents,
+      status: existing.status,
+      authorisedOperatorUids: existing.authorisedOperatorUids || [],
+      replayed: true,
+      note: 'Existing APPROVED LOCAL route reused. Not a municipal route permit.',
+    };
+  }
+  const route = await publishRoute(db, actorUid, {
+    origin,
+    destination,
+    serviceType: 'LOCAL',
+    farePerPassengerCents: Number(body.farePerPassengerCents != null ? body.farePerPassengerCents : 1500),
+    pickupPoint: body.pickupPoint || `${origin} pickup`,
+    destinationPoint: body.destinationPoint || destination,
+    authorisedOperatorUids: [actorUid],
+  });
+  return {
+    ...route,
+    replayed: false,
+    note: 'EMULATOR_PILOT APPROVED LOCAL route seeded for dispatch testing. Android cannot invent routes or fares.',
+  };
+}
+
+/**
+ * EMULATOR_PILOT only — ensures an APPROVED LONG_DISTANCE route (optional stops) for device/Jest LD tests.
+ * Production still uses /admin/routes.
+ */
+export async function pilotEnsureLdRoute(db: TaxiDb, actorUid: string, body: Record<string, any> = {}) {
+  if (!isEmulatorPilotRuntime()) {
+    throw new TaxiError(403, 'PILOT_ONLY', 'Pilot long-distance route seeding is available only in EMULATOR_PILOT / sandbox tests.');
+  }
+  const origin = String(body.origin || 'Rustenburg').slice(0, 120);
+  const destination = String(body.destination || 'Johannesburg').slice(0, 120);
+  const stops = Array.isArray(body.stops)
+    ? body.stops.map((s: unknown) => String(s).slice(0, 120)).filter(Boolean).slice(0, 20)
+    : [];
+  const existing = (await db.list(COL.routes))
+    .map((row) => row.data)
+    .find(
+      (row) =>
+        row.status === 'APPROVED' &&
+        row.serviceType === 'LONG_DISTANCE' &&
+        String(row.origin).toLowerCase() === origin.toLowerCase() &&
+        String(row.destination).toLowerCase() === destination.toLowerCase()
+    );
+  if (existing) {
+    const authorised = Array.isArray(existing.authorisedOperatorUids) ? existing.authorisedOperatorUids : [];
+    let changed = false;
+    if (authorised.length && !authorised.includes(actorUid)) {
+      existing.authorisedOperatorUids = [...authorised, actorUid].slice(0, 40);
+      changed = true;
+    }
+    if (stops.length && (!Array.isArray(existing.stops) || existing.stops.length === 0)) {
+      existing.stops = stops;
+      changed = true;
+    }
+    if (existing.reservationsEnabled !== true) {
+      existing.reservationsEnabled = true;
+      changed = true;
+    }
+    if (changed) {
+      existing.updatedAt = now();
+      await db.set(COL.routes, existing.routeId, existing);
+    }
+    return {
+      routeId: existing.routeId,
+      origin: existing.origin,
+      destination: existing.destination,
+      serviceType: existing.serviceType,
+      farePerPassengerCents: existing.farePerPassengerCents,
+      stops: existing.stops || [],
+      reservationsEnabled: existing.reservationsEnabled === true,
+      status: existing.status,
+      authorisedOperatorUids: existing.authorisedOperatorUids || [],
+      replayed: true,
+      note: 'Existing APPROVED LONG_DISTANCE route reused. Not a municipal route permit.',
+    };
+  }
+  const route = await publishRoute(db, actorUid, {
+    origin,
+    destination,
+    serviceType: 'LONG_DISTANCE',
+    farePerPassengerCents: Number(body.farePerPassengerCents != null ? body.farePerPassengerCents : 25000),
+    reservationsEnabled: true,
+    pickupPoint: body.pickupPoint || `${origin} long-distance rank`,
+    destinationPoint: body.destinationPoint || destination,
+    authorisedOperatorUids: [actorUid],
+    stops,
+    luggageAllowance: body.luggageAllowance || 'One medium bag per seat unless noted on the departure.',
+  });
+  return {
+    ...route,
+    replayed: false,
+    note: 'EMULATOR_PILOT APPROVED LONG_DISTANCE route seeded for LD device tests. Android cannot invent routes or fares.',
+  };
 }
 
 export async function publishRank(db: TaxiDb, actorUid: string, body: Record<string, any>) {
@@ -851,23 +1459,29 @@ export async function publishRank(db: TaxiDb, actorUid: string, body: Record<str
 
 async function assertCanPublish(db: TaxiDb, uid: string, serviceType: string, vehicleId: string) {
   const operator = await db.get(COL.operators, uid);
-  const vehicle = await db.get(COL.vehicles, vehicleId);
-  if (!vehicle || vehicle.ownerUid !== uid) {
+  let vehicle = await db.get(COL.vehicles, vehicleId);
+  if (!vehicle) {
+    throw new TaxiError(404, 'VEHICLE_NOT_FOUND', 'Vehicle not found.');
+  }
+  if (vehicle.ownerUid !== uid) {
     const assignment = await db.get(COL.assignments, `${vehicleId}_${uid}`);
-    if (!assignment || assignment.status !== 'ACTIVE') {
+    if (!assignment || assignment.status !== 'ACTIVE' || assignment.driverUid !== uid) {
       throw new TaxiError(403, 'VEHICLE_NOT_ASSIGNED', 'You are not authorised to operate this vehicle.');
     }
   }
-  const subs = await db.list(COL.subscriptions);
-  const active = subs.find((s) => s.data.uid === uid && ['ACTIVE', 'SANDBOX_RECORDED', 'COVERED_BY_FLEET'].includes(s.data.status))
-    || subs.find((s) => s.data.uid === vehicle?.ownerUid && ['ACTIVE', 'SANDBOX_RECORDED'].includes(s.data.status) && s.data.coversAssignedDriver);
+  // Prefer derived billing status so SANDBOX_RECORDED / COVERED_BY_FLEET remain authoritative.
+  const billing = await billingFor(db, uid);
+  const fleetBilling = vehicle.ownerUid !== uid ? await billingFor(db, vehicle.ownerUid) : [];
+  const active =
+    billing.find((row) => ['ACTIVE', 'SANDBOX_RECORDED', 'COVERED_BY_FLEET'].includes(row.status)) ||
+    fleetBilling.find((row) => ['ACTIVE', 'SANDBOX_RECORDED'].includes(row.status) && row.coversAssignedDriver === true);
   const gate = canOperate({
     accountStatus: operator?.accountStatus || 'UNDER_REVIEW',
     subscriptionStatus: active ? 'ACTIVE' : 'AWAITING_PAYMENT',
     servicesApproved: operator?.servicesApproved || [],
     requestedService: serviceType,
-    vehicleStatus: vehicle?.operatingStatus || 'INSPECTION_REQUIRED',
-    criticalDefectOpen: vehicle?.criticalDefectOpen === true,
+    vehicleStatus: vehicle.operatingStatus || 'INSPECTION_REQUIRED',
+    criticalDefectOpen: vehicle.criticalDefectOpen === true,
     documentsVerified: operator?.accountStatus === 'ACTIVE' || operator?.accountStatus === 'APPROVED_PENDING_PAYMENT',
   });
   if (!gate.allowed) throw new TaxiError(403, 'NOT_ELIGIBLE', gate.reason);
@@ -900,13 +1514,16 @@ export async function publishDeparture(db: TaxiDb, uid: string, body: Record<str
   }
   const departureId = id('dep');
   const seats = quantumLayout(vehicle.capacity);
+  const bodyStops = Array.isArray(body.stops)
+    ? body.stops.map((s: unknown) => String(s).slice(0, 120)).filter(Boolean).slice(0, 20)
+    : [];
   const departure = {
     departureId,
     routeId: route.routeId,
     serviceType: route.serviceType === 'BOTH' ? body.serviceType : route.serviceType,
     origin: route.origin,
     destination: route.destination,
-    stops: route.stops || [],
+    stops: bodyStops.length ? bodyStops : route.stops || [],
     travelDate: body.travelDate,
     departureTime: body.departureTime,
     estimatedArrivalTime: body.estimatedArrivalTime || null,
@@ -936,6 +1553,13 @@ export async function publishDeparture(db: TaxiDb, uid: string, body: Record<str
   return redactDepartureForPassenger(departure);
 }
 
+function placeMatches(field: unknown, query: unknown): boolean {
+  const needle = String(query || '').trim().toLowerCase();
+  if (!needle) return true;
+  const hay = String(field || '').toLowerCase();
+  return hay === needle || hay.includes(needle);
+}
+
 export async function searchDepartures(db: TaxiDb, query: Record<string, any>) {
   const rows = await db.list(COL.departures);
   const passengers = Math.max(1, Number(query.passengers || 1));
@@ -945,14 +1569,22 @@ export async function searchDepartures(db: TaxiDb, query: Record<string, any>) {
     if (departure.status !== 'PUBLISHED') continue;
     departure.seats = releaseExpiredSeats(departure.seats || [], now());
     if (query.serviceType && departure.serviceType !== query.serviceType) continue;
-    if (query.origin && String(departure.origin).toLowerCase() !== String(query.origin).toLowerCase()) continue;
-    if (query.destination && String(departure.destination).toLowerCase() !== String(query.destination).toLowerCase()) continue;
+    if (query.origin && !placeMatches(departure.origin, query.origin)) continue;
+    if (query.destination && !placeMatches(departure.destination, query.destination)) continue;
     if (query.travelDate && departure.travelDate !== query.travelDate) continue;
     const available = (departure.seats as SeatCell[]).filter((seat) => seat.status === 'AVAILABLE').length;
     if (available < passengers) continue;
     matches.push(redactDepartureForPassenger(departure));
   }
   return { departures: matches, note: matches.length ? undefined : 'No published departures match this search.' };
+}
+
+/** Thin duplicate of passengerServices.assertPassengerNotSuspended — avoids circular import. */
+async function assertPassengerNotSuspended(db: TaxiDb, uid: string) {
+  const state = await db.get(COL.passengerAdminState, uid);
+  if (state?.status === 'SUSPENDED') {
+    throw new TaxiError(403, 'PASSENGER_SUSPENDED', 'This passenger account is suspended for taxi services.');
+  }
 }
 
 export async function holdDepartureSeats(
@@ -963,6 +1595,7 @@ export async function holdDepartureSeats(
   passengers: Array<{ fullName: string; phone?: string }>,
   clientRequestId?: string
 ) {
+  await assertPassengerNotSuspended(db, uid);
   if (passengers.length !== seatNumbers.length) {
     throw new TaxiError(400, 'PASSENGER_COUNT', 'Enter details for each selected seat.');
   }
@@ -998,6 +1631,7 @@ export async function holdDepartureSeats(
       bookingId,
       departureId,
       passengerUid: uid,
+      operatorUid: departure.operatorUid,
       seatNumbers,
       passengers: passengers.map((p) => ({ fullName: String(p.fullName).slice(0, 120), phone: String(p.phone || '').slice(0, 20), email: String((p as any).email || '').slice(0, 120) })),
       bookedForOther: Boolean((passengers[0] as any)?.forOther),
@@ -1027,25 +1661,119 @@ export async function holdDepartureSeats(
 }
 
 export async function confirmBooking(db: TaxiDb, uid: string, bookingId: string, extras: Record<string, any> = {}) {
+  await assertPassengerNotSuspended(db, uid);
   const result = await db.transact(async (tx) => {
     const booking = await tx.get(COL.bookings, bookingId);
     if (!booking || booking.passengerUid !== uid) throw new TaxiError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
-    assertTransition(booking.status, 'AWAITING_CASH_AT_BOARDING');
+    if (booking.status === 'PENDING_APPROVAL') {
+      return { booking, replayed: true };
+    }
+    assertTransition(booking.status, 'PENDING_APPROVAL');
     const departure = await tx.get(COL.departures, booking.departureId);
     if (!departure || departure.status !== 'PUBLISHED') {
       throw new TaxiError(409, 'DEPARTURE_INACTIVE', 'This departure can no longer be confirmed.');
     }
-    departure.seats = confirmHeldSeats({ seats: departure.seats || [], bookingId, uid, now: now() });
-    const token = randomBytes(18).toString('hex');
-    booking.status = 'AWAITING_CASH_AT_BOARDING';
-    booking.reference = `EG${ref()}`;
-    booking.tokenHash = hash(token);
-    booking.ticketToken = token;
+    // Do not apply TAXI_FULL here — existing holds already occupy seats.
+    assertDepartureStillOpen(departure, now());
+    // Keep seats TEMPORARILY_HELD until the operator accepts — do not BOOK or mint QR here.
+    const leaves = departureEpoch(departure.travelDate, departure.departureTime);
+    const approvalHoldUntil = Number.isFinite(leaves) ? leaves - REQUEST_CLOSE_MS : now() + 10 * 60 * 1000;
+    departure.seats = (departure.seats || []).map((seat: SeatCell) => {
+      if (seat.holdBookingId !== bookingId) return seat;
+      if (seat.holdBy !== uid || seat.status !== 'TEMPORARILY_HELD' || (seat.holdExpiresAt || 0) <= now()) {
+        throw new TaxiError(409, 'HOLD_EXPIRED', `Seat ${seat.number} is no longer held for you.`);
+      }
+      return { ...seat, holdExpiresAt: approvalHoldUntil };
+    });
+    const held = (departure.seats || []).filter((seat: SeatCell) => seat.holdBookingId === bookingId);
+    if (!held.length) {
+      throw new TaxiError(409, 'HOLD_MISSING', 'The seat hold has expired or does not belong to this booking.');
+    }
+    booking.status = 'PENDING_APPROVAL';
+    booking.operatorUid = booking.operatorUid || departure.operatorUid;
     booking.boardedAt = null;
     booking.luggageCount = Number(extras.luggageCount || 0);
     booking.luggageNote = String(extras.luggageNote || '').slice(0, 200);
+    booking.submittedAt = now();
+    booking.holdExpiresAt = approvalHoldUntil;
+    booking.cashStatus = 'CASH_AWAITING';
+    // Explicitly no ticket until driver accept.
+    booking.reference = booking.reference || null;
+    booking.ticketToken = null;
+    booking.tokenHash = null;
+    tx.set(COL.departures, departure.departureId, departure);
+    tx.set(COL.bookings, bookingId, booking);
+    return { booking, replayed: false, operatorUid: departure.operatorUid };
+  });
+  if (!result.replayed && result.operatorUid) {
+    await notify(
+      db,
+      result.operatorUid,
+      'BOOKING_PENDING_APPROVAL',
+      'Seat booking awaits your approval',
+      `${result.booking.origin} to ${result.booking.destination} · ${result.booking.seatNumbers?.length || 0} seat(s) · ${result.booking.travelDate} ${result.booking.departureTime}. Accept to confirm seats and issue the boarding QR.`
+    );
+  }
+  if (!result.replayed) {
+    await notify(
+      db,
+      uid,
+      'BOOKING_SUBMITTED',
+      'Booking submitted for driver approval',
+      `${result.booking.origin} to ${result.booking.destination} on ${result.booking.travelDate} at ${result.booking.departureTime}. Your seats are held pending the operator's accept. No boarding QR yet.`
+    );
+  }
+  return {
+    bookingId,
+    reference: result.booking.reference || null,
+    status: result.booking.status,
+    cashStatus: result.booking.cashStatus,
+    cashLabel: cashLabel(result.booking.cashStatus),
+    totalFareCents: result.booking.totalFareCents,
+    seatNumbers: result.booking.seatNumbers,
+    qrPayload: null,
+    boardingInstructions:
+      'Waiting for the operator to accept. A boarding QR is issued only after approval. Pay cash to the operator at boarding.',
+  };
+}
+
+/** Driver/operator accepts a LONG_DISTANCE (or seat-held) booking that is PENDING_APPROVAL. */
+export async function acceptHeldBooking(db: TaxiDb, operatorUid: string, bookingId: string) {
+  const result = await db.transact(async (tx) => {
+    const booking = await tx.get(COL.bookings, bookingId);
+    if (!booking) throw new TaxiError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
+    if (booking.serviceType === 'LOCAL') {
+      throw new TaxiError(400, 'USE_LOCAL_ACCEPT', 'Use the local-request accept endpoint for LOCAL bookings.');
+    }
+    const departure = await tx.get(COL.departures, booking.departureId);
+    if (!departure) throw new TaxiError(404, 'DEPARTURE_NOT_FOUND', 'Departure not found.');
+    if (departure.operatorUid !== operatorUid && booking.operatorUid !== operatorUid) {
+      throw new TaxiError(403, 'NOT_YOUR_BOOKING', 'Only the assigned operator can accept this booking.');
+    }
+    if (booking.status === 'AWAITING_CASH_AT_BOARDING' && booking.acceptedAt && booking.ticketToken) {
+      return { booking, token: booking.ticketToken, replayed: true };
+    }
+    assertTransition(booking.status, 'AWAITING_CASH_AT_BOARDING');
+    if (departure.status !== 'PUBLISHED') {
+      throw new TaxiError(409, 'DEPARTURE_INACTIVE', 'This departure can no longer accept bookings.');
+    }
+    // Do not apply TAXI_FULL here — accepting converts existing holds; other holds may fill availability.
+    assertDepartureStillOpen(departure, now());
+    departure.seats = confirmHeldSeats({
+      seats: departure.seats || [],
+      bookingId,
+      uid: booking.passengerUid,
+      now: now(),
+    });
+    const token = randomBytes(18).toString('hex');
+    booking.status = 'AWAITING_CASH_AT_BOARDING';
+    booking.reference = booking.reference || `EG${ref()}`;
+    booking.tokenHash = hash(token);
+    booking.ticketToken = token;
+    booking.acceptedAt = now();
     booking.confirmedAt = now();
     booking.cashStatus = 'CASH_AWAITING';
+    booking.operatorUid = booking.operatorUid || departure.operatorUid;
     tx.set(COL.departures, departure.departureId, departure);
     tx.set(COL.bookings, bookingId, booking);
     const cashId = id('csh');
@@ -1059,19 +1787,17 @@ export async function confirmBooking(db: TaxiDb, uid: string, bookingId: string,
       independentlyVerified: false,
       createdAt: now(),
     });
-    return {
-      booking,
-      token,
-      ticket: publicTicketPayload(bookingId, token),
-    };
+    return { booking, token, replayed: false };
   });
-  await notify(
-    db,
-    uid,
-    'BOOKING_CONFIRMED',
-    'Booking confirmed',
-    `${result.booking.origin} to ${result.booking.destination} on ${result.booking.travelDate} at ${result.booking.departureTime}. Reference ${result.booking.reference}. Pay the driver in cash. Elite Go does not collect this fare.`
-  );
+  if (!result.replayed) {
+    await notify(
+      db,
+      result.booking.passengerUid,
+      'BOOKING_CONFIRMED',
+      'Driver accepted your booking',
+      `${result.booking.origin} to ${result.booking.destination} on ${result.booking.travelDate} at ${result.booking.departureTime}. Reference ${result.booking.reference}. Pay the driver in cash. Elite Go does not collect this fare.`
+    );
+  }
   return {
     bookingId,
     reference: result.booking.reference,
@@ -1080,8 +1806,40 @@ export async function confirmBooking(db: TaxiDb, uid: string, bookingId: string,
     cashLabel: cashLabel(result.booking.cashStatus),
     totalFareCents: result.booking.totalFareCents,
     seatNumbers: result.booking.seatNumbers,
-    qrPayload: result.ticket,
+    qrPayload: result.token ? publicTicketPayload(bookingId, result.token) : null,
     boardingInstructions: `Show this QR ticket at ${result.booking.origin}. The code does not contain your ID number. Pay cash to the operator.`,
+    replayed: result.replayed === true,
+  };
+}
+
+/** Driver/operator declines a PENDING_APPROVAL seat booking and releases holds. */
+export async function declineHeldBooking(db: TaxiDb, operatorUid: string, bookingId: string, reason: string) {
+  const booking = await db.transact(async (tx) => {
+    const current = await tx.get(COL.bookings, bookingId);
+    if (!current) throw new TaxiError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
+    if (current.serviceType === 'LOCAL') {
+      throw new TaxiError(400, 'USE_LOCAL_DECLINE', 'Use the local-request decline endpoint for LOCAL bookings.');
+    }
+    const departure = await tx.get(COL.departures, current.departureId);
+    if (!departure) throw new TaxiError(404, 'DEPARTURE_NOT_FOUND', 'Departure not found.');
+    if (departure.operatorUid !== operatorUid && current.operatorUid !== operatorUid) {
+      throw new TaxiError(403, 'NOT_YOUR_BOOKING', 'Only the assigned operator can decline this booking.');
+    }
+    assertTransition(current.status, 'DECLINED');
+    departure.seats = releaseBookingSeats(departure.seats || [], bookingId);
+    current.status = 'DECLINED';
+    current.declineReason = String(reason || 'Driver declined').slice(0, 240);
+    current.declinedAt = now();
+    tx.set(COL.departures, departure.departureId, departure);
+    tx.set(COL.bookings, bookingId, current);
+    return current;
+  });
+  await notify(db, booking.passengerUid, 'BOOKING_DECLINED', 'Driver declined your booking', booking.declineReason);
+  return {
+    bookingId,
+    status: booking.status,
+    declineReason: booking.declineReason,
+    seatNumbers: booking.seatNumbers,
   };
 }
 
@@ -1150,13 +1908,22 @@ export async function markDeparted(db: TaxiDb, uid: string, departureId: string)
       booking.status = 'DEPARTED';
       await db.set(COL.bookings, booking.bookingId, booking);
       await notify(db, booking.passengerUid, 'TAXI_DEPARTED', 'Taxi departed', `${departure.origin} to ${departure.destination} has departed.`);
-    } else if (['AWAITING_CASH_AT_BOARDING', 'CONFIRMED', 'BOARDING', 'SEATS_HELD'].includes(booking.status)) {
-      const target: BookingStatus = booking.status === 'SEATS_HELD' ? 'EXPIRED' : 'MISSED_DEPARTURE';
+    } else if (['AWAITING_CASH_AT_BOARDING', 'CONFIRMED', 'BOARDING', 'SEATS_HELD', 'PENDING_APPROVAL'].includes(booking.status)) {
+      const target: BookingStatus =
+        booking.status === 'SEATS_HELD' || booking.status === 'PENDING_APPROVAL' ? 'EXPIRED' : 'MISSED_DEPARTURE';
       assertTransition(booking.status, target);
       booking.status = target;
       departure.seats = releaseBookingSeats(departure.seats || [], booking.bookingId);
       await db.set(COL.bookings, booking.bookingId, booking);
-      await notify(db, booking.passengerUid, 'MISSED_DEPARTURE', 'Missed departure', 'Boarding closed before this ticket was scanned.');
+      await notify(
+        db,
+        booking.passengerUid,
+        target === 'EXPIRED' ? 'BOOKING_EXPIRED' : 'MISSED_DEPARTURE',
+        target === 'EXPIRED' ? 'Booking expired' : 'Missed departure',
+        target === 'EXPIRED'
+          ? 'The departure left before the operator accepted this seat hold.'
+          : 'Boarding closed before this ticket was scanned.'
+      );
     }
   }
   departure.status = 'DEPARTED';
@@ -1220,24 +1987,28 @@ export async function disputeCash(db: TaxiDb, uid: string, bookingId: string, re
   return { bookingId, cashStatus: booking.cashStatus, cashLabel: cashLabel(booking.cashStatus) };
 }
 
-export async function cancelBooking(db: TaxiDb, uid: string, bookingId: string) {
-  const booking = await db.transact(async (tx) => {
+export async function cancelBooking(db: TaxiDb, uid: string, bookingId: string, body: Record<string, any> = {}) {
+  const reason = String(body.reason || '').trim().slice(0, 240);
+  const booking: Record<string, any> = await db.transact(async (tx) => {
     const current = await tx.get(COL.bookings, bookingId);
     if (!current || current.passengerUid !== uid) throw new TaxiError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
-    if (current.status === 'CANCELLED') return { ...current, replayed: true };
+    if (current.status === 'CANCELLED') {
+      return { ...current, replayed: true };
+    }
+    if (['DECLINED', 'EXPIRED'].includes(current.status)) {
+      throw new TaxiError(409, 'NOT_CANCELLABLE', `This booking is already ${current.status}.`);
+    }
     if (['BOARDED', 'DEPARTED', 'COMPLETED'].includes(current.status) || current.boardedAt) {
       throw new TaxiError(409, 'TOO_LATE', 'A boarded passenger cannot be cancelled through the normal booking flow.');
     }
     const departure = await tx.get(COL.departures, current.departureId);
     assertPassengerCanCancel(departure, current, now());
-    if (current.serviceType === 'LOCAL' && current.status === 'REQUESTED') {
-      current.status = 'CANCELLED';
-      current.cancelledAt = now();
-      tx.set(COL.bookings, bookingId, current);
-      return current;
+    if (current.serviceType === 'LOCAL') {
+      assertLocalTransition(current.status, 'CANCELLED');
+    } else {
+      assertTransition(current.status, 'CANCELLED');
     }
-    assertTransition(current.status, 'CANCELLED');
-    if (departure) {
+    if (departure && current.status !== 'REQUESTED') {
       departure.seats = releaseBookingSeats(departure.seats || [], bookingId);
       if (current.serviceType === 'LOCAL') {
         departure.acceptedSeatCount = Math.max(0, Number(departure.acceptedSeatCount || 0) - Number(current.seatCount || 0));
@@ -1246,21 +2017,46 @@ export async function cancelBooking(db: TaxiDb, uid: string, bookingId: string) 
     }
     current.status = 'CANCELLED';
     current.cancelledAt = now();
+    current.cancelledBy = uid;
+    current.cancelledByRole = 'PASSENGER';
+    current.cancelReason = reason || 'Passenger cancelled';
+    // Never invent a refund — Elite Go does not hold taxi cash fares.
     current.refund = null;
+    current.paymentStatus = current.paymentStatus || 'UNPAID_CASH_TO_DRIVER';
     tx.set(COL.bookings, bookingId, current);
-    return current;
+    return { ...current, replayed: false };
   });
-  await notify(
-    db,
-    uid,
-    'BOOKING_CANCELLED',
-    'Booking cancelled',
-    'The seat was released. Cash fares are not refunded in the app because Elite Go does not hold them.'
-  );
+  if (!booking.replayed) {
+    await notify(
+      db,
+      uid,
+      'BOOKING_CANCELLED',
+      'Booking cancelled',
+      'The seat was released. Cash fares are not refunded in the app because Elite Go does not hold them.'
+    );
+    if (booking.operatorUid && booking.operatorUid !== uid) {
+      await notify(
+        db,
+        booking.operatorUid,
+        'BOOKING_CANCELLED_BY_PASSENGER',
+        'Passenger cancelled',
+        `${booking.reference || booking.bookingId} was cancelled. This offer is no longer actionable.`
+      );
+    }
+    await audit(db, uid, 'BOOKING_CANCELLED', {
+      bookingId,
+      serviceType: booking.serviceType || null,
+      reason: booking.cancelReason || null,
+    });
+  }
   return {
     bookingId,
     status: booking.status,
+    replayed: booking.replayed === true,
+    cancelReason: booking.cancelReason || null,
+    cancelledAt: booking.cancelledAt || null,
     refund: 'No in-app refund. Any operator reimbursement follows that operator\'s written policy, not an Elite Go payment.',
+    paymentNote: 'Cancellation does not mark cash as paid or refunded.',
   };
 }
 
@@ -1453,6 +2249,13 @@ export async function assignDriver(db: TaxiDb, ownerUid: string, vehicleId: stri
     if (driver.sponsoredByFleetId && driver.sponsoredByFleetId !== ownerUid) {
       throw new TaxiError(403, 'OTHER_FLEET', 'That driver is linked to another fleet.');
     }
+    if (driver.sponsoredByFleetId !== ownerUid) {
+      throw new TaxiError(
+        403,
+        'DRIVER_NOT_LINKED',
+        'Invite and accept this Taxi Driver on your fleet before assigning a vehicle. An unlinked account cannot receive a fleet vehicle.'
+      );
+    }
     const approved = driver.applicationStatus === 'APPROVED' || driver.accountStatus === 'APPROVED_PENDING_PAYMENT' || driver.accountStatus === 'ACTIVE';
     if (!approved) throw new TaxiError(409, 'DRIVER_NOT_APPROVED', 'The driver application must be approved before assignment. Fleet approval does not approve the driver.');
     const verified = ['drivingLicence', 'prdp'].every((k) => driver.documents?.[k] === 'VERIFIED');
@@ -1516,9 +2319,12 @@ export async function explainOnlineEligibility(db: TaxiDb, uid: string) {
     return { allowed: false, code: 'FLEET_NOT_A_DRIVER', reason: 'A fleet owner does not go online. Register and assign an approved driver to an inspected vehicle.', nextStep: 'DRIVERS' };
   }
   const billing = await billingFor(db, uid);
+  const paidSelf = billing.find((row) => row.status === 'SANDBOX_RECORDED' || row.status === 'ACTIVE');
   const covered = billing.find((row) => row.status === 'COVERED_BY_FLEET');
-  const payable = billing.find((row) => row.kind === 'INDEPENDENT' && row.coverage !== 'COVERED_BY_FLEET');
-  const subscriptionStatus = covered?.status || payable?.status || 'AWAITING_PAYMENT';
+  const payable = billing.find((row) => row.kind === 'INDEPENDENT' && row.coverage !== 'COVERED_BY_FLEET' && row.status !== 'NOT_CHARGED');
+  const fleetAwaiting = billing.find((row) => row.status === 'FLEET_AWAITING_PAYMENT');
+  const subscriptionStatus =
+    paidSelf?.status || covered?.status || payable?.status || fleetAwaiting?.status || 'AWAITING_PAYMENT';
   const vehicles = (await db.list(COL.vehicles)).map((row) => row.data);
   const ownCertified = vehicles.some((row) => row.ownerUid === uid && isFreshCertifiedVehicle(row));
   const assignments = (await db.list(COL.assignments)).map((row) => row.data).filter((row) => row.driverUid === uid && row.status === 'ACTIVE');
@@ -1547,8 +2353,24 @@ export async function explainOnlineEligibility(db: TaxiDb, uid: string) {
       subscriptionStatus,
     };
   }
+  const ownsAnyVehicle = vehicles.some((row) => row.ownerUid === uid && row.operatingStatus !== 'REMOVED');
+  if (!ownsAnyVehicle && assignments.length === 0) {
+    return {
+      allowed: false,
+      code: 'VEHICLE_NOT_ASSIGNED',
+      reason: 'No taxi is assigned to this driver yet. A fleet vehicle assignment or your own registered taxi is required before going online.',
+      nextStep: 'VEHICLE',
+      subscriptionStatus,
+    };
+  }
   if (!vehicleReady) {
-    return { allowed: false, code: 'VEHICLE_NOT_CERTIFIED', reason: 'Fresh Taxi certification is required before this vehicle can operate.', nextStep: 'VEHICLE' };
+    return {
+      allowed: false,
+      code: 'VEHICLE_NOT_CERTIFIED',
+      reason: 'Fresh Taxi certification is required before this vehicle can operate. Document upload alone is not a certificate.',
+      nextStep: 'VEHICLE',
+      subscriptionStatus,
+    };
   }
   if (operator.accountStatus !== 'ACTIVE' && subscriptionStatus !== 'COVERED_BY_FLEET' && subscriptionStatus !== 'SANDBOX_RECORDED') {
     return { allowed: false, code: 'NOT_ACTIVE', reason: operator.activationBlockedReason || 'This taxi profile is not activated.', nextStep: 'VERIFICATION', subscriptionStatus };
@@ -1566,7 +2388,15 @@ export async function setAvailability(db: TaxiDb, uid: string, online: boolean) 
   operator.operationalStatus = online ? 'ONLINE' : 'OFFLINE';
   operator.availabilityNote = 'Online status does not approve a service or a vehicle.';
   await db.set(COL.operators, uid, operator);
-  return { operationalStatus: operator.operationalStatus, accountStatus: operator.accountStatus, servicesApproved: operator.servicesApproved || [] };
+  return {
+    operationalStatus: operator.operationalStatus,
+    accountStatus: operator.accountStatus,
+    servicesApproved: operator.servicesApproved || [],
+    online: operator.operationalStatus === 'ONLINE',
+    note: online
+      ? 'Server confirmed online. Eligibility was checked before this status was stored.'
+      : 'Server confirmed offline.',
+  };
 }
 
 export async function reportIncident(db: TaxiDb, uid: string, body: Record<string, any>) {
@@ -1714,8 +2544,53 @@ export async function verifyVehiclePublic(db: TaxiDb, vehicleId: string) {
   };
 }
 
-export async function listOperatorVehicles(db: TaxiDb, uid: string) {
-  return (await db.list(COL.vehicles)).map((v) => v.data).filter((v) => v.ownerUid === uid);
+export async function listOperatorVehicles(db: TaxiDb, uid: string): Promise<Record<string, any>[]> {
+  const owned = (await db.list(COL.vehicles)).map((v) => v.data).filter((v) => v.ownerUid === uid && v.operatingStatus !== 'REMOVED');
+  const assignmentRows = (await db.list(COL.assignments))
+    .map((row) => row.data)
+    .filter((row) => row.driverUid === uid && row.status === 'ACTIVE');
+  const assigned: Record<string, any>[] = [];
+  for (const assignment of assignmentRows) {
+    if (owned.some((row) => row.vehicleId === assignment.vehicleId)) continue;
+    const vehicle = await db.get(COL.vehicles, assignment.vehicleId);
+    if (!vehicle || vehicle.operatingStatus === 'REMOVED') continue;
+    assigned.push({
+      ...vehicle,
+      assignmentStatus: assignment.status,
+      assignmentId: assignment.assignmentId,
+      assignedByFleetId: assignment.ownerUid || assignment.fleetId || null,
+      ownedByCaller: false,
+    });
+  }
+  return [
+    ...owned.map((row) => ({ ...row, ownedByCaller: true })),
+    ...assigned,
+  ];
+}
+
+/** EMULATOR_PILOT only — authorised inspection still required in non-pilot environments via /admin/inspections. */
+export async function pilotRecordVehicleInspection(db: TaxiDb, ownerUid: string, body: Record<string, any>) {
+  if (!isEmulatorPilotRuntime()) {
+    throw new TaxiError(403, 'PILOT_ONLY', 'Pilot vehicle inspection is available only in EMULATOR_PILOT / sandbox tests. Production requires an authorised safety inspector.');
+  }
+  const vehicleId = String(body.vehicleId || '');
+  const vehicle = await db.get(COL.vehicles, vehicleId);
+  if (!vehicle || vehicle.ownerUid !== ownerUid) {
+    throw new TaxiError(403, 'NOT_YOUR_VEHICLE', 'You can only request a pilot inspection for a vehicle you own.');
+  }
+  if (body.outcome && body.outcome !== 'PASS' && body.outcome !== 'FAIL') {
+    throw new TaxiError(400, 'BAD_OUTCOME', 'outcome must be PASS or FAIL.');
+  }
+  const inspection = await recordInspection(db, ownerUid, {
+    vehicleId,
+    outcome: body.outcome === 'FAIL' ? 'FAIL' : 'PASS',
+    defects: Array.isArray(body.defects) ? body.defects : [],
+    nextInspectionDate: body.nextInspectionDate || null,
+  });
+  return {
+    ...inspection,
+    note: 'EMULATOR_PILOT inspection recorded. This is not a municipal or regulatory certificate. Android cannot set Fresh Certified directly.',
+  };
 }
 
 export async function listForAdmin(db: TaxiDb, col: string) {
@@ -2114,55 +2989,386 @@ export async function inviteFleetDriver(db: TaxiDb, ownerUid: string, body: Reco
   const phone = body.phone ? saMobile(body.phone) : '';
   const requestKey = String(body.clientRequestId || `${phone}:${clip(body.email, 120)}`).slice(0, 80);
   const existing = (await db.list(COL.invitations)).map((row) => row.data).find((row) => row.ownerUid === ownerUid && row.clientRequestId === requestKey && row.status === 'INVITED');
-  if (existing) return { ...existing, replayed: true };
+  if (existing) {
+    return {
+      invitationId: existing.invitationId,
+      fleetId: existing.fleetId,
+      status: existing.status,
+      driverUid: existing.driverUid || null,
+      replayed: true,
+      note: 'Invitation already open. The claim token is only returned when the invitation is first created.',
+    };
+  }
   const services = normalizeRequestedServices(body);
   const operators = (await db.list(COL.operators)).map((row) => row.data);
-  const match = operators.find((row) => row.accountKind === 'INDEPENDENT_DRIVER' && ((phone && row.phone === phone) || (body.email && row.email === body.email)));
+  const inviteEmail = clip(body.email, 120).toLowerCase();
+  const match = operators.find(
+    (row) =>
+      (row.accountKind === 'INDEPENDENT_DRIVER' || row.accountKind === 'FLEET_DRIVER') &&
+      ((phone && row.phone === phone) ||
+        (inviteEmail && row.email && String(row.email).toLowerCase() === inviteEmail))
+  );
   const invitationId = id('inv');
+  const rawToken = randomBytes(24).toString('hex');
   const invitation = {
     invitationId,
     clientRequestId: requestKey,
     fleetId: fleet.fleetId,
     ownerUid,
     phone,
-    email: clip(body.email, 120),
-    driverUid: match?.uid || null,
+    email: inviteEmail,
+    driverUid: match?.uid || match?.operatorId || null,
     servicesRequested: services.list,
     status: 'INVITED',
+    tokenHash: hash(rawToken),
+    expiresAt: now() + 72 * 60 * 60 * 1000,
     createdAt: now(),
   };
   await db.set(COL.invitations, invitationId, invitation);
-  if (match?.uid) {
-    await notify(db, match.uid, 'FLEET_INVITE', 'Fleet invitation', `${fleet.businessName} invited you to drive. Accepting does not approve you.`);
+  if (match?.uid || match?.operatorId) {
+    await notify(db, match.uid || match.operatorId, 'FLEET_INVITE', 'Fleet invitation', `${fleet.businessName} invited you to drive. Accepting does not approve you.`);
   }
-  await audit(db, ownerUid, 'FLEET_DRIVER_INVITED', { invitationId, matched: Boolean(match) });
-  return { ...invitation, replayed: false };
+  await audit(db, ownerUid, 'FLEET_DRIVER_INVITED', { invitationId, matched: Boolean(match), driverUid: invitation.driverUid });
+  return {
+    invitationId,
+    fleetId: fleet.fleetId,
+    ownerUid,
+    phone: invitation.phone,
+    email: invitation.email,
+    driverUid: invitation.driverUid,
+    servicesRequested: invitation.servicesRequested,
+    status: invitation.status,
+    expiresAt: invitation.expiresAt,
+    claimToken: rawToken,
+    qrPayload: `elitego://fleet-invite/claim?token=${rawToken}`,
+    replayed: false,
+    note: 'Show or share the QR once. The token is hashed server-side. Accepting does not approve the driver.',
+  };
+}
+
+export async function listPendingFleetInvitations(db: TaxiDb, driverUid: string) {
+  const driver = await db.get(COL.operators, driverUid);
+  if (!driver || (driver.accountKind !== 'INDEPENDENT_DRIVER' && driver.accountKind !== 'FLEET_DRIVER')) {
+    return [];
+  }
+  const fleets = (await db.list(COL.fleets)).map((row) => row.data);
+  return (await db.list(COL.invitations))
+    .map((row) => row.data)
+    .filter((row) => {
+      if (row.status !== 'INVITED') return false;
+      if (row.expiresAt && row.expiresAt < now()) return false;
+      if (row.driverUid && row.driverUid === driverUid) return true;
+      if (row.phone && driver.phone && row.phone === driver.phone) return true;
+      if (row.email && driver.email && String(row.email).toLowerCase() === String(driver.email).toLowerCase()) return true;
+      return false;
+    })
+    .map((row) => {
+      const fleet = fleets.find((item) => item.fleetId === row.fleetId || item.ownerUid === row.ownerUid);
+      return {
+        invitationId: row.invitationId,
+        fleetId: row.fleetId,
+        ownerUid: row.ownerUid,
+        businessName: fleet?.businessName || '',
+        status: row.status,
+        expiresAt: row.expiresAt || null,
+        servicesRequested: row.servicesRequested || [],
+        createdAt: row.createdAt,
+      };
+    });
+}
+
+export async function claimFleetInvitationByToken(db: TaxiDb, driverUid: string, token: string, accept = true) {
+  const tokenHash = hash(String(token || '').trim());
+  if (!tokenHash || String(token || '').trim().length < 20) {
+    throw new TaxiError(400, 'BAD_TOKEN', 'A valid fleet invitation token is required.');
+  }
+  const invitation = (await db.list(COL.invitations))
+    .map((row) => row.data)
+    .find((row) => row.tokenHash === tokenHash && row.status === 'INVITED');
+  if (!invitation) {
+    throw new TaxiError(404, 'INVITE_NOT_FOUND', 'Invitation token is invalid, used or unknown.');
+  }
+  if (invitation.expiresAt && invitation.expiresAt < now()) {
+    invitation.status = 'EXPIRED';
+    await db.set(COL.invitations, invitation.invitationId, invitation);
+    throw new TaxiError(410, 'INVITE_EXPIRED', 'This fleet invitation has expired.');
+  }
+  return respondFleetInvitation(db, driverUid, invitation.invitationId, accept);
+}
+
+/** EMULATOR_PILOT / Jest only — advances the caller's own application after document submit. */
+export function isEmulatorPilotRuntime() {
+  return (
+    process.env.USE_EMULATOR === 'true' ||
+    !!process.env.FIRESTORE_EMULATOR_HOST ||
+    !!process.env.FIREBASE_AUTH_EMULATOR_HOST ||
+    !!process.env.JEST_WORKER_ID
+  );
+}
+
+export async function pilotSelfReviewOperator(db: TaxiDb, uid: string) {
+  if (!isEmulatorPilotRuntime()) {
+    throw new TaxiError(403, 'PILOT_ONLY', 'Self-review is available only in EMULATOR_PILOT / sandbox tests.');
+  }
+  const operator = await db.get(COL.operators, uid);
+  if (!operator) throw new TaxiError(404, 'OPERATOR_NOT_FOUND', 'No taxi application found for this account.');
+  const docs =
+    operator.accountKind === 'FLEET_OWNER'
+      ? { identity: 'VERIFIED', personal: 'VERIFIED', businessRegistration: 'VERIFIED' }
+      : { identity: 'VERIFIED', drivingLicence: 'VERIFIED', prdp: 'VERIFIED', operatingLicence: 'VERIFIED' };
+  const services =
+    Array.isArray(operator.servicesRequestedList) && operator.servicesRequestedList.length
+      ? operator.servicesRequestedList
+      : ['LOCAL'];
+  return reviewOperator(db, uid, uid, {
+    documents: docs,
+    servicesApproved: services,
+    reason: 'EMULATOR_PILOT self-review. Not official regulatory approval.',
+  });
+}
+
+/**
+ * EMULATOR_PILOT only — merge service approvals onto an already-active operator
+ * without resetting membership to APPROVED_PENDING_PAYMENT.
+ * Does not grant municipal permits; sandbox eligibility only.
+ */
+/**
+ * EMULATOR_PILOT only — ensure Auth + admin_users for ops/support pilot accounts.
+ * Creates or updates password PilotPass1! and writes admin_users/{uid}.
+ * Never runs outside emulator / Jest.
+ */
+export async function pilotEnsureOpsAdmin() {
+  if (!isEmulatorPilotRuntime()) {
+    throw new TaxiError(403, 'PILOT_ONLY', 'ensure-ops-admin is available only in EMULATOR_PILOT / sandbox tests.');
+  }
+  const admin = await import('firebase-admin');
+  const firestore = admin.firestore();
+
+  async function ensureAdminUser(
+    email: string,
+    password: string,
+    role: 'OPERATIONS_ADMIN' | 'SUPPORT_AGENT'
+  ) {
+    let uid: string;
+    let created = false;
+    try {
+      const existing = await admin.auth().getUserByEmail(email);
+      uid = existing.uid;
+      await admin.auth().updateUser(uid, { password, emailVerified: true });
+    } catch (error: any) {
+      if (error?.code !== 'auth/user-not-found') {
+        throw new TaxiError(503, 'AUTH_UNAVAILABLE', `Could not load Auth user for ${email}.`);
+      }
+      try {
+        const user = await admin.auth().createUser({
+          email,
+          password,
+          emailVerified: true,
+          displayName: role === 'OPERATIONS_ADMIN' ? 'Taxi Ops Pilot' : 'Taxi Support Pilot',
+        });
+        uid = user.uid;
+        created = true;
+      } catch (createErr: any) {
+        throw new TaxiError(503, 'AUTH_UNAVAILABLE', `Could not create Auth user for ${email}: ${createErr?.message || createErr}`);
+      }
+    }
+    await firestore.collection('admin_users').doc(uid).set(
+      {
+        uid,
+        email,
+        role,
+        isActive: true,
+        status: 'ACTIVE',
+        updatedAt: now(),
+        ...(created ? { createdAt: now() } : {}),
+        pilotNote: 'EMULATOR_PILOT seed only. Not a production admin grant.',
+      },
+      { merge: true }
+    );
+    return { uid, email, role, created };
+  }
+
+  const ops = await ensureAdminUser('taxi-ops-pilot@elitego.test', 'PilotPass1!', 'OPERATIONS_ADMIN');
+  const support = await ensureAdminUser('taxi-support-pilot@elitego.test', 'PilotPass1!', 'SUPPORT_AGENT');
+  return {
+    opsAdminUid: ops.uid,
+    supportAgentUid: support.uid,
+    ops,
+    support,
+    note: 'EMULATOR_PILOT admin seed. Sign in with PilotPass1! Password never used outside emulator.',
+  };
+}
+
+export async function pilotApproveServices(db: TaxiDb, uid: string, body: Record<string, any> = {}) {
+  if (!isEmulatorPilotRuntime()) {
+    throw new TaxiError(403, 'PILOT_ONLY', 'Pilot service approval is available only in EMULATOR_PILOT / sandbox tests.');
+  }
+  const operator = await db.get(COL.operators, uid);
+  if (!operator) throw new TaxiError(404, 'OPERATOR_NOT_FOUND', 'No taxi application found for this account.');
+  const requested = Array.isArray(body.services)
+    ? body.services.map((s: unknown) => String(s).toUpperCase())
+    : ['LOCAL', 'LONG_DISTANCE', 'SCHOOL', 'WORK'];
+  const add = requested.filter((s: string) => TAXI_SERVICES.includes(s));
+  if (!add.length) throw new TaxiError(400, 'MISSING_FIELD', 'Provide at least one of LOCAL, LONG_DISTANCE, SCHOOL, WORK.');
+  const prior = Array.isArray(operator.servicesApproved) ? operator.servicesApproved : [];
+  operator.servicesApproved = Array.from(new Set([...prior, ...add]));
+  operator.pilotServicesNote =
+    'EMULATOR_PILOT service merge only. Not municipal or association approval.';
+  operator.updatedAt = now();
+  await db.set(COL.operators, uid, operator);
+  await audit(db, uid, 'PILOT_SERVICES_APPROVED', { servicesApproved: operator.servicesApproved });
+  return {
+    uid,
+    accountStatus: operator.accountStatus,
+    servicesApproved: operator.servicesApproved,
+    note: operator.pilotServicesNote,
+  };
 }
 
 export async function respondFleetInvitation(db: TaxiDb, driverUid: string, invitationId: string, accept: boolean) {
-  const invitation = await db.get(COL.invitations, invitationId);
-  if (!invitation) throw new TaxiError(404, 'INVITE_NOT_FOUND', 'Invitation not found.');
-  const driver = await db.get(COL.operators, driverUid);
-  if (!driver || (driver.accountKind !== 'INDEPENDENT_DRIVER' && driver.accountKind !== 'FLEET_DRIVER')) {
-    throw new TaxiError(403, 'DRIVER_PROFILE_REQUIRED', 'Accept the invitation from a Taxi Driver account. A fleet owner cannot consent as the driver.');
+  const existing = await db.get(COL.invitations, invitationId);
+  if (!existing) throw new TaxiError(404, 'INVITE_NOT_FOUND', 'Invitation not found.');
+  if (existing.status === 'INVITED' && existing.expiresAt && existing.expiresAt < now()) {
+    existing.status = 'EXPIRED';
+    await db.set(COL.invitations, invitationId, existing);
+    throw new TaxiError(410, 'INVITE_EXPIRED', 'This fleet invitation has expired.');
   }
-  if (invitation.driverUid && invitation.driverUid !== driverUid) {
-    throw new TaxiError(403, 'NOT_YOUR_INVITE', 'This invitation belongs to another driver.');
+
+  type RespondResult = {
+    invitationId: string;
+    fleetId: string;
+    ownerUid: string;
+    driverUid: string;
+    status: string;
+    respondedAt: number | null;
+    expiresAt: number | null;
+    replayed: boolean;
+    accept: boolean;
+    idempotent: boolean;
+  };
+
+  const result = await db.transact(async (tx): Promise<RespondResult> => {
+    const invitation = await tx.get(COL.invitations, invitationId);
+    if (!invitation) throw new TaxiError(404, 'INVITE_NOT_FOUND', 'Invitation not found.');
+
+    if (invitation.status === 'ACCEPTED' && invitation.driverUid === driverUid) {
+      const driver = await tx.get(COL.operators, driverUid);
+      if (accept) {
+        if (driver && driver.sponsoredByFleetId !== invitation.ownerUid) {
+          driver.sponsoredByFleetId = invitation.ownerUid;
+          driver.fleetId = invitation.fleetId || invitation.ownerUid;
+          driver.updatedAt = now();
+          tx.set(COL.operators, driverUid, driver);
+        }
+        return {
+          invitationId: invitation.invitationId,
+          fleetId: invitation.fleetId,
+          ownerUid: invitation.ownerUid,
+          driverUid,
+          status: invitation.status,
+          respondedAt: invitation.respondedAt || null,
+          expiresAt: invitation.expiresAt || null,
+          replayed: true,
+          accept: true,
+          idempotent: true,
+        };
+      }
+      throw new TaxiError(409, 'INVITE_CONSUMED', 'This invitation was already accepted and cannot be declined.');
+    }
+
+    if (invitation.status !== 'INVITED') {
+      throw new TaxiError(409, 'INVITE_CONSUMED', 'This invitation has already been used, declined or expired.');
+    }
+    if (invitation.expiresAt && invitation.expiresAt < now()) {
+      throw new TaxiError(410, 'INVITE_EXPIRED', 'This fleet invitation has expired.');
+    }
+
+    const fleet = await tx.get(COL.fleets, invitation.fleetId || invitation.ownerUid);
+    if (!fleet || fleet.ownerUid !== invitation.ownerUid) {
+      throw new TaxiError(404, 'FLEET_NOT_FOUND', 'The inviting fleet is no longer available.');
+    }
+
+    const driver = await tx.get(COL.operators, driverUid);
+    if (!driver || (driver.accountKind !== 'INDEPENDENT_DRIVER' && driver.accountKind !== 'FLEET_DRIVER')) {
+      throw new TaxiError(403, 'DRIVER_PROFILE_REQUIRED', 'Accept the invitation from a Taxi Driver account. A fleet owner cannot consent as the driver.');
+    }
+    if (invitation.driverUid && invitation.driverUid !== driverUid) {
+      throw new TaxiError(403, 'NOT_YOUR_INVITE', 'This invitation belongs to another driver.');
+    }
+    const emailMatch =
+      !!invitation.email &&
+      !!driver.email &&
+      String(invitation.email).toLowerCase() === String(driver.email).toLowerCase();
+    const phoneMatch = !!invitation.phone && !!driver.phone && invitation.phone === driver.phone;
+    if (!invitation.driverUid && !emailMatch && !phoneMatch) {
+      throw new TaxiError(403, 'NOT_YOUR_INVITE', 'This invitation does not match your driver profile.');
+    }
+    if (accept && driver.sponsoredByFleetId && driver.sponsoredByFleetId !== invitation.ownerUid) {
+      throw new TaxiError(409, 'OTHER_FLEET', 'This driver is already linked to another fleet. Clear that relationship before accepting a new invitation.');
+    }
+
+    invitation.status = accept ? 'ACCEPTED' : 'DECLINED';
+    invitation.driverUid = driverUid;
+    invitation.respondedAt = now();
+    tx.set(COL.invitations, invitationId, invitation);
+
+    if (accept) {
+      driver.sponsoredByFleetId = invitation.ownerUid;
+      driver.fleetId = invitation.fleetId || invitation.ownerUid;
+      driver.fleetLinkedAt = now();
+      driver.updatedAt = now();
+      tx.set(COL.operators, driverUid, driver);
+    }
+
+    return {
+      invitationId: invitation.invitationId,
+      fleetId: invitation.fleetId,
+      ownerUid: invitation.ownerUid,
+      driverUid,
+      status: invitation.status,
+      respondedAt: invitation.respondedAt || null,
+      expiresAt: invitation.expiresAt || null,
+      replayed: false,
+      accept,
+      idempotent: false,
+    };
+  });
+
+  if (result.accept && !result.idempotent) {
+    await audit(db, driverUid, 'FLEET_INVITE_ACCEPTED', {
+      invitationId,
+      fleetId: result.fleetId,
+      ownerUid: result.ownerUid,
+    });
+    await notify(
+      db,
+      result.ownerUid,
+      'FLEET_INVITE_ACCEPTED',
+      'Driver accepted invitation',
+      'A taxi driver accepted your fleet invitation. Acceptance does not approve documents or certify a vehicle.'
+    );
+  } else if (!result.accept) {
+    await audit(db, driverUid, 'FLEET_INVITE_DECLINED', { invitationId, fleetId: result.fleetId });
   }
-  if (!invitation.driverUid && invitation.phone && invitation.phone !== driver.phone && invitation.email !== driver.email) {
-    throw new TaxiError(403, 'NOT_YOUR_INVITE', 'This invitation does not match your driver profile.');
-  }
-  invitation.status = accept ? 'ACCEPTED' : 'DECLINED';
-  invitation.driverUid = driverUid;
-  invitation.respondedAt = now();
-  await db.set(COL.invitations, invitationId, invitation);
-  if (accept) {
-    driver.sponsoredByFleetId = invitation.ownerUid;
-    driver.updatedAt = now();
-    await db.set(COL.operators, driverUid, driver);
-    await audit(db, driverUid, 'FLEET_INVITE_ACCEPTED', { invitationId, fleetId: invitation.fleetId });
-  }
-  return invitation;
+
+  return {
+    invitationId: result.invitationId,
+    fleetId: result.fleetId,
+    ownerUid: result.ownerUid,
+    driverUid: result.driverUid,
+    status: result.status,
+    respondedAt: result.respondedAt,
+    expiresAt: result.expiresAt,
+    replayed: result.replayed,
+    relationship: result.accept
+      ? {
+          sponsoredByFleetId: result.ownerUid,
+          fleetId: result.fleetId,
+          driverUid: result.driverUid,
+          note: 'Fleet link recorded. Association membership, vehicle assignment and operating eligibility remain separate.',
+        }
+      : null,
+  };
 }
 
 export interface ConsentCaller {

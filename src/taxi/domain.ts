@@ -10,6 +10,7 @@ export const LOCATION_FRESH_MS = 5 * 60 * 1000;
 export const BOOKING_STATUSES = [
   'DRAFT',
   'SEATS_HELD',
+  'PENDING_APPROVAL',
   'AWAITING_CASH_AT_BOARDING',
   'CONFIRMED',
   'BOARDING',
@@ -19,6 +20,7 @@ export const BOOKING_STATUSES = [
   'CANCELLED',
   'EXPIRED',
   'MISSED_DEPARTURE',
+  'DECLINED',
 ] as const;
 
 export type BookingStatus = (typeof BOOKING_STATUSES)[number];
@@ -52,7 +54,9 @@ export type CashStatus = (typeof CASH_STATUSES)[number];
 
 export const BOOKING_TRANSITIONS: Record<BookingStatus, BookingStatus[]> = {
   DRAFT: ['SEATS_HELD', 'CANCELLED', 'EXPIRED'],
-  SEATS_HELD: ['AWAITING_CASH_AT_BOARDING', 'CANCELLED', 'EXPIRED'],
+  // Passenger submit holds seats for driver approval — QR is minted only on accept.
+  SEATS_HELD: ['PENDING_APPROVAL', 'CANCELLED', 'EXPIRED'],
+  PENDING_APPROVAL: ['AWAITING_CASH_AT_BOARDING', 'DECLINED', 'CANCELLED', 'EXPIRED'],
   AWAITING_CASH_AT_BOARDING: ['CONFIRMED', 'BOARDING', 'BOARDED', 'CANCELLED', 'MISSED_DEPARTURE'],
   CONFIRMED: ['BOARDING', 'BOARDED', 'CANCELLED', 'MISSED_DEPARTURE'],
   BOARDING: ['BOARDED', 'MISSED_DEPARTURE', 'CANCELLED'],
@@ -62,6 +66,7 @@ export const BOOKING_TRANSITIONS: Record<BookingStatus, BookingStatus[]> = {
   CANCELLED: [],
   EXPIRED: [],
   MISSED_DEPARTURE: [],
+  DECLINED: [],
 };
 
 export type QueuePolicy = 'ARRIVAL_ORDER' | 'ASSOCIATION_ROTATION' | 'CAPACITY_FIRST';
@@ -348,7 +353,8 @@ export function occupancy(seats: SeatCell[], at: number) {
   };
 }
 
-export function assertRequestsOpen(departure: Record<string, any>, at: number): void {
+/** Time/status gate only — used when confirming or accepting an existing hold (holds already occupy seats). */
+export function assertDepartureStillOpen(departure: Record<string, any>, at: number): void {
   if (departure.status !== 'PUBLISHED') {
     throw new TaxiError(409, 'REQUESTS_CLOSED', 'This departure is not open for new bookings.');
   }
@@ -359,6 +365,10 @@ export function assertRequestsOpen(departure: Record<string, any>, at: number): 
   if (at >= leaves - REQUEST_CLOSE_MS) {
     throw new TaxiError(409, 'REQUESTS_CLOSED', 'New booking requests close 10 minutes before departure.');
   }
+}
+
+export function assertRequestsOpen(departure: Record<string, any>, at: number): void {
+  assertDepartureStillOpen(departure, at);
   const seats = occupancy(departure.seats || [], at);
   if (seats.full) throw new TaxiError(409, 'TAXI_FULL', 'This taxi is full. No further seats can be requested.');
 }
@@ -463,6 +473,28 @@ export function paymentLabel(status: string | null | undefined): string {
     default:
       return 'Pending';
   }
+}
+
+/** Arrangement label only — not a payment service provider settlement. */
+export const WORK_PAYMENT_MODELS = ['COMPANY_PAID', 'EMPLOYEE_PAID', 'SHARED'] as const;
+export type WorkPaymentModel = (typeof WORK_PAYMENT_MODELS)[number];
+
+export function paymentModelLabel(model: string | null | undefined): string {
+  switch (model) {
+    case 'COMPANY_PAID':
+      return 'Company paid';
+    case 'EMPLOYEE_PAID':
+      return 'Employee paid';
+    case 'SHARED':
+      return 'Shared';
+    default:
+      return 'Not specified';
+  }
+}
+
+export function normalizeWorkPaymentModel(value: unknown): WorkPaymentModel {
+  const raw = String(value || '').toUpperCase();
+  return (WORK_PAYMENT_MODELS as readonly string[]).includes(raw) ? (raw as WorkPaymentModel) : 'EMPLOYEE_PAID';
 }
 
 export function maskRegistration(value: unknown): string {

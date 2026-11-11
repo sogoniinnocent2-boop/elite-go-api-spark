@@ -1,4 +1,4 @@
-import { Router, Request, Response, NextFunction } from 'express';
+﻿import { Router, Request, Response, NextFunction } from 'express';
 import { authenticate } from '../middleware/auth';
 import { requireDriver } from '../middleware/roles';
 import { requireRole } from '../middleware/authorization';
@@ -36,6 +36,7 @@ import {
 } from '../controllers/driverPortalController';
 import * as eliteSend from '../controllers/eliteSendController';
 import * as eliteRides from '../controllers/driverJourneyController';
+import * as bookingChat from '../controllers/bookingConversationController';
 import * as vehicleChange from '../controllers/vehicleChangeController';
 import {
   createDriverJourneySchema,
@@ -112,7 +113,7 @@ router.post('/elite-courier/:id/complete', authenticate, asDriver, eliteSend.com
 router.post('/elite-courier/:id/fail', authenticate, asDriver, eliteSend.failEliteSend);
 router.post('/elite-courier/:id/returned', authenticate, asDriver, eliteSend.returnedEliteSend);
 
-// Elite Rides — driver-published journeys
+// Elite Rides â€” driver-published journeys
 router.post(
   '/elite-rides/journeys',
   authenticate,
@@ -136,7 +137,7 @@ router.patch(
   validateBody(updateDriverJourneySchema),
   eliteRides.updateJourneyDetails
 );
-// POST alias — Android HttpURLConnection often cannot send PATCH.
+// POST alias â€” Android HttpURLConnection often cannot send PATCH.
 router.post(
   '/elite-rides/journeys/:id/update',
   authenticate,
@@ -203,4 +204,12 @@ router.post(
   vehicleChange.adminPostVehicleChangeDecision
 );
 
+// Booking-scoped chat + passenger connection profile
+router.post('/conversations/open', authenticate, asDriver, bookingChat.openConversation);
+router.get('/conversations/:conversationId/messages', authenticate, asDriver, bookingChat.listConversationMessages);
+router.post('/conversations/:conversationId/messages', authenticate, asDriver, bookingChat.postConversationMessage);
+router.post('/conversations/:conversationId/read', authenticate, asDriver, bookingChat.markConversationRead);
+router.get('/connection/passenger-card', authenticate, asDriver, bookingChat.passengerCard);
+
 export default router;
+

@@ -45,7 +45,46 @@ export const ELITE_RIDES_CONFIG = {
   maxPricePerSeatZar: 5000,
   minPricePerSeatZar: 5,
   commissionRate: 0.15,
+  /** Hard API cap — Android must not advertise a wider search. */
+  maxSearchRadiusKm: 80,
+  minSearchRadiusKm: 5,
+  /** Passenger may cancel CONFIRMED/ACCEPTED until this lead before departure. */
+  passengerCancelMinLeadMs: 30 * 60 * 1000,
 };
+
+/** Active booking states that occupy seats on a journey. */
+const ACTIVE_BOOKING_STATUSES: string[] = [
+  'REQUESTED',
+  'SEAT_HELD',
+  'ACCEPTED',
+  'CONFIRMED',
+  'AT_RISK',
+  'BOARDED',
+];
+
+/**
+ * Elite Rides eligibility policy (documented):
+ * - Publish / accept / reject require role DRIVER + verificationStatus APPROVED.
+ * - Online/heartbeat is NOT required (scheduled marketplace, not Ride Now matching).
+ * - Going offline must not cancel published journeys or confirmed bookings.
+ */
+async function assertApprovedEliteDriver(driverUid: string): Promise<FirebaseFirestore.DocumentData> {
+  const snap = await db.collection('users').doc(driverUid).get();
+  if (!snap.exists) {
+    throw Object.assign(new Error('NOT_FOUND: Driver profile not found.'), { status: 404 });
+  }
+  const user = snap.data()!;
+  if (user.role !== 'DRIVER') {
+    throw Object.assign(new Error('PERMISSION_DENIED: DRIVER role required.'), { status: 403 });
+  }
+  if (user.verificationStatus !== 'APPROVED') {
+    throw Object.assign(
+      new Error('PERMISSION_DENIED: Driver must be APPROVED to publish or manage Elite Rides.'),
+      { status: 403, code: 'DRIVER_NOT_APPROVED' }
+    );
+  }
+  return user;
+}
 
 type LatLng = { latitude: number; longitude: number; address?: string };
 
@@ -168,6 +207,7 @@ function publicBooking(id: string, data: FirebaseFirestore.DocumentData, opts?: 
 }
 
 export async function createJourney(driverUid: string, body: any) {
+  await assertApprovedEliteDriver(driverUid);
   const journeyType = String(body.journeyType || '').toUpperCase() as JourneyType;
   if (!JOURNEY_TYPES.includes(journeyType)) {
     throw Object.assign(new Error('INVALID_ARGUMENT: journeyType must be LOCAL, TOWN or PROVINCE'), { status: 400 });
@@ -280,6 +320,7 @@ export async function getJourney(journeyId: string) {
 }
 
 export async function updateJourneyStatus(driverUid: string, journeyId: string, status: JourneyStatus) {
+  await assertApprovedEliteDriver(driverUid);
   const ref = db.collection('driver_journeys').doc(journeyId);
   const snap = await ref.get();
   if (!snap.exists) throw Object.assign(new Error('NOT_FOUND'), { status: 404 });
@@ -292,7 +333,8 @@ export async function updateJourneyStatus(driverUid: string, journeyId: string, 
     PAUSED: ['BOOKING_OPEN', 'CANCELLED'],
     FULL: ['BOOKING_OPEN', 'CONFIRMED', 'CANCELLED'],
     CONFIRMED: ['DEPARTED', 'CANCELLED'],
-    DEPARTED: ['COMPLETED', 'CANCELLED'],
+    // Departed journeys may complete — never cancel (would corrupt boarding state).
+    DEPARTED: ['COMPLETED'],
   };
   const next = allowed[data.status] || [];
   if (!next.includes(status)) {
@@ -300,7 +342,12 @@ export async function updateJourneyStatus(driverUid: string, journeyId: string, 
       status: 409,
     });
   }
-  await ref.update({ status, updatedAt: Date.now() });
+  const now = Date.now();
+  if (status === 'CANCELLED') {
+    await cancelJourneyWithCascade(driverUid, journeyId, data, now);
+  } else {
+    await ref.update({ status, updatedAt: now });
+  }
   if (status === 'COMPLETED' && data.recurringWeekly === true && !data.nextWeekJourneyId) {
     try {
       await duplicateJourneyNextWeek(driverUid, journeyId);
@@ -308,7 +355,81 @@ export async function updateJourneyStatus(driverUid: string, journeyId: string, 
       /* the completed journey stays completed even if the next week copy fails */
     }
   }
-  return publicJourney(journeyId, { ...data, status, updatedAt: Date.now() });
+  const fresh = await ref.get();
+  return publicJourney(journeyId, fresh.data() || { ...data, status, updatedAt: now });
+}
+
+/** Cancel journey and cascade outstanding bookings; restore seat inventory. */
+async function cancelJourneyWithCascade(
+  driverUid: string,
+  journeyId: string,
+  journeyData: FirebaseFirestore.DocumentData,
+  now: number
+) {
+  const journeyRef = db.collection('driver_journeys').doc(journeyId);
+  const bookingsSnap = await db.collection('journey_bookings').where('journeyId', '==', journeyId).get();
+  let seatsRestored = 0;
+  const toNotify: Array<{ uid: string; bookingId: string; ref: string }> = [];
+
+  await db.runTransaction(async (tx) => {
+    const jSnap = await tx.get(journeyRef);
+    if (!jSnap.exists) throw Object.assign(new Error('NOT_FOUND'), { status: 404 });
+    const j = jSnap.data()!;
+    if (j.driverUid !== driverUid) throw Object.assign(new Error('PERMISSION_DENIED'), { status: 403 });
+    if (['DEPARTED', 'COMPLETED', 'EXPIRED'].includes(j.status)) {
+      throw Object.assign(
+        new Error(`FAILED_PRECONDITION: Cannot cancel journey in status ${j.status}`),
+        { status: 409 }
+      );
+    }
+    if (j.status === 'CANCELLED') return;
+
+    for (const doc of bookingsSnap.docs) {
+      const bSnap = await tx.get(doc.ref);
+      if (!bSnap.exists) continue;
+      const b = bSnap.data()!;
+      if (!['REQUESTED', 'SEAT_HELD', 'ACCEPTED', 'CONFIRMED', 'AT_RISK'].includes(b.status)) continue;
+      const seats = Number(b.seatsRequested || 1);
+      // Holds still counted in heldSeats; accepted/confirmed already released heldSeats but occupy seats.
+      if (b.status === 'SEAT_HELD' || b.status === 'REQUESTED') {
+        seatsRestored += seats;
+      } else {
+        seatsRestored += seats;
+      }
+      tx.update(doc.ref, {
+        status: 'CANCELLED',
+        cancelledBy: 'DRIVER',
+        cancellationReason: 'JOURNEY_CANCELLED',
+        updatedAt: now,
+      });
+      toNotify.push({ uid: b.passengerUid, bookingId: doc.id, ref: String(b.bookingReference || doc.id) });
+    }
+
+    const availableSeats = Number(j.totalSeats || 0);
+    tx.update(journeyRef, {
+      status: 'CANCELLED',
+      availableSeats,
+      heldSeats: 0,
+      cancelledAt: now,
+      updatedAt: now,
+      cancelNote: `Cascade cancelled bookings; seats restored baseline=${availableSeats}`,
+    });
+  });
+
+  for (const n of toNotify) {
+    try {
+      await notify(
+        n.uid,
+        'Journey cancelled',
+        `${n.ref}: the driver cancelled this Elite Ride. Your seat is no longer reserved.`,
+        'ELITE_RIDES_JOURNEY_CANCELLED',
+        { bookingId: n.bookingId, journeyId }
+      );
+    } catch {
+      /* best-effort */
+    }
+  }
+  void seatsRestored;
 }
 
 export async function duplicateJourneyNextWeek(driverUid: string, journeyId: string) {
@@ -518,7 +639,10 @@ export async function searchJourneys(query: {
     /* non-blocking */
   }
   const seatsNeeded = Math.max(1, Number(query.seatsNeeded || 1));
-  const radiusKm = Math.min(80, Math.max(5, Number(query.radiusKm || 25)));
+  const radiusKm = Math.min(
+    ELITE_RIDES_CONFIG.maxSearchRadiusKm,
+    Math.max(ELITE_RIDES_CONFIG.minSearchRadiusKm, Number(query.radiusKm || 25))
+  );
   let q: FirebaseFirestore.Query = db
     .collection('driver_journeys')
     .where('status', 'in', ['BOOKING_OPEN', 'FULL', 'CONFIRMED']);
@@ -573,7 +697,13 @@ export async function searchJourneys(query: {
       if (pa !== pb) return pa - pb;
       return Number(a.departureAt) - Number(b.departureAt);
     });
-  return { results, matchingNote: 'Results use published journeys only — no fabricated drivers or fares.' };
+  return {
+    results,
+    matchingNote:
+      'Results use published journeys only — no fabricated drivers or fares.',
+    searchRadiusKm: radiusKm,
+    maxSearchRadiusKm: ELITE_RIDES_CONFIG.maxSearchRadiusKm,
+  };
 }
 
 /**
@@ -588,11 +718,43 @@ export async function requestSeatBooking(passengerUid: string, body: any) {
   const pickupCode = generateCode();
   const dropoffCode = generateCode();
   const now = Date.now();
+  const idempotencyKey =
+    typeof body.idempotencyKey === 'string' && body.idempotencyKey.trim().length >= 8
+      ? String(body.idempotencyKey).trim().slice(0, 128)
+      : null;
+
+  if (idempotencyKey) {
+    const prior = await bookingCol
+      .where('passengerUid', '==', passengerUid)
+      .where('idempotencyKey', '==', idempotencyKey)
+      .limit(1)
+      .get();
+    if (!prior.empty) {
+      const doc = prior.docs[0];
+      return publicBooking(doc.id, doc.data()!, { includeCodes: false });
+    }
+  }
+
+  // Pre-read candidate duplicates; re-validated inside the transaction via tx.get.
+  const existingForPassenger = await bookingCol
+    .where('journeyId', '==', journeyId)
+    .where('passengerUid', '==', passengerUid)
+    .limit(20)
+    .get();
+  const existingActiveRefs = existingForPassenger.docs.filter((d) =>
+    ACTIVE_BOOKING_STATUSES.includes(d.data().status)
+  );
 
   const bookingId = await db.runTransaction(async (tx) => {
     const snap = await tx.get(journeyRefDoc);
     if (!snap.exists) throw Object.assign(new Error('NOT_FOUND: Journey'), { status: 404 });
     const j = snap.data()!;
+    if (j.driverUid === passengerUid) {
+      throw Object.assign(new Error('PERMISSION_DENIED: Drivers cannot book seats on their own journey'), {
+        status: 403,
+        code: 'SELF_BOOKING_FORBIDDEN',
+      });
+    }
     if (!['BOOKING_OPEN', 'CONFIRMED'].includes(j.status)) {
       throw Object.assign(new Error('FAILED_PRECONDITION: Journey is not open for booking'), { status: 409 });
     }
@@ -601,6 +763,20 @@ export async function requestSeatBooking(passengerUid: string, body: any) {
     }
     if (Number(j.departureAt) <= Date.now() + 10 * 60 * 1000) {
       throw Object.assign(new Error('FAILED_PRECONDITION: Departure too soon to book'), { status: 409 });
+    }
+
+    for (const ed of existingActiveRefs) {
+      const fresh = await tx.get(ed.ref);
+      if (!fresh.exists) continue;
+      const eb = fresh.data()!;
+      if (ACTIVE_BOOKING_STATUSES.includes(eb.status)) {
+        throw Object.assign(
+          new Error(
+            `FAILED_PRECONDITION: You already have an active booking (${eb.bookingReference}) on this journey`
+          ),
+          { status: 409, code: 'DUPLICATE_ACTIVE_BOOKING', bookingId: ed.id }
+        );
+      }
     }
 
     let agreedPriceZar = Number(j.pricePerSeatZar) * seatsRequested;
@@ -675,6 +851,7 @@ export async function requestSeatBooking(passengerUid: string, body: any) {
       updatedAt: now,
       confirmedAt: null,
       productLabel: 'Elite Rides',
+      ...(idempotencyKey ? { idempotencyKey } : {}),
     });
     return bookingDoc.id;
   });
@@ -692,6 +869,7 @@ export async function requestSeatBooking(passengerUid: string, body: any) {
 }
 
 export async function acceptSeatBooking(driverUid: string, bookingId: string) {
+  await assertApprovedEliteDriver(driverUid);
   const bookingRef = db.collection('journey_bookings').doc(bookingId);
   const now = Date.now();
   await db.runTransaction(async (tx) => {
@@ -707,24 +885,44 @@ export async function acceptSeatBooking(driverUid: string, bookingId: string) {
     }
     const journeyRef = db.collection('driver_journeys').doc(b.journeyId);
     const jSnap = await tx.get(journeyRef);
+    if (!jSnap.exists) throw Object.assign(new Error('NOT_FOUND: Journey'), { status: 404 });
     const j = jSnap.data()!;
+    if (!['BOOKING_OPEN', 'FULL', 'CONFIRMED'].includes(j.status)) {
+      throw Object.assign(
+        new Error(`FAILED_PRECONDITION: Cannot accept booking — journey is ${j.status}`),
+        { status: 409, code: 'JOURNEY_NOT_ACCEPTABLE' }
+      );
+    }
     const materialDeviation = Number(b.deviationKm || 0) >= 0.5 && b.deviationApproved !== true;
-    const needsImmediate =
+    const withinT2 =
       Number(j.departureAt) - now < ELITE_RIDES_CONFIG.reconfirmLeadMs;
-    // Never label unconfirmed as confirmed. Material detours stay ACCEPTED until driver approves.
+    const journeyAlreadyReconfirmed = !!j.reconfirmedAt;
+    // Driver accept inside T-2 (or after explicit reconfirm) confirms the seat.
+    // Outside T-2 without reconfirm → ACCEPTED until driver reconfirms the journey.
+    // Material detours stay ACCEPTED until deviation is approved.
     let nextStatus: BookingStatus = 'ACCEPTED';
-    if (needsImmediate && !materialDeviation) nextStatus = 'CONFIRMED';
+    if (!materialDeviation && (withinT2 || journeyAlreadyReconfirmed)) nextStatus = 'CONFIRMED';
     tx.update(bookingRef, {
       status: nextStatus,
       confirmedAt: nextStatus === 'CONFIRMED' ? now : null,
       updatedAt: now,
       heldReleased: true,
       awaitingDeviationApproval: materialDeviation,
+      atRiskFrom: FieldValue.delete(),
     });
-    tx.update(journeyRef, {
+    const journeyPatch: Record<string, unknown> = {
       heldSeats: Math.max(0, Number(j.heldSeats || 0) - Number(b.seatsRequested)),
       updatedAt: now,
-    });
+    };
+    // Accepting a seat inside the T-2 window is an active driver confirmation of the journey.
+    if (withinT2 && !journeyAlreadyReconfirmed) {
+      journeyPatch.reconfirmedAt = now;
+      journeyPatch.atRisk = false;
+      if (['BOOKING_OPEN', 'FULL', 'PUBLISHED'].includes(String(j.status))) {
+        journeyPatch.status = 'CONFIRMED';
+      }
+    }
+    tx.update(journeyRef, journeyPatch);
   });
   const snap = await bookingRef.get();
   const b = snap.data()!;
@@ -738,7 +936,106 @@ export async function acceptSeatBooking(driverUid: string, bookingId: string) {
   return publicBooking(bookingId, b, { includeCodes: b.status === 'CONFIRMED' });
 }
 
+/**
+ * Passenger cancels own seat booking. Restores inventory transactionally.
+ * Idempotent if already CANCELLED by this passenger.
+ */
+export async function cancelPassengerBooking(
+  passengerUid: string,
+  bookingId: string,
+  reason?: string
+) {
+  const bookingRef = db.collection('journey_bookings').doc(bookingId);
+  const now = Date.now();
+
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(bookingRef);
+    if (!snap.exists) throw Object.assign(new Error('NOT_FOUND'), { status: 404 });
+    const b = snap.data()!;
+    if (b.passengerUid !== passengerUid) {
+      throw Object.assign(new Error('PERMISSION_DENIED'), { status: 403 });
+    }
+    if (b.status === 'CANCELLED' && b.cancelledBy === 'PASSENGER') {
+      return; // idempotent
+    }
+    if (['BOARDED', 'COMPLETED', 'NO_SHOW'].includes(b.status)) {
+      throw Object.assign(
+        new Error(`FAILED_PRECONDITION: Cannot cancel booking in status ${b.status}`),
+        { status: 409 }
+      );
+    }
+    if (!['REQUESTED', 'SEAT_HELD', 'ACCEPTED', 'CONFIRMED', 'AT_RISK', 'REJECTED', 'EXPIRED'].includes(b.status)) {
+      throw Object.assign(
+        new Error(`FAILED_PRECONDITION: Cannot cancel booking in status ${b.status}`),
+        { status: 409 }
+      );
+    }
+    // REJECTED/EXPIRED: mark cancelled for passenger history without seat math.
+    const restoresSeats = ['REQUESTED', 'SEAT_HELD', 'ACCEPTED', 'CONFIRMED', 'AT_RISK'].includes(b.status);
+    if (restoresSeats && ['ACCEPTED', 'CONFIRMED', 'AT_RISK'].includes(b.status)) {
+      const journeySnap = await tx.get(db.collection('driver_journeys').doc(b.journeyId));
+      if (journeySnap.exists) {
+        const j = journeySnap.data()!;
+        const lead = Number(j.departureAt) - now;
+        if (lead < ELITE_RIDES_CONFIG.passengerCancelMinLeadMs && lead > 0) {
+          throw Object.assign(
+            new Error(
+              'FAILED_PRECONDITION: Too close to departure to cancel (minimum 30 minutes). Contact support if needed.'
+            ),
+            { status: 409, code: 'CANCEL_TOO_LATE' }
+          );
+        }
+      }
+    }
+
+    if (restoresSeats) {
+      const journeyRef = db.collection('driver_journeys').doc(b.journeyId);
+      const jSnap = await tx.get(journeyRef);
+      if (jSnap.exists) {
+        const j = jSnap.data()!;
+        if (!['CANCELLED', 'COMPLETED', 'EXPIRED', 'DEPARTED'].includes(j.status)) {
+          const seats = Number(b.seatsRequested || 1);
+          const availableSeats = Number(j.availableSeats || 0) + seats;
+          const heldDelta =
+            b.status === 'SEAT_HELD' || b.status === 'REQUESTED'
+              ? Math.max(0, Number(j.heldSeats || 0) - seats)
+              : Number(j.heldSeats || 0);
+          tx.update(journeyRef, {
+            availableSeats,
+            heldSeats: heldDelta,
+            status: j.status === 'FULL' && availableSeats > 0 ? 'BOOKING_OPEN' : j.status,
+            updatedAt: now,
+          });
+        }
+      }
+    }
+
+    tx.update(bookingRef, {
+      status: 'CANCELLED',
+      cancelledBy: 'PASSENGER',
+      cancellationReason: String(reason || 'PASSENGER_CANCELLED').slice(0, 120),
+      updatedAt: now,
+    });
+  });
+
+  const snap = await bookingRef.get();
+  const b = snap.data()!;
+  try {
+    await notify(
+      b.driverUid,
+      'Seat booking cancelled',
+      `Passenger cancelled ${b.bookingReference}.`,
+      'ELITE_RIDES_PASSENGER_CANCEL',
+      { bookingId, journeyId: b.journeyId }
+    );
+  } catch {
+    /* best-effort */
+  }
+  return publicBooking(bookingId, b, { includeCodes: false });
+}
+
 export async function rejectSeatBooking(driverUid: string, bookingId: string) {
+  await assertApprovedEliteDriver(driverUid);
   const bookingRef = db.collection('journey_bookings').doc(bookingId);
   const now = Date.now();
   await db.runTransaction(async (tx) => {
@@ -777,29 +1074,53 @@ export async function reconfirmJourney(driverUid: string, journeyId: string) {
       status: 409,
     });
   }
-  await ref.update({ status: 'CONFIRMED', reconfirmedAt: now, updatedAt: now });
+  // Journey reconfirm clears T-2 risk. It must NOT auto-confirm SEAT_HELD — that bypasses driver Accept.
+  await ref.update({
+    status: 'CONFIRMED',
+    reconfirmedAt: now,
+    atRisk: false,
+    updatedAt: now,
+  });
   const bookings = await db.collection('journey_bookings').where('journeyId', '==', journeyId).get();
   const batch = db.batch();
+  const promoted: Array<{ id: string; passengerUid: string; pickupCodePlain: string }> = [];
   for (const doc of bookings.docs) {
     const b = doc.data();
-    if (['ACCEPTED', 'SEAT_HELD'].includes(b.status)) {
-      batch.update(doc.ref, { status: 'CONFIRMED', confirmedAt: now, updatedAt: now });
+    // ACCEPTED = driver already accepted, awaiting journey reconfirm.
+    // AT_RISK = accepted booking flagged because journey entered T-2 without reconfirm.
+    if (b.status === 'ACCEPTED' || b.status === 'AT_RISK') {
+      batch.update(doc.ref, {
+        status: 'CONFIRMED',
+        confirmedAt: now,
+        updatedAt: now,
+        atRiskFrom: FieldValue.delete(),
+      });
+      promoted.push({
+        id: doc.id,
+        passengerUid: String(b.passengerUid),
+        pickupCodePlain: String(b.pickupCodePlain || ''),
+      });
     }
   }
-  await batch.commit();
-  for (const doc of bookings.docs) {
-    const b = doc.data();
-    if (['ACCEPTED', 'SEAT_HELD', 'CONFIRMED'].includes(b.status)) {
-      await notify(
-        b.passengerUid,
-        'Departure confirmed',
-        `${j.bookingReference}: pickup code ${b.pickupCodePlain}. Drop-off code arrives after boarding.`,
-        'ELITE_RIDES_RECONFIRMED',
-        { bookingId: doc.id, journeyId }
-      );
-    }
+  if (promoted.length > 0) {
+    await batch.commit();
   }
-  return publicJourney(journeyId, { ...j, status: 'CONFIRMED', reconfirmedAt: now, updatedAt: now });
+  for (const row of promoted) {
+    await notify(
+      row.passengerUid,
+      'Departure confirmed',
+      `${j.bookingReference}: pickup code ${row.pickupCodePlain}. Drop-off code arrives after boarding.`,
+      'ELITE_RIDES_RECONFIRMED',
+      { bookingId: row.id, journeyId }
+    );
+  }
+  return publicJourney(journeyId, {
+    ...j,
+    status: 'CONFIRMED',
+    reconfirmedAt: now,
+    atRisk: false,
+    updatedAt: now,
+  });
 }
 
 export async function verifyPickupCode(driverUid: string, bookingId: string, code: string) {
@@ -984,8 +1305,15 @@ export async function acceptJourneyPriceIncrease(passengerUid: string, bookingId
 }
 
 /**
- * Mark journeys inside the T-2 window that have not been reconfirmed as AT_RISK.
- * Never show unconfirmed journeys as confirmed.
+ * Mark journeys inside the T-2 window that have not been reconfirmed as at-risk.
+ *
+ * Lifecycle rules (P1 AT_RISK fix):
+ * - Journey gets atRisk=true (operational status unchanged).
+ * - Only ACCEPTED bookings become AT_RISK (driver already accepted; departure not reconfirmed).
+ * - SEAT_HELD / REQUESTED are NEVER mutated here — the driver must still Accept/Reject,
+ *   and hold expiry remains the authoritative timeout for pending holds.
+ * - Never auto-promote anything to CONFIRMED.
+ * - Repeated runs are idempotent (no double notify / no terminal rewrites).
  */
 export async function markUnconfirmedJourneysAtRisk(limit = 40): Promise<{
   journeysMarked: number;
@@ -1000,40 +1328,50 @@ export async function markUnconfirmedJourneysAtRisk(limit = 40): Promise<{
     .get();
   let journeysMarked = 0;
   let bookingsMarked = 0;
+  let scanned = 0;
   for (const doc of snap.docs) {
-    if (journeysMarked >= limit) break;
+    if (scanned >= limit) break;
     const j = doc.data();
     const departureAt = Number(j.departureAt || 0);
     if (departureAt <= now || departureAt > windowEnd) continue;
     if (j.reconfirmedAt) continue;
-    await doc.ref.update({
-      atRisk: true,
-      atRiskSince: now,
-      updatedAt: now,
-      // Keep operational status; atRisk flag drives UI — never auto-promote to CONFIRMED.
-    });
-    journeysMarked += 1;
-    await notify(
-      j.driverUid,
-      'Reconfirm required',
-      `${j.bookingReference} departs within 2 hours. Reconfirm now or bookings stay at risk.`,
-      'ELITE_RIDES_AT_RISK',
-      { journeyId: doc.id }
-    );
+    scanned += 1;
+
+    const alreadyAtRisk = j.atRisk === true;
+    if (!alreadyAtRisk) {
+      await doc.ref.update({
+        atRisk: true,
+        atRiskSince: now,
+        updatedAt: now,
+      });
+      journeysMarked += 1;
+      await notify(
+        j.driverUid,
+        'Reconfirm required',
+        `${j.bookingReference} departs within 2 hours. Reconfirm now or accepted bookings stay at risk.`,
+        'ELITE_RIDES_AT_RISK',
+        { journeyId: doc.id }
+      );
+    }
+
     const bookings = await db.collection('journey_bookings').where('journeyId', '==', doc.id).get();
     for (const bDoc of bookings.docs) {
       const b = bDoc.data();
-      if (['ACCEPTED', 'SEAT_HELD'].includes(b.status)) {
-        await bDoc.ref.update({ status: 'AT_RISK', updatedAt: now });
-        bookingsMarked += 1;
-        await notify(
-          b.passengerUid,
-          'Journey awaiting driver reconfirmation',
-          `${b.bookingReference} is not confirmed yet. The driver must reconfirm within the 2-hour window.`,
-          'ELITE_RIDES_BOOKING_AT_RISK',
-          { bookingId: bDoc.id, journeyId: doc.id }
-        );
-      }
+      // Pending holds stay SEAT_HELD so Accept/Reject/expiry keep working.
+      if (b.status !== 'ACCEPTED') continue;
+      await bDoc.ref.update({
+        status: 'AT_RISK',
+        atRiskFrom: 'ACCEPTED',
+        updatedAt: now,
+      });
+      bookingsMarked += 1;
+      await notify(
+        b.passengerUid,
+        'Journey awaiting driver reconfirmation',
+        `${b.bookingReference} was accepted but is not confirmed yet. The driver must reconfirm within the 2-hour window.`,
+        'ELITE_RIDES_BOOKING_AT_RISK',
+        { bookingId: bDoc.id, journeyId: doc.id }
+      );
     }
   }
   return { journeysMarked, bookingsMarked };

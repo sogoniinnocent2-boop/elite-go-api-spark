@@ -212,6 +212,8 @@ export const requestSeatBookingSchema = z.object({
   paymentMethod: z.enum(['CASH', 'ELECTRONIC']).optional(),
   /** Required when detour surcharge raises the fare above published seat total. */
   acceptedAgreedPriceZar: z.number().positive().max(50000).optional(),
+  /** Replay-safe client key; identical key returns the prior booking. */
+  idempotencyKey: z.string().min(8).max(128).optional(),
 });
 
 export const journeyStatusSchema = z.object({

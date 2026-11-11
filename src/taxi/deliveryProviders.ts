@@ -1,0 +1,266 @@
+/**
+ * Provider-independent SMS / email adapters for taxi invites.
+ *
+ * Honesty rules:
+ * - Never claim DELIVERED without a provider confirmation field.
+ * - Missing TWILIO_* / SMTP_* → Unavailable*Provider → UNAVAILABLE.
+ * - Credentials present still do NOT send paid traffic in this module;
+ *   DryRun* adapters return QUEUED with evidence DRY_RUN_NO_NETWORK.
+ */
+
+export type DeliveryChannelStatus = 'UNAVAILABLE' | 'QUEUED' | 'FAILED';
+
+/** Aggregate invite deliveryStatus returned to clients / stored on invites. */
+export type InviteDeliveryStatus =
+  | 'PILOT_CODE_ONLY'
+  | 'SMS_QUEUED'
+  | 'EMAIL_QUEUED'
+  | 'UNAVAILABLE'
+  | 'FAILED';
+
+export interface SmsMessage {
+  to: string;
+  body: string;
+  idempotencyKey: string;
+}
+
+export interface EmailMessage {
+  to: string;
+  subject: string;
+  body: string;
+  idempotencyKey: string;
+}
+
+export interface DeliveryResult {
+  status: DeliveryChannelStatus;
+  provider: string;
+  /** Present only when a real provider confirms acceptance/send. Never invented. */
+  providerConfirmation?: string | null;
+  evidence: string;
+  errorMessage?: string | null;
+}
+
+export interface SmsProvider {
+  readonly name: string;
+  send(message: SmsMessage): Promise<DeliveryResult>;
+}
+
+export interface EmailProvider {
+  readonly name: string;
+  send(message: EmailMessage): Promise<DeliveryResult>;
+}
+
+function maskPhone(value: string): string {
+  const digits = String(value || '').replace(/\D/g, '');
+  if (digits.length < 4) return '***';
+  return `***${digits.slice(-4)}`;
+}
+
+function maskEmail(value: string): string {
+  const [user, domain] = String(value || '').split('@');
+  if (!domain) return '(redacted)';
+  return `${(user.slice(0, 1) || '*')}***@${domain}`;
+}
+
+export function twilioEnvPresent(): boolean {
+  return (
+    !!process.env.TWILIO_ACCOUNT_SID &&
+    !!process.env.TWILIO_AUTH_TOKEN &&
+    !!process.env.TWILIO_FROM_NUMBER
+  );
+}
+
+export function smtpEnvPresent(): boolean {
+  return (
+    !!(process.env.EMAIL_SMTP_HOST || process.env.SMTP_HOST) &&
+    !!(process.env.EMAIL_SMTP_USER || process.env.SMTP_USER) &&
+    !!(process.env.EMAIL_SMTP_PASS || process.env.SMTP_PASS)
+  );
+}
+
+export class UnavailableSmsProvider implements SmsProvider {
+  readonly name = 'sms-unavailable';
+
+  async send(_message: SmsMessage): Promise<DeliveryResult> {
+    return {
+      status: 'UNAVAILABLE',
+      provider: this.name,
+      providerConfirmation: null,
+      evidence: 'TWILIO_ENV_MISSING',
+      errorMessage: 'SMS provider not configured. Do not fake SMS delivery.',
+    };
+  }
+}
+
+export class UnavailableEmailProvider implements EmailProvider {
+  readonly name = 'email-unavailable';
+
+  async send(_message: EmailMessage): Promise<DeliveryResult> {
+    return {
+      status: 'UNAVAILABLE',
+      provider: this.name,
+      providerConfirmation: null,
+      evidence: 'SMTP_ENV_MISSING',
+      errorMessage: 'Email SMTP not configured. Do not fake email delivery.',
+    };
+  }
+}
+
+/**
+ * Credentials detected but paid send is intentionally disabled for this task.
+ * Returns QUEUED with dry-run evidence — no network call, no Twilio/SMTP spend.
+ */
+export class DryRunSmsProvider implements SmsProvider {
+  readonly name = 'sms-dry-run';
+
+  async send(message: SmsMessage): Promise<DeliveryResult> {
+    return {
+      status: 'QUEUED',
+      provider: this.name,
+      providerConfirmation: null,
+      evidence: `DRY_RUN_NO_NETWORK to=${maskPhone(message.to)} key=${message.idempotencyKey.slice(0, 12)}`,
+      errorMessage: null,
+    };
+  }
+}
+
+export class DryRunEmailProvider implements EmailProvider {
+  readonly name = 'email-dry-run';
+
+  async send(message: EmailMessage): Promise<DeliveryResult> {
+    return {
+      status: 'QUEUED',
+      provider: this.name,
+      providerConfirmation: null,
+      evidence: `DRY_RUN_NO_NETWORK to=${maskEmail(message.to)} key=${message.idempotencyKey.slice(0, 12)}`,
+      errorMessage: null,
+    };
+  }
+}
+
+export function resolveSmsProvider(): SmsProvider {
+  if (!twilioEnvPresent()) return new UnavailableSmsProvider();
+  // Paid Twilio send remains BLOCKED until explicitly activated in a later task.
+  return new DryRunSmsProvider();
+}
+
+export function resolveEmailProvider(): EmailProvider {
+  if (!smtpEnvPresent()) return new UnavailableEmailProvider();
+  // Paid SMTP send remains BLOCKED until explicitly activated in a later task.
+  return new DryRunEmailProvider();
+}
+
+export function mapInviteDeliveryStatus(input: {
+  sms: DeliveryResult;
+  email: DeliveryResult;
+  /** When true, a one-time invite code is returned to the caller. */
+  pilotCodeShown: boolean;
+}): InviteDeliveryStatus {
+  if (input.sms.status === 'QUEUED') return 'SMS_QUEUED';
+  if (input.email.status === 'QUEUED') return 'EMAIL_QUEUED';
+  if (input.sms.status === 'FAILED' || input.email.status === 'FAILED') return 'FAILED';
+  if (input.pilotCodeShown) return 'PILOT_CODE_ONLY';
+  return 'UNAVAILABLE';
+}
+
+export type InviteChannelAttempt = {
+  channel: 'sms' | 'email';
+  toMasked: string | null;
+  result: DeliveryResult;
+};
+
+/**
+ * Attempt SMS and/or email via resolved adapters. Never sends paid traffic today.
+ * Does not log plaintext invite codes — only masked destinations and evidence.
+ */
+export async function deliverWorkInvite(input: {
+  invitationId: string;
+  inviteCode: string;
+  phone?: string | null;
+  email?: string | null;
+  employerName?: string;
+  smsProvider?: SmsProvider;
+  emailProvider?: EmailProvider;
+}): Promise<{
+  deliveryStatus: InviteDeliveryStatus;
+  smsDelivery: DeliveryChannelStatus;
+  emailDelivery: DeliveryChannelStatus;
+  attempts: InviteChannelAttempt[];
+  note: string;
+}> {
+  const sms = input.smsProvider || resolveSmsProvider();
+  const email = input.emailProvider || resolveEmailProvider();
+  const attempts: InviteChannelAttempt[] = [];
+  const bodyHint = `Elite Go work transport invite for ${input.employerName || 'your employer'}. Enter the code shown to the employer in the app.`;
+
+  let smsResult: DeliveryResult = {
+    status: 'UNAVAILABLE',
+    provider: 'none',
+    providerConfirmation: null,
+    evidence: 'NO_PHONE',
+    errorMessage: null,
+  };
+  if (input.phone) {
+    // Never include inviteCode in adapter payload logs; body is instructional only.
+    smsResult = await sms.send({
+      to: input.phone,
+      body: bodyHint,
+      idempotencyKey: `work-invite-sms-${input.invitationId}`,
+    });
+    attempts.push({ channel: 'sms', toMasked: maskPhone(input.phone), result: smsResult });
+  }
+
+  let emailResult: DeliveryResult = {
+    status: 'UNAVAILABLE',
+    provider: 'none',
+    providerConfirmation: null,
+    evidence: 'NO_EMAIL',
+    errorMessage: null,
+  };
+  if (input.email) {
+    emailResult = await email.send({
+      to: input.email,
+      subject: 'Elite Go work transport invitation',
+      body: bodyHint,
+      idempotencyKey: `work-invite-email-${input.invitationId}`,
+    });
+    attempts.push({ channel: 'email', toMasked: maskEmail(input.email), result: emailResult });
+  }
+
+  const deliveryStatus = mapInviteDeliveryStatus({
+    sms: smsResult,
+    email: emailResult,
+    pilotCodeShown: true,
+  });
+
+  return {
+    deliveryStatus,
+    smsDelivery: smsResult.status,
+    emailDelivery: emailResult.status,
+    attempts,
+    note:
+      deliveryStatus === 'PILOT_CODE_ONLY'
+        ? 'Invite code shown once. Email/SMS/push are not claimed delivered. Token is hashed server-side; single-use.'
+        : deliveryStatus === 'SMS_QUEUED' || deliveryStatus === 'EMAIL_QUEUED'
+          ? 'Channel queued via dry-run adapter only — no paid provider send and no DELIVERED claim without providerConfirmation.'
+          : deliveryStatus === 'FAILED'
+            ? 'Delivery adapter reported FAILED. Invite code still shown once for pilot continuity.'
+            : 'Delivery channels unavailable.',
+  };
+}
+
+export function inviteDeliveryProviderSummary() {
+  const sms = twilioEnvPresent() ? 'DRY_RUN_CONFIGURED' : 'UNAVAILABLE';
+  const email = smtpEnvPresent() ? 'DRY_RUN_CONFIGURED' : 'UNAVAILABLE';
+  return {
+    channels: {
+      sms,
+      email,
+      push: 'UNAVAILABLE' as const,
+      pilotCode: 'AVAILABLE' as const,
+    },
+    note:
+      'Work invite delivery uses provider-independent adapters. Missing TWILIO_*/SMTP_* → UNAVAILABLE. ' +
+      'Credentials present still use dry-run (no paid send). Never claims DELIVERED without providerConfirmation.',
+  };
+}

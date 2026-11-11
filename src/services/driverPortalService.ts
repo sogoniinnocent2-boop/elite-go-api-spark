@@ -250,7 +250,7 @@ export interface MatchedOffer {
   commissionRatePercent: number | null;
   createdAt: number;
   expiresAt: number | null;
-  /** Per-driver 15s offer window — authoritative for countdown / accept. */
+  /** Per-driver offer window (DRIVER_OFFER_TTL_MS) — authoritative for countdown / accept. */
   offerExpiresAt: number | null;
   passengerCount: number;
   rideCategory: string | null;
@@ -468,7 +468,8 @@ export async function getMatchedOffers(driverUid: string): Promise<{
     return categoryRank(a.rideCategory) - categoryRank(b.rideCategory);
   });
 
-  // Durable offer history — sets/returns per-driver 15s offerExpiresAt (NOW requests only)
+  // Durable offer history — per-driver TTL (90s) capped by trip expiresAt; re-offers when
+  // expired while trip still REQUESTED/unassigned (NOW requests only).
   try {
     const { recordOffersShown } = await import('./driverPortalIntegrity');
     const nowOffers = offers.filter((o) => o.serviceType === 'STANDARD' || !o.bookingType || o.bookingType === 'NOW');
@@ -477,16 +478,21 @@ export async function getMatchedOffers(driverUid: string): Promise<{
       driverUid,
       nowOffers.map((o) => ({ tripId: o.tripId, expiresAt: o.expiresAt }))
     );
-    const byTrip = new Map(shown.map((s) => [s.tripId, s.offerExpiresAt]));
+    const byTrip = new Map(shown.map((s) => [s.tripId, s]));
     for (const o of nowOffers) {
-      o.offerExpiresAt = byTrip.get(o.tripId) ?? null;
+      const row = byTrip.get(o.tripId);
+      o.offerExpiresAt = row?.offerExpiresAt ?? null;
     }
-    // Scheduled / share / city advance bookings stay visible until pickup window — no 15s kill.
+    // Scheduled / share / city advance bookings stay visible until pickup window — no short NOW TTL.
     for (const o of advanceOffers) {
       o.offerExpiresAt = o.scheduledFor ?? now + 48 * 60 * 60 * 1000;
     }
     const alive = [
-      ...nowOffers.filter((o) => o.offerExpiresAt == null || now < o.offerExpiresAt),
+      ...nowOffers.filter((o) => {
+        const row = byTrip.get(o.tripId);
+        if (row && row.active === false) return false;
+        return o.offerExpiresAt == null || now < o.offerExpiresAt;
+      }),
       ...advanceOffers,
     ];
     offers.length = 0;

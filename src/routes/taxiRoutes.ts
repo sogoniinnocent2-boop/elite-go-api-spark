@@ -1,11 +1,12 @@
 import { Router, Response, NextFunction } from 'express';
 import { AuthenticatedRequest, authenticate } from '../middleware/auth';
 import { requireRole } from '../middleware/authorization';
-import { fleetActivationLimiter } from '../middleware/rateLimiter';
+import { fleetActivationLimiter, taxiComplaintLimiter, taxiInviteLimiter } from '../middleware/rateLimiter';
 import { db as firestore } from '../config/firebase';
 import { createFirestoreTaxiDb } from '../taxi/firestoreDb';
 import { parseTicketPayload, TaxiError } from '../taxi/domain';
 import * as taxi from '../taxi/engine';
+import * as associations from '../taxi/associations';
 import * as passenger from '../taxi/passengerServices';
 import * as journey from '../taxi/journey';
 import {
@@ -15,6 +16,7 @@ import {
   roleForTaxiAccountKind,
   taxiUserProfile,
 } from '../taxi/identity';
+import { taxiNotificationProviders } from '../taxi/notify';
 
 const router = Router();
 const db = createFirestoreTaxiDb();
@@ -23,6 +25,9 @@ const safety = ['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER'];
 const support = ['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SUPPORT_AGENT', 'SAFETY_OFFICER'];
 const review = [...TAXI_ADMIN_REVIEW_ROLES];
 const finance = [...TAXI_ADMIN_CASH_ROLES];
+/** View taxi passengers / complaints: ops + support. Suspend/reinstate: ops only (not SUPPORT_AGENT alone). */
+const passengerView = [...support];
+const passengerSuspend = [...ops];
 
 function asyncRoute(handler: (req: AuthenticatedRequest, res: Response) => Promise<void>) {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
@@ -103,13 +108,89 @@ router.post('/fleet/drivers', authenticate, asyncRoute(async (req, res) => {
   res.status(saved.replayed ? 200 : 201).json(saved);
 }));
 
-router.post('/fleet/invitations', authenticate, asyncRoute(async (req, res) => {
+router.post('/fleet/invitations', authenticate, taxiInviteLimiter, asyncRoute(async (req, res) => {
   const saved = await taxi.inviteFleetDriver(db, req.uid!, req.body || {});
   res.status(saved.replayed ? 200 : 201).json(saved);
 }));
 
+router.get('/fleet/invitations/mine', authenticate, asyncRoute(async (req, res) => {
+  res.json({ invitations: await taxi.listPendingFleetInvitations(db, req.uid!) });
+}));
+
+router.post('/fleet/invitations/claim', authenticate, taxiInviteLimiter, asyncRoute(async (req, res) => {
+  res.json(
+    await taxi.claimFleetInvitationByToken(
+      db,
+      req.uid!,
+      String(req.body?.token || ''),
+      req.body?.accept !== false
+    )
+  );
+}));
+
 router.post('/fleet/invitations/:invitationId/respond', authenticate, asyncRoute(async (req, res) => {
   res.json(await taxi.respondFleetInvitation(db, req.uid!, req.params.invitationId, req.body?.accept === true));
+}));
+
+router.post('/associations', authenticate, asyncRoute(async (req, res) => {
+  const saved = await associations.registerAssociation(db, req.uid!, req.body || {});
+  res.status(saved.replayed ? 200 : 201).json(saved);
+}));
+
+router.get('/associations', authenticate, asyncRoute(async (req, res) => {
+  res.json({ associations: await associations.listAssociations(db) });
+}));
+
+router.get('/associations/mine', authenticate, asyncRoute(async (req, res) => {
+  res.json(await associations.associationDashboard(db, req.uid!));
+}));
+
+router.post('/associations/memberships', authenticate, asyncRoute(async (req, res) => {
+  const saved = await associations.applyAssociationMembership(db, req.uid!, req.body || {});
+  res.status(saved.replayed ? 200 : 201).json(saved);
+}));
+
+router.get('/associations/memberships/mine', authenticate, asyncRoute(async (req, res) => {
+  res.json({ memberships: await associations.listMyAssociationMemberships(db, req.uid!) });
+}));
+
+router.post('/associations/memberships/:membershipId/review', authenticate, asyncRoute(async (req, res) => {
+  res.json(
+    await associations.reviewAssociationMembership(db, req.uid!, req.params.membershipId, req.body || {})
+  );
+}));
+
+router.post('/associations/memberships/:membershipId/credential', authenticate, asyncRoute(async (req, res) => {
+  res.status(201).json(await associations.issueMembershipCredential(db, req.uid!, req.params.membershipId));
+}));
+
+router.post('/associations/credentials/verify', authenticate, asyncRoute(async (req, res) => {
+  res.json(await associations.verifyMembershipCredential(db, req.uid!, String(req.body?.token || '')));
+}));
+
+router.post('/pilot/self-review', authenticate, asyncRoute(async (req, res) => {
+  res.json(await taxi.pilotSelfReviewOperator(db, req.uid!));
+}));
+
+router.post('/pilot/vehicle-inspection', authenticate, asyncRoute(async (req, res) => {
+  res.status(201).json(await taxi.pilotRecordVehicleInspection(db, req.uid!, req.body || {}));
+}));
+
+router.post('/pilot/ensure-local-route', authenticate, asyncRoute(async (req, res) => {
+  res.status(201).json(await taxi.pilotEnsureLocalRoute(db, req.uid!, req.body || {}));
+}));
+
+router.post('/pilot/ensure-ld-route', authenticate, asyncRoute(async (req, res) => {
+  res.status(201).json(await taxi.pilotEnsureLdRoute(db, req.uid!, req.body || {}));
+}));
+
+router.post('/pilot/approve-services', authenticate, asyncRoute(async (req, res) => {
+  res.json(await taxi.pilotApproveServices(db, req.uid!, req.body || {}));
+}));
+
+/** EMULATOR only — seed taxi-ops-pilot + taxi-support-pilot Auth + admin_users. No production use. */
+router.post('/pilot/ensure-ops-admin', asyncRoute(async (_req, res) => {
+  res.json(await taxi.pilotEnsureOpsAdmin());
 }));
 
 router.post('/fleet/drivers/:applicationId/consent', authenticate, asyncRoute(async (req, res) => {
@@ -227,7 +308,34 @@ router.post('/admin/bookings/:bookingId/boarding-exception', authenticate, requi
 }));
 
 router.get('/billing', authenticate, asyncRoute(async (req, res) => {
-  res.json({ subscriptions: await taxi.billingFor(db, req.uid!), payments: 'SANDBOX_ONLY' });
+  const history = await taxi.listMembershipPayments(db, req.uid!);
+  res.json({
+    subscriptions: await taxi.billingFor(db, req.uid!),
+    payments: 'SANDBOX_ONLY',
+    provider: history.provider,
+    paymentHistory: history.payments,
+    note: history.note,
+  });
+}));
+
+router.post('/membership/payments/initiate', authenticate, asyncRoute(async (req, res) => {
+  res.status(201).json(await taxi.initiateMembershipSandboxCheckout(db, req.uid!, req.body || {}));
+}));
+
+router.post('/membership/payments/:paymentId/confirm-sandbox', authenticate, asyncRoute(async (req, res) => {
+  res.json(await taxi.confirmMembershipSandboxCheckout(db, req.uid!, req.params.paymentId, req.body || {}));
+}));
+
+router.post('/membership/payments/:paymentId/cancel', authenticate, asyncRoute(async (req, res) => {
+  res.json(await taxi.cancelMembershipSandboxCheckout(db, req.uid!, req.params.paymentId, req.body?.reason));
+}));
+
+router.get('/membership/payments', authenticate, asyncRoute(async (req, res) => {
+  res.json(await taxi.listMembershipPayments(db, req.uid!));
+}));
+
+router.get('/membership/payments/:paymentId/receipt', authenticate, asyncRoute(async (req, res) => {
+  res.json(await taxi.membershipPaymentReceipt(db, req.uid!, req.params.paymentId));
 }));
 
 router.get('/eligibility', authenticate, asyncRoute(async (req, res) => {
@@ -262,6 +370,10 @@ router.get('/vehicles/duplicates', authenticate, asyncRoute(async (req, res) => 
 router.post('/vehicles/:vehicleId/documents', authenticate, asyncRoute(async (req, res) => {
   const saved = await taxi.submitVehicleDocuments(db, req.uid!, req.params.vehicleId, req.body || {});
   res.status(saved.replayed ? 200 : 201).json(saved);
+}));
+
+router.post('/vehicles/:vehicleId/remove', authenticate, asyncRoute(async (req, res) => {
+  res.json(await taxi.removeVehicle(db, req.uid!, req.params.vehicleId));
 }));
 
 router.get('/vehicles/mine', authenticate, asyncRoute(async (req, res) => {
@@ -321,6 +433,10 @@ router.get('/school/offers', authenticate, asyncRoute(async (req, res) => {
   res.json({ offers: await passenger.schoolOffers(db, String(req.query.school || '')) });
 }));
 
+router.get('/school/requests', authenticate, asyncRoute(async (req, res) => {
+  res.json({ requests: await passenger.mySchoolRequests(db, req.uid!) });
+}));
+
 router.post('/school/requests', authenticate, asyncRoute(async (req, res) => {
   res.status(201).json(await passenger.createSchoolRequest(db, req.uid!, req.body || {}));
 }));
@@ -339,6 +455,70 @@ router.post('/school/contracts/:contractId/payment', authenticate, asyncRoute(as
 
 router.post('/school/contracts/:contractId/attendance', authenticate, asyncRoute(async (req, res) => {
   res.status(201).json(await passenger.recordSchoolAttendance(db, req.uid!, req.params.contractId, req.body || {}));
+}));
+
+router.get('/school/contracts/:contractId/attendance', authenticate, asyncRoute(async (req, res) => {
+  res.json(await passenger.schoolContractHistory(db, req.uid!, req.params.contractId));
+}));
+
+router.post('/school/contracts/:contractId/absence', authenticate, asyncRoute(async (req, res) => {
+  res.status(201).json(await passenger.reportSchoolAbsence(db, req.uid!, req.params.contractId, req.body || {}));
+}));
+
+router.get('/school/manifest', authenticate, asyncRoute(async (req, res) => {
+  res.json(await passenger.schoolDailyManifest(db, req.uid!, String(req.query.date || '')));
+}));
+
+router.get('/school/calendars', authenticate, asyncRoute(async (req, res) => {
+  res.json(await passenger.relevantSchoolCalendars(db, req.uid!));
+}));
+
+router.post('/work/employers', authenticate, asyncRoute(async (req, res) => {
+  res.status(201).json(await passenger.saveEmployer(db, req.uid!, req.body || {}));
+}));
+
+router.get('/work/employers', authenticate, asyncRoute(async (req, res) => {
+  res.json({ employers: await passenger.myEmployers(db, req.uid!) });
+}));
+
+router.post('/work/employees/invitations', authenticate, taxiInviteLimiter, asyncRoute(async (req, res) => {
+  res.status(201).json(await passenger.inviteWorkEmployee(db, req.uid!, req.body || {}));
+}));
+
+router.get('/work/employees/invitations', authenticate, asyncRoute(async (req, res) => {
+  res.json(await passenger.listWorkEmployeeInvitations(db, req.uid!, req.query.employerId ? String(req.query.employerId) : undefined));
+}));
+
+router.post('/work/employees/invitations/:id/resend', authenticate, taxiInviteLimiter, asyncRoute(async (req, res) => {
+  res.json(await passenger.resendWorkEmployeeInvitation(db, req.uid!, req.params.id));
+}));
+
+router.post('/work/employees/invitations/:id/revoke', authenticate, asyncRoute(async (req, res) => {
+  res.json(await passenger.revokeWorkEmployeeInvitation(db, req.uid!, req.params.id));
+}));
+
+router.post('/work/employees/invitations/claim', authenticate, taxiInviteLimiter, asyncRoute(async (req, res) => {
+  res.json(await passenger.claimWorkEmployeeInvitation(db, req.uid!, req.body || {}));
+}));
+
+router.get('/work/employees/mine', authenticate, asyncRoute(async (req, res) => {
+  res.json(await passenger.myWorkEmployments(db, req.uid!));
+}));
+
+router.get('/work/employees', authenticate, asyncRoute(async (req, res) => {
+  res.json(await passenger.listWorkEmployees(db, req.uid!, req.query.employerId ? String(req.query.employerId) : undefined));
+}));
+
+router.patch('/work/employees/:employeeId', authenticate, asyncRoute(async (req, res) => {
+  res.json(await passenger.patchWorkEmployee(db, req.uid!, req.params.employeeId, req.body || {}));
+}));
+
+router.post('/work/employees/:employeeId/deactivate', authenticate, asyncRoute(async (req, res) => {
+  res.json(await passenger.deactivateWorkEmployee(db, req.uid!, req.params.employeeId));
+}));
+
+router.get('/work/requests', authenticate, asyncRoute(async (req, res) => {
+  res.json({ requests: await passenger.myWorkRequests(db, req.uid!) });
 }));
 
 router.post('/work/requests', authenticate, asyncRoute(async (req, res) => {
@@ -361,8 +541,97 @@ router.get('/recurring', authenticate, asyncRoute(async (req, res) => {
   res.json(await passenger.myRecurring(db, req.uid!));
 }));
 
+/** Honest provider connectivity — SMS OTP BLOCKED without TWILIO; push EMULATOR_SKIP on emulator. Real device push needs non-emulator API. */
+router.get('/notification-providers', authenticate, asyncRoute(async (_req, res) => {
+  res.json(taxiNotificationProviders());
+}));
+
+router.get('/providers', authenticate, asyncRoute(async (_req, res) => {
+  res.json(taxiNotificationProviders());
+}));
+
+router.post('/complaints', authenticate, taxiComplaintLimiter, asyncRoute(async (req, res) => {
+  res.status(201).json(await passenger.createComplaint(db, req.uid!, req.body || {}));
+}));
+
+router.get('/complaints/mine', authenticate, asyncRoute(async (req, res) => {
+  res.json(await passenger.myComplaints(db, req.uid!));
+}));
+
 router.get('/admin/contracts', authenticate, requireRole(support), asyncRoute(async (_req, res) => {
   res.json(await passenger.adminContractSummaries(db));
+}));
+
+router.get('/admin/passengers', authenticate, requireRole(passengerView), asyncRoute(async (req, res) => {
+  res.json(
+    await passenger.listAdminPassengers(db, {
+      q: req.query.q ? String(req.query.q) : undefined,
+      limit: req.query.limit ? Number(req.query.limit) : undefined,
+      cursor: req.query.cursor ? String(req.query.cursor) : undefined,
+    })
+  );
+}));
+
+router.get('/admin/passengers/:uid', authenticate, requireRole(passengerView), asyncRoute(async (req, res) => {
+  res.json(await passenger.getAdminPassenger(db, req.params.uid));
+}));
+
+router.post('/admin/passengers/:uid/suspend', authenticate, requireRole(passengerSuspend), asyncRoute(async (req, res) => {
+  res.json(await passenger.suspendAdminPassenger(db, req.uid!, req.params.uid, String(req.body?.reason || '')));
+}));
+
+router.post('/admin/passengers/:uid/reinstate', authenticate, requireRole(passengerSuspend), asyncRoute(async (req, res) => {
+  res.json(await passenger.reinstateAdminPassenger(db, req.uid!, req.params.uid, String(req.body?.reason || '')));
+}));
+
+router.get('/admin/passengers/:uid/bookings', authenticate, requireRole(passengerView), asyncRoute(async (req, res) => {
+  res.json(await passenger.adminPassengerBookings(db, req.params.uid));
+}));
+
+router.get('/admin/passengers/:uid/audit', authenticate, requireRole(passengerView), asyncRoute(async (req, res) => {
+  res.json(await passenger.adminPassengerAudit(db, req.params.uid));
+}));
+
+router.get('/admin/complaints', authenticate, requireRole(passengerView), asyncRoute(async (req, res) => {
+  res.json(
+    await passenger.listAdminComplaints(db, {
+      status: req.query.status ? String(req.query.status) : undefined,
+      q: req.query.q ? String(req.query.q) : undefined,
+      limit: req.query.limit ? Number(req.query.limit) : undefined,
+    })
+  );
+}));
+
+router.get('/admin/complaints/:id', authenticate, requireRole(passengerView), asyncRoute(async (req, res) => {
+  res.json(await passenger.getAdminComplaint(db, req.params.id));
+}));
+
+router.post('/admin/complaints/:id/assign', authenticate, requireRole(passengerView), asyncRoute(async (req, res) => {
+  res.json(await passenger.assignComplaint(db, req.uid!, req.params.id, String(req.body?.assigneeUid || '')));
+}));
+
+router.post('/admin/complaints/:id/status', authenticate, requireRole(passengerView), asyncRoute(async (req, res) => {
+  res.json(await passenger.setComplaintStatus(db, req.uid!, req.params.id, String(req.body?.status || '')));
+}));
+
+router.post('/admin/complaints/:id/note', authenticate, requireRole(passengerView), asyncRoute(async (req, res) => {
+  res.json(await passenger.addComplaintNote(db, req.uid!, req.params.id, String(req.body?.note || req.body?.text || '')));
+}));
+
+router.post('/admin/complaints/:id/resolve', authenticate, requireRole(passengerView), asyncRoute(async (req, res) => {
+  res.json(await passenger.resolveComplaint(db, req.uid!, req.params.id, req.body?.resolution ? String(req.body.resolution) : undefined));
+}));
+
+router.post('/admin/complaints/:id/reopen', authenticate, requireRole(passengerView), asyncRoute(async (req, res) => {
+  res.json(await passenger.reopenComplaint(db, req.uid!, req.params.id, req.body?.reason ? String(req.body.reason) : undefined));
+}));
+
+router.post('/admin/school-calendars', authenticate, requireRole(ops), asyncRoute(async (req, res) => {
+  res.status(201).json(await passenger.adminCreateSchoolCalendar(db, req.uid!, req.body || {}));
+}));
+
+router.get('/admin/school-calendars', authenticate, requireRole(passengerView), asyncRoute(async (_req, res) => {
+  res.json(await passenger.adminListSchoolCalendars(db));
 }));
 
 router.post('/bookings/hold', authenticate, asyncRoute(async (req, res) => {
@@ -382,8 +651,16 @@ router.post('/bookings/:bookingId/confirm', authenticate, asyncRoute(async (req,
   res.json(await taxi.confirmBooking(db, req.uid!, req.params.bookingId, req.body || {}));
 }));
 
+router.post('/bookings/:bookingId/accept', authenticate, asyncRoute(async (req, res) => {
+  res.json(await taxi.acceptHeldBooking(db, req.uid!, req.params.bookingId));
+}));
+
+router.post('/bookings/:bookingId/decline', authenticate, asyncRoute(async (req, res) => {
+  res.json(await taxi.declineHeldBooking(db, req.uid!, req.params.bookingId, req.body?.reason || ''));
+}));
+
 router.post('/bookings/:bookingId/cancel', authenticate, asyncRoute(async (req, res) => {
-  res.json(await taxi.cancelBooking(db, req.uid!, req.params.bookingId));
+  res.json(await taxi.cancelBooking(db, req.uid!, req.params.bookingId, req.body || {}));
 }));
 
 router.post('/scan', authenticate, asyncRoute(async (req, res) => {
@@ -524,6 +801,7 @@ router.get('/admin/bookings', authenticate, requireRole(support), asyncRoute(asy
       bookingId: row.bookingId,
       reference: row.reference || null,
       status: row.status,
+      serviceType: row.serviceType || null,
       origin: row.origin,
       destination: row.destination,
       travelDate: row.travelDate,

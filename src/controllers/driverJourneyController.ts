@@ -114,6 +114,16 @@ export async function rejectSeat(req: AuthenticatedRequest, res: Response) {
   }
 }
 
+export async function cancelPassengerSeat(req: AuthenticatedRequest, res: Response) {
+  try {
+    res
+      .status(200)
+      .json(await svc.cancelPassengerBooking(req.uid!, req.params.id, req.body?.reason));
+  } catch (e: any) {
+    mapError(e, res);
+  }
+}
+
 export async function listDriverBookings(req: AuthenticatedRequest, res: Response) {
   try {
     res

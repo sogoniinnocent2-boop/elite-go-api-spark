@@ -23,7 +23,10 @@ const TRAVEL_DATE = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString()
 describe('Elite Taxi domain', () => {
   it('rejects an illegal booking transition', () => {
     expect(() => assertTransition('COMPLETED', 'CANCELLED')).toThrow(TaxiError);
-    expect(() => assertTransition('SEATS_HELD', 'AWAITING_CASH_AT_BOARDING')).not.toThrow();
+    expect(() => assertTransition('SEATS_HELD', 'AWAITING_CASH_AT_BOARDING')).toThrow(TaxiError);
+    expect(() => assertTransition('SEATS_HELD', 'PENDING_APPROVAL')).not.toThrow();
+    expect(() => assertTransition('PENDING_APPROVAL', 'AWAITING_CASH_AT_BOARDING')).not.toThrow();
+    expect(() => assertTransition('PENDING_APPROVAL', 'DECLINED')).not.toThrow();
   });
 
   it('never labels cash as an electronic payment', () => {
@@ -207,11 +210,20 @@ describe('Elite Taxi long-distance journey', () => {
       taxi.holdDepartureSeats(db, passengerB, departure.departureId, ['1'], [{ fullName: 'Second Passenger' }])
     ).rejects.toMatchObject({ code: 'SEAT_UNAVAILABLE' });
 
-    const confirmed = await taxi.confirmBooking(db, passengerA, holdA.bookingId, { luggageCount: 1 });
+    const submitted = await taxi.confirmBooking(db, passengerA, holdA.bookingId, { luggageCount: 1 });
+    expect(submitted.status).toBe('PENDING_APPROVAL');
+    expect(submitted.qrPayload).toBeNull();
+    expect(submitted.cashLabel).toBe('Awaiting cash. This is not a recorded receipt.');
+    const depAfterSubmit = await db.get(COL.departures, departure.departureId);
+    expect(depAfterSubmit!.seats.find((s: any) => s.number === '1')?.status).toBe('TEMPORARILY_HELD');
+
+    const confirmed = await taxi.acceptHeldBooking(db, driver, holdA.bookingId);
     expect(confirmed.status).toBe('AWAITING_CASH_AT_BOARDING');
     expect(confirmed.cashLabel).toBe('Awaiting cash. This is not a recorded receipt.');
     expect(confirmed.qrPayload).toContain(holdA.bookingId);
-    const token = JSON.parse(confirmed.qrPayload).t;
+    const token = JSON.parse(String(confirmed.qrPayload)).t;
+    const depAfterAccept = await db.get(COL.departures, departure.departureId);
+    expect(depAfterAccept!.seats.find((s: any) => s.number === '1')?.status).toBe('BOOKED');
 
     await expect(taxi.scanTicket(db, passengerB, holdA.bookingId, token)).rejects.toMatchObject({ code: 'CANNOT_SCAN' });
     await expect(taxi.scanTicket(db, driver, holdA.bookingId, token)).rejects.toMatchObject({ code: 'CASH_OUTSTANDING' });

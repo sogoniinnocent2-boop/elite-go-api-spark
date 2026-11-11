@@ -16,19 +16,8 @@ function now(): number {
 }
 
 async function notify(db: TaxiDb, uid: string, type: string, title: string, body: string) {
-  const notificationId = id('ntf');
-  await db.set(COL.notifications, notificationId, {
-    notificationId,
-    uid,
-    type,
-    title,
-    body,
-    delivery: 'IN_APP_RECORD',
-    pushDelivery: 'UNAVAILABLE',
-    createdAt: now(),
-    readAt: null,
-  });
-  return { notificationId, pushDelivery: 'UNAVAILABLE' };
+  const { taxiNotify } = await import('./notify');
+  return taxiNotify(db, uid, type, title, body);
 }
 
 async function bookingForParty(db: TaxiDb, uid: string, bookingId: string) {

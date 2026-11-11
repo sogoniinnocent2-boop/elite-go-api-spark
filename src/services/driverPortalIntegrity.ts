@@ -298,6 +298,10 @@ export async function upsertOfferEvent(params: {
   outcome: OfferOutcome;
   fairOpportunity?: boolean;
   meta?: Record<string, unknown>;
+  /** When true, EXPIRED → OFFERED is allowed (Ride Now re-offer after TTL). */
+  reopenFromExpired?: boolean;
+  /** Extra history rows written before the primary outcome (e.g. EXPIRED then OFFERED). */
+  prependHistory?: Array<{ outcome: OfferOutcome; at: number }>;
 }): Promise<void> {
   const id = offerEventId(params.driverUid, params.tripId);
   const ref = db.collection('driverOfferEvents').doc(id);
@@ -305,6 +309,10 @@ export async function upsertOfferEvent(params: {
   await db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     if (!snap.exists) {
+      const history = [
+        ...(params.prependHistory ?? []),
+        { outcome: params.outcome, at: now },
+      ].slice(-20);
       tx.set(ref, {
         offerEventId: id,
         driverUid: params.driverUid,
@@ -313,15 +321,20 @@ export async function upsertOfferEvent(params: {
         fairOpportunity: params.fairOpportunity !== false,
         firstSeenAt: now,
         updatedAt: now,
-        history: [{ outcome: params.outcome, at: now }],
+        history,
         ...(params.meta ?? {}),
       });
       return;
     }
     const data = snap.data()!;
-    const terminal = ['ACCEPTED', 'DECLINED', 'EXPIRED', 'CANCELLED', 'MISSED'];
-    // Do not overwrite ACCEPTED with later DECLINED; allow OFFERED → terminal
-    if (terminal.includes(data.outcome) && params.outcome === 'OFFERED') {
+    // Terminal decisions that must never reopen as a live offer.
+    const terminalNoReopen = ['ACCEPTED', 'DECLINED', 'CANCELLED', 'MISSED'];
+    if (terminalNoReopen.includes(data.outcome) && params.outcome === 'OFFERED') {
+      tx.update(ref, { updatedAt: now, lastPolledAt: now });
+      return;
+    }
+    // EXPIRED → OFFERED only when explicitly re-offering a still-open REQUESTED trip.
+    if (data.outcome === 'EXPIRED' && params.outcome === 'OFFERED' && !params.reopenFromExpired) {
       tx.update(ref, { updatedAt: now, lastPolledAt: now });
       return;
     }
@@ -329,53 +342,281 @@ export async function upsertOfferEvent(params: {
       tx.update(ref, { updatedAt: now });
       return;
     }
-    const history = Array.isArray(data.history) ? data.history.slice(-20) : [];
+    const history = Array.isArray(data.history) ? data.history.slice() : [];
+    for (const row of params.prependHistory ?? []) {
+      history.push(row);
+    }
     history.push({ outcome: params.outcome, at: now });
     tx.update(ref, {
       outcome: params.outcome,
       fairOpportunity:
         params.fairOpportunity === false ? false : data.fairOpportunity !== false,
       updatedAt: now,
-      history,
+      history: history.slice(-20),
       ...(params.meta ?? {}),
     });
   });
 }
 
-export const DRIVER_OFFER_TTL_MS = 15 * 1000;
+/**
+ * Per-driver Ride Now offer window.
+ * Sized above the Android 8s offers poll so a driver can receive, see and accept.
+ * Never extends past the trip's own expiresAt.
+ */
+export const DRIVER_OFFER_TTL_MS = 90 * 1000;
+
+/** Hard cap on re-offer rounds for one driver+trip while REQUESTED (anti-loop). */
+export const MAX_OFFER_ROUNDS_PER_TRIP = 8;
+
+export type DriverOfferWindowDecision =
+  | {
+      action: 'ACTIVE';
+      offerExpiresAt: number;
+      offerRound: number;
+      active: true;
+      fairOpportunity: true;
+    }
+  | {
+      action: 'REOFFER';
+      offerExpiresAt: number;
+      offerRound: number;
+      active: true;
+      fairOpportunity: true;
+      previousOfferExpiresAt: number;
+      /** Prior window counted as fair only when the driver had a real TTL to act. */
+      priorWindowFair: boolean;
+    }
+  | {
+      action: 'INACTIVE';
+      offerExpiresAt: number;
+      offerRound: number;
+      active: false;
+      fairOpportunity: boolean;
+      reason: 'TRIP_EXPIRED' | 'MAX_ROUNDS' | 'NO_TIME_LEFT' | 'TERMINAL_OUTCOME';
+    };
+
+/**
+ * Pure offer-window resolver (unit-tested). Callers persist via recordOffersShown.
+ */
+export function resolveDriverOfferWindow(input: {
+  now: number;
+  tripExpiresAt: number | null;
+  existing?: {
+    outcome?: string | null;
+    offerExpiresAt?: number | null;
+    offerRound?: number | null;
+  } | null;
+  ttlMs?: number;
+  maxRounds?: number;
+}): DriverOfferWindowDecision {
+  const now = input.now;
+  const ttlMs = input.ttlMs ?? DRIVER_OFFER_TTL_MS;
+  const maxRounds = input.maxRounds ?? MAX_OFFER_ROUNDS_PER_TRIP;
+  const tripExpiresAt = input.tripExpiresAt;
+  const cap = (ts: number) =>
+    tripExpiresAt != null && Number.isFinite(tripExpiresAt) ? Math.min(ts, tripExpiresAt) : ts;
+
+  if (tripExpiresAt != null && now >= tripExpiresAt) {
+    return {
+      action: 'INACTIVE',
+      offerExpiresAt: tripExpiresAt,
+      offerRound: Math.max(1, Number(input.existing?.offerRound) || 1),
+      active: false,
+      fairOpportunity: false,
+      reason: 'TRIP_EXPIRED',
+    };
+  }
+
+  const outcome = String(input.existing?.outcome || '');
+  if (['ACCEPTED', 'DECLINED', 'CANCELLED', 'MISSED'].includes(outcome)) {
+    return {
+      action: 'INACTIVE',
+      offerExpiresAt:
+        typeof input.existing?.offerExpiresAt === 'number' ? input.existing.offerExpiresAt : now,
+      offerRound: Math.max(1, Number(input.existing?.offerRound) || 1),
+      active: false,
+      fairOpportunity: true,
+      reason: 'TERMINAL_OUTCOME',
+    };
+  }
+
+  const existingExpiry =
+    typeof input.existing?.offerExpiresAt === 'number' ? input.existing.offerExpiresAt : null;
+  const offerRound = Math.max(1, Number(input.existing?.offerRound) || 1);
+
+  if (existingExpiry != null && now < existingExpiry) {
+    return {
+      action: 'ACTIVE',
+      offerExpiresAt: existingExpiry,
+      offerRound,
+      active: true,
+      fairOpportunity: true,
+    };
+  }
+
+  // No prior window → first offer.
+  if (existingExpiry == null) {
+    const offerExpiresAt = cap(now + ttlMs);
+    if (offerExpiresAt <= now) {
+      return {
+        action: 'INACTIVE',
+        offerExpiresAt,
+        offerRound: 1,
+        active: false,
+        fairOpportunity: false,
+        reason: 'NO_TIME_LEFT',
+      };
+    }
+    return {
+      action: 'ACTIVE',
+      offerExpiresAt,
+      offerRound: 1,
+      active: true,
+      fairOpportunity: true,
+    };
+  }
+
+  // Prior window ended after a granted future expiry → driver had a real chance (fair).
+  // Instant/never-delivered cases are handled above via TRIP_EXPIRED / NO_TIME_LEFT (unfair).
+  const priorFair = true;
+
+  if (offerRound >= maxRounds) {
+    return {
+      action: 'INACTIVE',
+      offerExpiresAt: existingExpiry,
+      offerRound,
+      active: false,
+      fairOpportunity: priorFair,
+      reason: 'MAX_ROUNDS',
+    };
+  }
+
+  const nextExpiry = cap(now + ttlMs);
+  if (nextExpiry <= now) {
+    return {
+      action: 'INACTIVE',
+      offerExpiresAt: existingExpiry,
+      offerRound,
+      active: false,
+      fairOpportunity: priorFair,
+      reason: 'NO_TIME_LEFT',
+    };
+  }
+
+  return {
+    action: 'REOFFER',
+    offerExpiresAt: nextExpiry,
+    offerRound: offerRound + 1,
+    active: true,
+    fairOpportunity: true,
+    previousOfferExpiresAt: existingExpiry,
+    priorWindowFair: priorFair,
+  };
+}
 
 export async function recordOffersShown(
   driverUid: string,
   offers: Array<{ tripId: string; expiresAt: number | null; offerExpiresAt?: number | null }>
-): Promise<Array<{ tripId: string; offerExpiresAt: number }>> {
+): Promise<Array<{ tripId: string; offerExpiresAt: number; active: boolean }>> {
   const now = Date.now();
-  const results: Array<{ tripId: string; offerExpiresAt: number }> = [];
+  const results: Array<{ tripId: string; offerExpiresAt: number; active: boolean }> = [];
   await Promise.all(
     offers.map(async (o) => {
       const id = offerEventId(driverUid, o.tripId);
       const ref = db.collection('driverOfferEvents').doc(id);
       const snap = await ref.get();
-      let offerExpiresAt =
-        typeof o.offerExpiresAt === 'number'
-          ? o.offerExpiresAt
-          : now + DRIVER_OFFER_TTL_MS;
-      if (snap.exists) {
-        const existing = snap.data()?.offerExpiresAt;
-        if (typeof existing === 'number') {
-          offerExpiresAt = existing;
-        }
-      }
-      const tripExpired = o.expiresAt != null && now >= o.expiresAt;
-      const offerExpired = now >= offerExpiresAt;
-      const expired = tripExpired || offerExpired;
-      await upsertOfferEvent({
-        driverUid,
-        tripId: o.tripId,
-        outcome: expired ? 'EXPIRED' : 'OFFERED',
-        fairOpportunity: !expired,
-        meta: { offerExpiresAt },
+      const existing = snap.exists
+        ? {
+            outcome: snap.data()?.outcome as string | undefined,
+            offerExpiresAt:
+              typeof snap.data()?.offerExpiresAt === 'number'
+                ? (snap.data()!.offerExpiresAt as number)
+                : typeof o.offerExpiresAt === 'number'
+                  ? o.offerExpiresAt
+                  : null,
+            offerRound:
+              typeof snap.data()?.offerRound === 'number' ? (snap.data()!.offerRound as number) : 1,
+          }
+        : o.offerExpiresAt != null
+          ? { outcome: 'OFFERED', offerExpiresAt: o.offerExpiresAt, offerRound: 1 }
+          : null;
+
+      const decision = resolveDriverOfferWindow({
+        now,
+        tripExpiresAt: o.expiresAt,
+        existing,
       });
-      results.push({ tripId: o.tripId, offerExpiresAt });
+
+      if (decision.action === 'ACTIVE') {
+        await upsertOfferEvent({
+          driverUid,
+          tripId: o.tripId,
+          outcome: 'OFFERED',
+          fairOpportunity: true,
+          meta: {
+            offerExpiresAt: decision.offerExpiresAt,
+            offerRound: decision.offerRound,
+          },
+        });
+        results.push({
+          tripId: o.tripId,
+          offerExpiresAt: decision.offerExpiresAt,
+          active: true,
+        });
+        return;
+      }
+
+      if (decision.action === 'REOFFER') {
+        await upsertOfferEvent({
+          driverUid,
+          tripId: o.tripId,
+          outcome: 'OFFERED',
+          fairOpportunity: true,
+          reopenFromExpired: true,
+          prependHistory: [
+            {
+              outcome: 'EXPIRED',
+              at: now,
+            },
+          ],
+          meta: {
+            offerExpiresAt: decision.offerExpiresAt,
+            offerRound: decision.offerRound,
+            priorOfferExpiresAt: decision.previousOfferExpiresAt,
+            priorWindowFair: decision.priorWindowFair,
+            reofferedAt: now,
+          },
+        });
+        // Persist fairOpportunity for the expired segment without blocking reopen:
+        // history already contains EXPIRED; acceptance-rate uses event.fairOpportunity on the row.
+        // Keep document fairOpportunity true for the live OFFERED round.
+        results.push({
+          tripId: o.tripId,
+          offerExpiresAt: decision.offerExpiresAt,
+          active: true,
+        });
+        return;
+      }
+
+      // INACTIVE — trip dead, max rounds, no time, or terminal driver decision
+      if (decision.reason !== 'TERMINAL_OUTCOME') {
+        await upsertOfferEvent({
+          driverUid,
+          tripId: o.tripId,
+          outcome: 'EXPIRED',
+          fairOpportunity: decision.fairOpportunity,
+          meta: {
+            offerExpiresAt: decision.offerExpiresAt,
+            offerRound: decision.offerRound,
+            inactiveReason: decision.reason,
+          },
+        });
+      }
+      results.push({
+        tripId: o.tripId,
+        offerExpiresAt: decision.offerExpiresAt,
+        active: false,
+      });
     })
   );
   return results;
