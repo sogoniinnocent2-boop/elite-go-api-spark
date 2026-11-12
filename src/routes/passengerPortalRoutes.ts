@@ -8,6 +8,7 @@ import * as eliteSend from '../controllers/eliteSendController';
 import * as eliteRides from '../controllers/driverJourneyController';
 import * as bookingChat from '../controllers/bookingConversationController';
 import { requestSeatBookingSchema } from '../validation/schemas';
+import { getPassengerScheduleCentre, consentSolo, passengerReady } from '../controllers/tripController';
 
 const router = Router();
 
@@ -102,6 +103,20 @@ router.post(
   sensitiveOperationLimiter,
   validateBody(acceptJourneyPriceSchema),
   eliteRides.acceptPriceIncrease
+);
+
+router.get('/schedule-centre', ...authPassenger, getPassengerScheduleCentre);
+router.post(
+  '/trips/:tripId/share/consent-solo',
+  ...authPassenger,
+  sensitiveOperationLimiter,
+  consentSolo
+);
+router.post(
+  '/trips/:tripId/ready',
+  ...authPassenger,
+  sensitiveOperationLimiter,
+  passengerReady
 );
 
 // Booking-scoped chat (multi-service fabric — not Ride Now trip messages)

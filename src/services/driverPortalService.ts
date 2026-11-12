@@ -268,6 +268,10 @@ export interface MatchedOffer {
   luggageCount?: number | null;
   bookingReference?: string | null;
   serviceType?: string | null;
+  assignmentStatus?: string | null;
+  estimatedDurationMs?: number | null;
+  hasPrimaryDriver?: boolean;
+  hasBackupStandby?: boolean;
 }
 
 export async function getMatchedOffers(driverUid: string): Promise<{
@@ -444,6 +448,11 @@ export async function getMatchedOffers(driverUid: string): Promise<{
       luggageCount: typeof t.luggageCount === 'number' ? t.luggageCount : null,
       bookingReference: typeof t.bookingReference === 'string' ? t.bookingReference : null,
       serviceType,
+      assignmentStatus: typeof t.assignmentStatus === 'string' ? t.assignmentStatus : null,
+      estimatedDurationMs: typeof t.estimatedDurationMs === 'number' ? t.estimatedDurationMs : null,
+      hasPrimaryDriver: !!t.driverUid,
+      // Never expose backupDriverUid to offer clients as "your driver"
+      hasBackupStandby: t.backupStatus === 'STANDBY' && !!t.backupDriverUid,
     });
   }
 

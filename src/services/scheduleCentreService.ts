@@ -1,0 +1,211 @@
+/**
+ * Passenger Journey Centre + Driver Schedule Centre read models.
+ */
+import { db } from '../config/firebase';
+import {
+  SCHEDULE_CANCEL_POLICY,
+  SCHEDULE_EARLY_ARRIVE_MS,
+  SCHEDULE_LIVE_DISPATCH_LEAD_MS,
+  estimateDurationMs,
+  tripWindow,
+} from './scheduleReservation';
+import { runJourneyGuardScan } from './journeyGuardService';
+
+function publicTrip(id: string, t: FirebaseFirestore.DocumentData) {
+  const scheduledFor = typeof t.scheduledFor === 'number' ? t.scheduledFor : null;
+  const duration =
+    typeof t.estimatedDurationMs === 'number'
+      ? t.estimatedDurationMs
+      : estimateDurationMs(typeof t.distanceKm === 'number' ? t.distanceKm : null);
+  const win = tripWindow({
+    scheduledFor,
+    scheduleWindowStartMs: t.scheduleWindowStartMs,
+    scheduleWindowEndMs: t.scheduleWindowEndMs,
+    estimatedDurationMs: duration,
+    distanceKm: t.distanceKm,
+    createdAt: t.createdAt,
+  });
+  return {
+    tripId: id,
+    bookingReference: t.bookingReference || null,
+    status: t.status || null,
+    assignmentStatus: t.assignmentStatus || (t.driverUid ? 'LEGACY' : 'NONE'),
+    bookingType: t.bookingType || null,
+    rideProduct: t.rideProduct || 'STANDARD',
+    tripCategory: t.tripCategory || null,
+    scheduledFor,
+    windowStartMs: win.start,
+    windowEndMs: win.end,
+    estimatedDurationMs: duration,
+    pickupAddress: t.pickupLocation?.address || null,
+    destinationAddress: t.destination?.address || null,
+    departureCity: t.departureCity || null,
+    destinationCity: t.destinationCity || null,
+    fareEstimate: t.shareFareEstimateZar ?? t.fareEstimate ?? null,
+    privateFareEstimateZar: t.privateFareEstimateZar ?? null,
+    shareStatus: t.shareStatus || null,
+    seatsRequested: t.seatsRequested ?? null,
+    driverUid: t.driverUid || null,
+    // Backup never exposed as the confirmed driver
+    hasBackupStandby: t.backupStatus === 'STANDBY' && !!t.backupDriverUid,
+    passengerUid: t.passengerUid || null,
+    soloConsentAt: t.soloConsentAt || null,
+    cancelPolicyCode: t.cancelPolicyCode || SCHEDULE_CANCEL_POLICY.code,
+    cancelDisclosure: t.cancelDisclosurePassenger || SCHEDULE_CANCEL_POLICY.passengerDisclosure,
+    countdownMs: scheduledFor != null ? Math.max(0, scheduledFor - Date.now()) : null,
+    liveDispatchLeadMs: SCHEDULE_LIVE_DISPATCH_LEAD_MS,
+    earlyArriveMs: SCHEDULE_EARLY_ARRIVE_MS,
+    timeline: buildTimeline(t),
+  };
+}
+
+function buildTimeline(t: FirebaseFirestore.DocumentData) {
+  const steps: Array<{ key: string; label: string; at: number | null; done: boolean }> = [];
+  const createdAt = typeof t.createdAt === 'number' ? t.createdAt : null;
+  steps.push({ key: 'CREATED', label: 'Booking created', at: createdAt, done: true });
+  const assigned = !!t.driverUid;
+  steps.push({
+    key: 'DRIVER_FOUND',
+    label: assigned ? 'Driver reserved' : 'Finding driver',
+    at: typeof t.reservedAt === 'number' ? t.reservedAt : null,
+    done: assigned,
+  });
+  steps.push({
+    key: 'CONFIRMED',
+    label: 'Booking confirmed',
+    at: typeof t.confirmedAt === 'number' ? t.confirmedAt : null,
+    done: t.assignmentStatus === 'CONFIRMED' || t.assignmentStatus === 'LIVE' || t.status === 'ACCEPTED',
+  });
+  steps.push({
+    key: 'LIVE',
+    label: 'Driver approaching',
+    at: typeof t.acceptedAt === 'number' ? t.acceptedAt : null,
+    done: ['ACCEPTED', 'ARRIVED', 'IN_PROGRESS', 'COMPLETED'].includes(String(t.status)),
+  });
+  steps.push({
+    key: 'ARRIVED',
+    label: 'Driver arrived',
+    at: typeof t.arrivedAt === 'number' ? t.arrivedAt : null,
+    done: ['ARRIVED', 'IN_PROGRESS', 'COMPLETED'].includes(String(t.status)),
+  });
+  steps.push({
+    key: 'IN_PROGRESS',
+    label: 'Journey started',
+    at: typeof t.startedAt === 'number' ? t.startedAt : null,
+    done: ['IN_PROGRESS', 'COMPLETED'].includes(String(t.status)),
+  });
+  steps.push({
+    key: 'COMPLETED',
+    label: 'Completed',
+    at: typeof t.completedAt === 'number' ? t.completedAt : null,
+    done: t.status === 'COMPLETED',
+  });
+  if (t.status === 'CANCELLED') {
+    steps.push({
+      key: 'CANCELLED',
+      label: 'Cancelled',
+      at: typeof t.cancelledAt === 'number' ? t.cancelledAt : null,
+      done: true,
+    });
+  }
+  return steps;
+}
+
+export async function passengerScheduleCentre(passengerUid: string) {
+  const snap = await db.collection('trips').where('passengerUid', '==', passengerUid).limit(80).get();
+  const items = snap.docs
+    .map((d) => publicTrip(d.id, d.data()))
+    .filter(
+      (t) =>
+        t.bookingType === 'SCHEDULED' ||
+        t.rideProduct === 'SHARE' ||
+        t.rideProduct === 'CITY_TO_CITY'
+    )
+    .sort((a, b) => (a.scheduledFor || 0) - (b.scheduledFor || 0));
+  const upcoming = items.filter((t) =>
+    ['SCHEDULED', 'REQUESTED', 'ACCEPTED', 'ARRIVED', 'IN_PROGRESS'].includes(String(t.status))
+  );
+  const past = items.filter((t) => ['COMPLETED', 'CANCELLED', 'EXPIRED'].includes(String(t.status)));
+  return {
+    upcoming,
+    past,
+    cancelPolicy: {
+      code: SCHEDULE_CANCEL_POLICY.code,
+      disclosure: SCHEDULE_CANCEL_POLICY.passengerDisclosure,
+      autoFeeZar: 0,
+    },
+    productNote: {
+      cityToCity:
+        'City to City is an Elite Go Schedule product — separate from Elite Taxi Long Distance seat bookings.',
+    },
+  };
+}
+
+export async function driverScheduleCentre(driverUid: string) {
+  await runJourneyGuardScan().catch(() => {});
+  const snap = await db.collection('trips').where('driverUid', '==', driverUid).limit(80).get();
+  const reserved = [];
+  const live = [];
+  const completed = [];
+  let expectedEarningsZar = 0;
+  for (const doc of snap.docs) {
+    const t = doc.data();
+    const row = publicTrip(doc.id, t);
+    const fare = typeof row.fareEstimate === 'number' ? row.fareEstimate : 0;
+    if (['ACCEPTED', 'ARRIVED', 'IN_PROGRESS'].includes(String(t.status))) {
+      live.push(row);
+    } else if (
+      t.assignmentStatus === 'RESERVED' ||
+      t.assignmentStatus === 'CONFIRMED' ||
+      (t.status === 'SCHEDULED' && t.driverUid)
+    ) {
+      reserved.push(row);
+      expectedEarningsZar += fare;
+    } else if (t.status === 'COMPLETED') {
+      completed.push(row);
+    }
+  }
+  reserved.sort((a, b) => (a.scheduledFor || 0) - (b.scheduledFor || 0));
+  return {
+    reserved,
+    live,
+    completed: completed.slice(0, 20),
+    expectedScheduledEarningsZar: Math.round(expectedEarningsZar * 100) / 100,
+    expectedEarningsNote: 'Expected if completed — not paid yet.',
+    buffers: {
+      liveDispatchLeadMs: SCHEDULE_LIVE_DISPATCH_LEAD_MS,
+      earlyArriveMs: SCHEDULE_EARLY_ARRIVE_MS,
+    },
+    cancelPolicy: {
+      code: SCHEDULE_CANCEL_POLICY.code,
+      disclosure: SCHEDULE_CANCEL_POLICY.driverDisclosure,
+      autoFeeZar: 0,
+    },
+  };
+}
+
+export async function adminScheduleOverview() {
+  const guard = await runJourneyGuardScan();
+  const snap = await db.collection('trips').where('bookingType', '==', 'SCHEDULED').limit(100).get();
+  const rows = snap.docs.map((d) => publicTrip(d.id, d.data()));
+  const unassigned = rows.filter(
+    (r) =>
+      !r.driverUid && ['SCHEDULED', 'REQUESTED'].includes(String(r.status))
+  );
+  const reserved = rows.filter((r) => r.assignmentStatus === 'RESERVED' || r.assignmentStatus === 'CONFIRMED');
+  const live = rows.filter((r) => ['ACCEPTED', 'ARRIVED', 'IN_PROGRESS'].includes(String(r.status)));
+  return {
+    counts: {
+      total: rows.length,
+      unassigned: unassigned.length,
+      reserved: reserved.length,
+      live: live.length,
+      journeyGuardAlerts: guard.alerts.length,
+    },
+    unassigned: unassigned.slice(0, 40),
+    reserved: reserved.slice(0, 40),
+    live: live.slice(0, 40),
+    journeyGuard: guard.alerts,
+    cityToCityNote: 'City to City schedule bookings are distinct from Elite Taxi Long Distance.',
+  };
+}

@@ -46,12 +46,28 @@ import {
   WAITING_COMPLIMENTARY_MS,
   WAITING_RATE_CENTS_PER_MIN,
 } from './waitingPolicy';
+import {
+  canMarkArrivedForSchedule,
+  cancelPolicySnapshot,
+  estimateDurationMs,
+  evaluateDriverScheduleConflict,
+  isFutureScheduleReservation,
+  SCHEDULE_CANCEL_POLICY,
+} from './scheduleReservation';
 
 export {
   WAITING_COMPLIMENTARY_MS,
   WAITING_RATE_CENTS_PER_MIN,
   waitingSnapshotFromTrip,
 } from './waitingPolicy';
+
+export {
+  SCHEDULE_LIVE_DISPATCH_LEAD_MS,
+  SCHEDULE_EARLY_ARRIVE_MS,
+  SCHEDULE_CANCEL_POLICY,
+  isFutureScheduleReservation,
+  canMarkArrivedForSchedule,
+} from './scheduleReservation';
 
 export const TRIP_STATUSES = [
   'SCHEDULED',
@@ -120,13 +136,63 @@ async function assertApprovedOnlineDriver(uid: string): Promise<FirebaseFirestor
   return user;
 }
 
-async function driverHasConflictingTrip(driverUid: string, excludeTripId?: string): Promise<boolean> {
+async function driverHasConflictingTrip(
+  driverUid: string,
+  excludeTripId?: string,
+  candidate?: {
+    tripId: string;
+    scheduledFor?: number | null;
+    scheduleWindowStartMs?: number | null;
+    scheduleWindowEndMs?: number | null;
+    estimatedDurationMs?: number | null;
+    distanceKm?: number | null;
+    createdAt?: number | null;
+  }
+): Promise<{ conflict: boolean; reason?: string; conflictingTripId?: string }> {
   const snap = await db.collection('trips').where('driverUid', '==', driverUid).get();
-  return snap.docs.some((doc) => {
-    if (excludeTripId && doc.id === excludeTripId) return false;
-    const status = doc.data().status as TripStatus;
-    return ACTIVE_DRIVER_STATUSES.includes(status);
+  const existing = snap.docs.map((doc) => {
+    const d = doc.data();
+    return {
+      tripId: doc.id,
+      status: String(d.status || ''),
+      assignmentStatus: (d.assignmentStatus as string | null) ?? null,
+      bookingType: (d.bookingType as string | null) ?? null,
+      scheduledFor: typeof d.scheduledFor === 'number' ? d.scheduledFor : null,
+      scheduleWindowStartMs: typeof d.scheduleWindowStartMs === 'number' ? d.scheduleWindowStartMs : null,
+      scheduleWindowEndMs: typeof d.scheduleWindowEndMs === 'number' ? d.scheduleWindowEndMs : null,
+      estimatedDurationMs: typeof d.estimatedDurationMs === 'number' ? d.estimatedDurationMs : null,
+      distanceKm: typeof d.distanceKm === 'number' ? d.distanceKm : null,
+      createdAt: typeof d.createdAt === 'number' ? d.createdAt : null,
+    };
   });
+
+  // Ride Now / live: any ACCEPTED|ARRIVED|IN_PROGRESS blocks immediately.
+  const live = existing.find(
+    (ex) =>
+      ex.tripId !== excludeTripId &&
+      (ex.status === 'ACCEPTED' || ex.status === 'ARRIVED' || ex.status === 'IN_PROGRESS')
+  );
+  if (live) {
+    return { conflict: true, reason: 'LIVE_TRIP', conflictingTripId: live.tripId };
+  }
+
+  if (!candidate) {
+    return { conflict: false };
+  }
+
+  const result = evaluateDriverScheduleConflict({
+    candidate,
+    existing,
+    excludeTripId,
+  });
+  if (result.conflict) {
+    return {
+      conflict: true,
+      reason: result.reason || 'SCHEDULE_OVERLAP',
+      conflictingTripId: result.conflictingTripId,
+    };
+  }
+  return { conflict: false };
 }
 
 async function passengerHasActiveTrip(passengerUid: string, excludeTripId?: string): Promise<boolean> {
@@ -207,6 +273,7 @@ export async function createTripRequest(input: CreateTripInput) {
       const d = doc.data();
       const status = String(d.status || '');
       const isActive =
+        status === 'SCHEDULED' ||
         status === 'REQUESTED' ||
         status === 'ACCEPTED' ||
         status === 'ARRIVED' ||
@@ -222,7 +289,8 @@ export async function createTripRequest(input: CreateTripInput) {
         return {
           tripId: doc.id,
           status,
-          pickupPin,
+          assignmentStatus: d.assignmentStatus ?? null,
+          pickupPin: status === 'SCHEDULED' ? null : pickupPin,
           isExisting: true,
           expiresAt: d.expiresAt ?? null
         };
@@ -409,7 +477,15 @@ export async function createTripRequest(input: CreateTripInput) {
   };
 
   if (expiresAt != null) tripRecord.expiresAt = expiresAt;
-  if (isScheduled && input.scheduledFor) tripRecord.scheduledFor = input.scheduledFor;
+  if (isScheduled && input.scheduledFor) {
+    tripRecord.scheduledFor = input.scheduledFor;
+    tripRecord.assignmentStatus = 'NONE';
+    tripRecord.estimatedDurationMs = estimateDurationMs(
+      typeof lockedDistanceKm === 'number' ? lockedDistanceKm : null
+    );
+    tripRecord.cancelPolicyCode = SCHEDULE_CANCEL_POLICY.code;
+    tripRecord.cancelDisclosurePassenger = SCHEDULE_CANCEL_POLICY.passengerDisclosure;
+  }
   if (lockedCategory) tripRecord.rideCategory = lockedCategory;
   if (typeof lockedDistanceKm === 'number') tripRecord.distanceKm = lockedDistanceKm;
   if (fareQuoteId) tripRecord.fareQuoteId = fareQuoteId;
@@ -496,16 +572,39 @@ export async function createTripRequest(input: CreateTripInput) {
 /** Promote due SCHEDULED trips to REQUESTED so matching can begin. */
 export const SCHEDULED_ACTIVATION_LEAD_MS = 15 * 60 * 1000;
 
-export async function activateDueScheduledTrips(now = Date.now()): Promise<{ activated: number; tripIds: string[] }> {
+export async function activateDueScheduledTrips(now = Date.now()): Promise<{
+  activated: number;
+  promotedLive: number;
+  tripIds: string[];
+}> {
   const windowEnd = now + SCHEDULED_ACTIVATION_LEAD_MS;
   const snap = await db.collection('trips').where('status', '==', 'SCHEDULED').limit(50).get();
   const tripIds: string[] = [];
+  let promotedLive = 0;
   for (const doc of snap.docs) {
     const t = doc.data();
     const scheduledFor = typeof t.scheduledFor === 'number' ? t.scheduledFor : null;
     if (scheduledFor == null) continue;
     // Activate from 15 minutes before pickup until 1 hour after (late activation grace).
     if (scheduledFor > windowEnd || scheduledFor < now - 60 * 60 * 1000) continue;
+
+    // Reserved driver: promote into live ACCEPTED when inside activation window.
+    if (t.driverUid && (t.assignmentStatus === 'RESERVED' || t.assignmentStatus === 'CONFIRMED')) {
+      await doc.ref.update({
+        status: 'ACCEPTED',
+        assignmentStatus: 'LIVE',
+        bookingType: t.bookingType === 'SCHEDULED' ? 'SCHEDULED' : (t.bookingType ?? 'SCHEDULED'),
+        activatedAt: now,
+        acceptedAt: typeof t.acceptedAt === 'number' ? t.acceptedAt : now,
+        expiresAt: null,
+        updatedAt: now,
+      });
+      tripIds.push(doc.id);
+      promotedLive += 1;
+      notifyTripAccepted(doc.id, String(t.passengerUid ?? '')).catch(() => {});
+      continue;
+    }
+
     if (t.driverUid) continue;
     // Do NOT apply Ride Now REQUEST_TTL_MS here — scheduled activations stay open for matching.
     await doc.ref.update({
@@ -523,17 +622,64 @@ export async function activateDueScheduledTrips(now = Date.now()): Promise<{ act
       pickupLongitude: Number(t.pickupLocation?.longitude)
     }).catch(() => {});
   }
-  return { activated: tripIds.length, tripIds };
+  // Also promote REQUESTED + RESERVED once inside live lead (accept-while-REQUESTED path).
+  const reqSnap = await db.collection('trips').where('status', '==', 'REQUESTED').limit(50).get();
+  for (const doc of reqSnap.docs) {
+    const t = doc.data();
+    if (t.bookingType !== 'SCHEDULED') continue;
+    if (!t.driverUid) continue;
+    if (t.assignmentStatus !== 'RESERVED' && t.assignmentStatus !== 'CONFIRMED') continue;
+    if (!isFutureScheduleReservation(t, now)) {
+      await doc.ref.update({
+        status: 'ACCEPTED',
+        assignmentStatus: 'LIVE',
+        acceptedAt: typeof t.acceptedAt === 'number' ? t.acceptedAt : now,
+        activatedAt: now,
+        expiresAt: null,
+        updatedAt: now,
+      });
+      if (!tripIds.includes(doc.id)) tripIds.push(doc.id);
+      promotedLive += 1;
+      notifyTripAccepted(doc.id, String(t.passengerUid ?? '')).catch(() => {});
+    }
+  }
+  return { activated: tripIds.length, promotedLive, tripIds };
 }
 
 export async function acceptTripRequest(tripId: string, driverUid: string) {
   await assertApprovedOnlineDriver(driverUid);
 
-  if (await driverHasConflictingTrip(driverUid, tripId)) {
-    throw new Error('FAILED_PRECONDITION: Driver already has an active trip.');
+  const preSnap = await db.collection('trips').doc(tripId).get();
+  if (!preSnap.exists) throw new Error('NOT_FOUND: Trip not found.');
+  const pre = preSnap.data()!;
+  const durationMs =
+    typeof pre.estimatedDurationMs === 'number' && pre.estimatedDurationMs > 0
+      ? pre.estimatedDurationMs
+      : estimateDurationMs(typeof pre.distanceKm === 'number' ? pre.distanceKm : null);
+
+  const conflict = await driverHasConflictingTrip(driverUid, tripId, {
+    tripId,
+    scheduledFor: typeof pre.scheduledFor === 'number' ? pre.scheduledFor : null,
+    scheduleWindowStartMs:
+      typeof pre.scheduleWindowStartMs === 'number' ? pre.scheduleWindowStartMs : null,
+    scheduleWindowEndMs: typeof pre.scheduleWindowEndMs === 'number' ? pre.scheduleWindowEndMs : null,
+    estimatedDurationMs: durationMs,
+    distanceKm: typeof pre.distanceKm === 'number' ? pre.distanceKm : null,
+    createdAt: typeof pre.createdAt === 'number' ? pre.createdAt : null,
+  });
+  if (conflict.conflict) {
+    const msg =
+      conflict.reason === 'SCHEDULE_OVERLAP'
+        ? 'FAILED_PRECONDITION: This booking overlaps another reserved journey on your schedule.'
+        : 'FAILED_PRECONDITION: Driver already has an active live trip.';
+    throw Object.assign(new Error(msg), {
+      status: 409,
+      code: conflict.reason || 'DRIVER_CONFLICT',
+      conflictingTripId: conflict.conflictingTripId,
+    });
   }
 
-  // Per-driver offer window (DRIVER_OFFER_TTL_MS / offerExpiresAt) â€” independent of trip REQUEST TTL.
+  // Per-driver offer window (DRIVER_OFFER_TTL_MS / offerExpiresAt) — independent of trip REQUEST TTL.
   const offerSnap = await db.collection('driverOfferEvents').doc(offerEventId(driverUid, tripId)).get();
   if (offerSnap.exists) {
     const offer = offerSnap.data()!;
@@ -583,28 +729,71 @@ export async function acceptTripRequest(tripId: string, driverUid: string) {
     }
 
     const now = Date.now();
+    const reserveFuture = isFutureScheduleReservation(data, now);
+    const estDuration =
+      typeof data.estimatedDurationMs === 'number' && data.estimatedDurationMs > 0
+        ? data.estimatedDurationMs
+        : estimateDurationMs(typeof data.distanceKm === 'number' ? data.distanceKm : null);
+
+    // Share: never silently convert to SOLO / private pricing without passenger consent.
     const shareUpdate: Record<string, unknown> = {};
     if (data.rideProduct === 'SHARE' && data.shareStatus === 'SEEKING_MATCH') {
-      shareUpdate.shareStatus = 'SOLO';
-      shareUpdate.shareNote =
-        'No co-passenger matched before driver acceptance â€” proceeds as solo shared-fare booking.';
+      if (data.soloConsentAt) {
+        shareUpdate.shareStatus = 'SOLO';
+        shareUpdate.shareNote =
+          'Passenger consented to continue as a private shared-fare booking (no co-passenger matched).';
+      } else {
+        shareUpdate.shareNote =
+          'Still seeking co-passengers. Driver reserved — SOLO/private conversion requires passenger consent.';
+      }
     }
+
+    if (reserveFuture) {
+      transaction.update(tripRef, {
+        driverUid,
+        // Keep SCHEDULED (or REQUESTED if already activated but still outside live lead — rare).
+        status: data.status === 'REQUESTED' ? 'REQUESTED' : 'SCHEDULED',
+        assignmentStatus: 'RESERVED',
+        reservedAt: now,
+        estimatedDurationMs: estDuration,
+        updatedAt: now,
+        ...shareUpdate,
+      });
+      return {
+        success: true,
+        status: data.status === 'REQUESTED' ? 'REQUESTED' : 'SCHEDULED',
+        assignmentStatus: 'RESERVED',
+        tripId,
+        passengerUid: data.passengerUid,
+        liveDispatch: false,
+      };
+    }
+
     transaction.update(tripRef, {
       driverUid,
       status: 'ACCEPTED',
+      assignmentStatus: 'LIVE',
       acceptedAt: now,
+      reservedAt: typeof data.reservedAt === 'number' ? data.reservedAt : now,
+      estimatedDurationMs: estDuration,
       updatedAt: now,
       ...shareUpdate
     });
 
-    return { success: true, status: 'ACCEPTED', tripId, passengerUid: data.passengerUid };
+    return {
+      success: true,
+      status: 'ACCEPTED',
+      assignmentStatus: 'LIVE',
+      tripId,
+      passengerUid: data.passengerUid,
+      liveDispatch: true,
+    };
   }).then(async (result) => {
-    // Notify passenger â€” best-effort, non-blocking
     notifyTripAccepted(tripId, result.passengerUid as string).catch(() => {});
     upsertOfferEvent({
       driverUid,
       tripId,
-      outcome: 'ACCEPTED',
+      outcome: result.liveDispatch ? 'ACCEPTED' : 'RESERVED',
       fairOpportunity: true,
     }).catch(() => {});
     return result;
@@ -620,12 +809,30 @@ export async function markDriverArrived(tripId: string, driverUid: string) {
     if (data.driverUid !== driverUid) {
       throw new Error('PERMISSION_DENIED: Only the assigned driver can mark arrival.');
     }
+    // Reserved future bookings must be promoted to live ACCEPTED before Arrive.
+    if (data.status === 'SCHEDULED' || data.assignmentStatus === 'RESERVED') {
+      throw Object.assign(
+        new Error(
+          'FAILED_PRECONDITION: This journey is still a future reservation. Arrive is only available in the live dispatch window.'
+        ),
+        { status: 409, code: 'NOT_LIVE_YET' }
+      );
+    }
     if (data.status !== 'ACCEPTED') {
       throw new Error(`FAILED_PRECONDITION: Trip must be ACCEPTED to mark arrival (current: ${data.status}).`);
+    }
+    const arriveGate = canMarkArrivedForSchedule(data, Date.now());
+    if (!arriveGate.ok) {
+      throw Object.assign(new Error(`FAILED_PRECONDITION: ${arriveGate.message}`), {
+        status: 409,
+        code: arriveGate.code || 'TOO_EARLY_TO_ARRIVE',
+        earliestArriveAt: arriveGate.earliestArriveAt,
+      });
     }
     const now = Date.now();
     transaction.update(tripRef, {
       status: 'ARRIVED',
+      assignmentStatus: 'LIVE',
       arrivedAt: now,
       updatedAt: now,
       ...waitingFieldsOnArrive(now),
@@ -895,13 +1102,19 @@ export async function completeTripTrusted(tripId: string, driverUid: string) {
 export async function cancelTripTrusted(
   tripId: string,
   actorUid: string,
-  role: 'PASSENGER' | 'DRIVER'
+  role: 'PASSENGER' | 'DRIVER',
+  options?: { preferRematch?: boolean }
 ) {
   return db.runTransaction(async (transaction) => {
     const tripRef = db.collection('trips').doc(tripId);
     const tripSnap = await transaction.get(tripRef);
     if (!tripSnap.exists) throw new Error('NOT_FOUND: Trip not found.');
     const data = tripSnap.data()!;
+    const isScheduledProduct =
+      data.bookingType === 'SCHEDULED' ||
+      data.status === 'SCHEDULED' ||
+      data.rideProduct === 'SHARE' ||
+      data.rideProduct === 'CITY_TO_CITY';
 
     if (role === 'PASSENGER') {
       if (data.passengerUid !== actorUid) {
@@ -914,21 +1127,92 @@ export async function cancelTripTrusted(
       if (data.driverUid !== actorUid) {
         throw new Error('PERMISSION_DENIED: Only the assigned driver can cancel this trip.');
       }
-      if (!['ACCEPTED', 'ARRIVED', 'IN_PROGRESS'].includes(data.status)) {
+      // Drivers may cancel live trips OR future reservations they hold.
+      const allowed =
+        ['ACCEPTED', 'ARRIVED', 'IN_PROGRESS'].includes(data.status) ||
+        (isScheduledProduct &&
+          data.driverUid === actorUid &&
+          (data.assignmentStatus === 'RESERVED' ||
+            data.assignmentStatus === 'CONFIRMED' ||
+            data.status === 'SCHEDULED' ||
+            data.status === 'REQUESTED'));
+      if (!allowed) {
         throw new Error(`FAILED_PRECONDITION: Cannot cancel trip in status ${data.status}.`);
       }
     }
 
     const now = Date.now();
+    const policy = cancelPolicySnapshot(role);
+    const rematch =
+      role === 'DRIVER' &&
+      isScheduledProduct &&
+      SCHEDULE_CANCEL_POLICY.rematchOnDriverCancel &&
+      options?.preferRematch !== false &&
+      data.status !== 'IN_PROGRESS' &&
+      data.status !== 'ARRIVED';
+
     // Pause waiting clock on cancel/leave while ARRIVED (or if arrivedAt was set).
     const waitingPause =
       data.status === 'ARRIVED' || typeof data.arrivedAt === 'number'
         ? waitingFieldsOnPause(data, now) ?? {}
         : {};
+
+    if (rematch) {
+      const priorDriver = data.driverUid;
+      const nextStatus =
+        typeof data.scheduledFor === 'number' && isFutureScheduleReservation(data, now)
+          ? 'SCHEDULED'
+          : 'REQUESTED';
+      transaction.update(tripRef, {
+        status: nextStatus,
+        driverUid: FieldValue.delete(),
+        assignmentStatus: 'NONE',
+        reservedAt: FieldValue.delete(),
+        acceptedAt: FieldValue.delete(),
+        rematchRequestedAt: now,
+        previousDriverUid: priorDriver,
+        cancelPolicyCode: policy.code,
+        cancelDisclosure: policy.disclosure,
+        cancelAudit: {
+          at: now,
+          by: role,
+          actorUid,
+          action: 'DRIVER_CANCEL_REMATCH',
+          autoFeeZar: 0,
+        },
+        updatedAt: now,
+        ...waitingPause,
+      });
+      return {
+        success: true,
+        status: nextStatus,
+        rematch: true,
+        tripId,
+        cancelledBy: role,
+        passengerUid: data.passengerUid,
+        driverUid: priorDriver ?? null,
+        cancelPolicy: policy,
+        waitingChargesCents:
+          typeof waitingPause.waitingChargesCents === 'number'
+            ? waitingPause.waitingChargesCents
+            : data.waitingChargesCents ?? 0,
+      };
+    }
+
     transaction.update(tripRef, {
       status: 'CANCELLED',
       cancelledAt: now,
       cancelledBy: role,
+      cancelPolicyCode: policy.code,
+      cancelDisclosure: policy.disclosure,
+      cancelAudit: {
+        at: now,
+        by: role,
+        actorUid,
+        action: 'CANCEL',
+        autoFeeZar: 0,
+      },
+      assignmentStatus: 'NONE',
       updatedAt: now,
       ...waitingPause,
     });
@@ -936,27 +1220,47 @@ export async function cancelTripTrusted(
     return {
       success: true,
       status: 'CANCELLED',
+      rematch: false,
       tripId,
       cancelledBy: role,
       passengerUid: data.passengerUid,
       driverUid: data.driverUid ?? null,
+      cancelPolicy: policy,
       waitingChargesCents:
         typeof waitingPause.waitingChargesCents === 'number'
           ? waitingPause.waitingChargesCents
           : data.waitingChargesCents ?? 0,
     };
-  }).then((result) => {
-    notifyTripCancelled(
-      tripId,
-      result.cancelledBy as 'PASSENGER' | 'DRIVER',
-      result.passengerUid as string,
-      result.driverUid as string | null
-    ).catch(() => {});
+  }).then(async (result) => {
+    if (result.rematch) {
+      notifyTripCancelled(
+        tripId,
+        'DRIVER',
+        result.passengerUid as string,
+        result.driverUid as string | null
+      ).catch(() => {});
+      // Re-open matching for unassigned schedule booking.
+      const t = (await db.collection('trips').doc(tripId).get()).data();
+      if (t) {
+        notifyTripRequested(tripId, String(t.passengerUid ?? ''), String(t.pickupLocation?.address ?? ''), {
+          rideCategory: typeof t.rideCategory === 'string' ? t.rideCategory : null,
+          pickupLatitude: Number(t.pickupLocation?.latitude),
+          pickupLongitude: Number(t.pickupLocation?.longitude),
+        }).catch(() => {});
+      }
+    } else {
+      notifyTripCancelled(
+        tripId,
+        result.cancelledBy as 'PASSENGER' | 'DRIVER',
+        result.passengerUid as string,
+        result.driverUid as string | null
+      ).catch(() => {});
+    }
     if (result.driverUid) {
       upsertOfferEvent({
         driverUid: result.driverUid as string,
         tripId,
-        outcome: 'CANCELLED',
+        outcome: result.rematch ? 'CANCELLED_REMATCH' : 'CANCELLED',
         fairOpportunity: true,
       }).catch(() => {});
     }
@@ -964,13 +1268,18 @@ export async function cancelTripTrusted(
   });
 }
 
-/** Driver declines a REQUESTED offer â€” durable DECLINED offer event + rejectedTrips marker. */
+/** Driver declines an open offer (REQUESTED or unassigned SCHEDULED) — durable DECLINED + rejectedTrips. */
 export async function declineTripOffer(tripId: string, driverUid: string) {
   const tripSnap = await db.collection('trips').doc(tripId).get();
   if (!tripSnap.exists) throw new Error('NOT_FOUND: Trip not found.');
   const data = tripSnap.data()!;
-  if (data.status !== 'REQUESTED') {
-    throw new Error('FAILED_PRECONDITION: Only REQUESTED offers can be declined.');
+  const open =
+    (data.status === 'REQUESTED' || data.status === 'SCHEDULED') &&
+    (!data.driverUid || data.driverUid === '');
+  if (!open) {
+    throw new Error(
+      'FAILED_PRECONDITION: Only unassigned REQUESTED or SCHEDULED offers can be declined.'
+    );
   }
   await db.collection('users').doc(driverUid).collection('rejectedTrips').doc(tripId).set({
     tripId,
@@ -983,6 +1292,138 @@ export async function declineTripOffer(tripId: string, driverUid: string) {
     fairOpportunity: true,
   });
   return { success: true, status: 'DECLINED', tripId };
+}
+
+/** Passenger readiness confirmation before pickup (JourneyGuard / driver prep). */
+export async function markPassengerReady(tripId: string, passengerUid: string) {
+  const ref = db.collection('trips').doc(tripId);
+  const snap = await ref.get();
+  if (!snap.exists) throw new Error('NOT_FOUND: Trip not found.');
+  const data = snap.data()!;
+  if (data.passengerUid !== passengerUid) {
+    throw new Error('PERMISSION_DENIED: Only the passenger can confirm readiness.');
+  }
+  if (!['SCHEDULED', 'REQUESTED', 'ACCEPTED', 'ARRIVED'].includes(String(data.status))) {
+    throw new Error(`FAILED_PRECONDITION: Cannot confirm readiness in status ${data.status}.`);
+  }
+  const now = Date.now();
+  await ref.update({
+    passengerReadyAt: now,
+    passengerReady: true,
+    updatedAt: now,
+  });
+  return { success: true, tripId, passengerReadyAt: now };
+}
+
+/** Passenger consents to Share SOLO / private shared-fare if unmatched. */
+export async function consentShareSolo(tripId: string, passengerUid: string) {
+  const ref = db.collection('trips').doc(tripId);
+  const snap = await ref.get();
+  if (!snap.exists) throw new Error('NOT_FOUND: Trip not found.');
+  const data = snap.data()!;
+  if (data.passengerUid !== passengerUid) {
+    throw new Error('PERMISSION_DENIED: Only the passenger can consent to SOLO.');
+  }
+  if (data.rideProduct !== 'SHARE') {
+    throw new Error('FAILED_PRECONDITION: SOLO consent applies only to Share a Ride.');
+  }
+  const now = Date.now();
+  const privateFare =
+    typeof data.privateFareEstimateZar === 'number'
+      ? data.privateFareEstimateZar
+      : typeof data.fareEstimate === 'number'
+        ? data.fareEstimate
+        : null;
+  const shareFare =
+    typeof data.shareFareEstimateZar === 'number' ? data.shareFareEstimateZar : null;
+  await ref.update({
+    soloConsentAt: now,
+    soloConsentPriceZar: shareFare,
+    soloConsentPrivateCompareZar: privateFare,
+    shareStatus: data.shareStatus === 'MATCHED' ? data.shareStatus : 'SOLO',
+    shareNote:
+      data.shareStatus === 'MATCHED'
+        ? data.shareNote || null
+        : 'Passenger consented to continue without a co-passenger at the disclosed shared-fare.',
+    updatedAt: now,
+  });
+  return {
+    success: true,
+    tripId,
+    soloConsentAt: now,
+    shareStatus: data.shareStatus === 'MATCHED' ? data.shareStatus : 'SOLO',
+    shareFareEstimateZar: shareFare,
+    privateFareEstimateZar: privateFare,
+  };
+}
+
+/** Standby backup — never shown as confirmed driver. */
+export async function setBackupDriverEligible(tripId: string, backupDriverUid: string) {
+  await assertApprovedOnlineDriver(backupDriverUid);
+  return db.runTransaction(async (tx) => {
+    const ref = db.collection('trips').doc(tripId);
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw new Error('NOT_FOUND: Trip not found.');
+    const data = snap.data()!;
+    if (!data.driverUid || data.driverUid === backupDriverUid) {
+      throw new Error('FAILED_PRECONDITION: Backup requires a different primary driver.');
+    }
+    if (data.assignmentStatus !== 'RESERVED' && data.assignmentStatus !== 'CONFIRMED') {
+      throw new Error('FAILED_PRECONDITION: Backup only applies to reserved schedule bookings.');
+    }
+    tx.update(ref, {
+      backupDriverUid,
+      backupStatus: 'STANDBY',
+      updatedAt: Date.now(),
+    });
+    return {
+      success: true,
+      tripId,
+      primaryDriverUid: data.driverUid,
+      backupDriverUid,
+      backupStatus: 'STANDBY',
+      passengerVisibleDriver: data.driverUid,
+    };
+  });
+}
+
+/** Promote standby backup to primary after primary cancelled (authoritative single assignment). */
+export async function promoteBackupDriver(tripId: string) {
+  return db.runTransaction(async (tx) => {
+    const ref = db.collection('trips').doc(tripId);
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw new Error('NOT_FOUND: Trip not found.');
+    const data = snap.data()!;
+    const backup = data.backupDriverUid;
+    if (!backup || data.backupStatus !== 'STANDBY') {
+      throw new Error('FAILED_PRECONDITION: No standby backup to promote.');
+    }
+    if (data.driverUid) {
+      throw new Error('FAILED_PRECONDITION: Primary still assigned — cancel/rematch first.');
+    }
+    const now = Date.now();
+    tx.update(ref, {
+      driverUid: backup,
+      assignmentStatus: 'RESERVED',
+      reservedAt: now,
+      backupStatus: 'PROMOTED',
+      backupDriverUid: FieldValue.delete(),
+      updatedAt: now,
+    });
+    return {
+      success: true,
+      tripId,
+      driverUid: backup,
+      assignmentStatus: 'RESERVED',
+      backupStatus: 'PROMOTED',
+    };
+  }).then(async (result) => {
+    const t = (await db.collection('trips').doc(tripId).get()).data();
+    if (t?.passengerUid) {
+      notifyTripAccepted(tripId, String(t.passengerUid)).catch(() => {});
+    }
+    return result;
+  });
 }
 
 export async function expireTripIfNeeded(tripId: string) {

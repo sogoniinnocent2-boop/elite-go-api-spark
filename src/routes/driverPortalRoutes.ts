@@ -38,6 +38,7 @@ import * as eliteSend from '../controllers/eliteSendController';
 import * as eliteRides from '../controllers/driverJourneyController';
 import * as bookingChat from '../controllers/bookingConversationController';
 import * as vehicleChange from '../controllers/vehicleChangeController';
+import { getDriverScheduleCentre } from '../controllers/tripController';
 import {
   createDriverJourneySchema,
   journeyStatusSchema,
@@ -66,6 +67,7 @@ router.put('/preferences', authenticate, asDriver, putPreferences);
 router.post('/heartbeat', authenticate, asDriver, postHeartbeat);
 router.get('/online-eligibility', authenticate, asDriver, getOnlineEligibility);
 router.get('/offers', authenticate, asDriver, getOffers);
+router.get('/schedule-centre', authenticate, asDriver, getDriverScheduleCentre);
 router.get('/earnings-dashboard', authenticate, asDriver, getEarnings);
 router.get('/referral', authenticate, asDriver, getReferral);
 router.post('/referral/attribute', authenticate, asDriver, postAttributeReferral);

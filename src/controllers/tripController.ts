@@ -10,15 +10,25 @@ import {
   completeTripTrusted,
   changeTripPickup,
   confirmCashTip,
+  consentShareSolo,
+  markPassengerReady,
   createTripRequest,
   expireTripIfNeeded,
   getTripReceipt,
   mapApiError,
   markDriverArrived,
+  promoteBackupDriver,
+  setBackupDriverEligible,
   submitTripTip,
   verifyPickupPinTrusted,
   waitingSnapshotFromTrip
 } from '../services/tripLifecycle';
+import {
+  adminScheduleOverview,
+  driverScheduleCentre,
+  passengerScheduleCentre,
+} from '../services/scheduleCentreService';
+import { listJourneyGuardAlerts, runJourneyGuardScan } from '../services/journeyGuardService';
 
 function hashToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken).digest('hex');
@@ -417,6 +427,87 @@ export async function acceptTrip(req: AuthenticatedRequest, res: Response): Prom
     }
     const result = await acceptTripRequest(tripId, req.uid!);
     res.status(200).json(result);
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+export async function consentSolo(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const tripId = String(req.params.tripId || '').trim();
+    const result = await consentShareSolo(tripId, req.uid!);
+    res.status(200).json(result);
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+export async function passengerReady(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const tripId = String(req.params.tripId || '').trim();
+    const result = await markPassengerReady(tripId, req.uid!);
+    res.status(200).json(result);
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+export async function setBackup(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const tripId = String(req.params.tripId || '').trim();
+    const backupDriverUid = String(req.body?.backupDriverUid || req.uid || '').trim();
+    const result = await setBackupDriverEligible(tripId, backupDriverUid);
+    res.status(200).json(result);
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+export async function promoteBackup(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const tripId = String(req.params.tripId || '').trim();
+    const result = await promoteBackupDriver(tripId);
+    res.status(200).json(result);
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+export async function getPassengerScheduleCentre(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    res.status(200).json(await passengerScheduleCentre(req.uid!));
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+export async function getDriverScheduleCentre(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    res.status(200).json(await driverScheduleCentre(req.uid!));
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+export async function getAdminScheduleCommand(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    res.status(200).json(await adminScheduleOverview());
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+export async function postJourneyGuardScan(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    res.status(200).json(await runJourneyGuardScan());
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+export async function getJourneyGuardAlerts(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    res.status(200).json({ alerts: await listJourneyGuardAlerts(50) });
   } catch (error: any) {
     mapApiError(error, res);
   }

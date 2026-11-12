@@ -43,6 +43,12 @@ import {
   adminBookings,
   runMaintenance,
 } from '../controllers/driverJourneyController';
+import {
+  getAdminScheduleCommand,
+  getJourneyGuardAlerts,
+  postJourneyGuardScan,
+  promoteBackup,
+} from '../controllers/tripController';
 
 const router = Router();
 
@@ -196,6 +202,31 @@ router.post(
   authenticate,
   requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER']),
   interveneTrip
+);
+
+router.get(
+  '/schedule-command',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SUPPORT_ADMIN', 'SUPPORT_AGENT']),
+  getAdminScheduleCommand
+);
+router.get(
+  '/journey-guard/alerts',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SUPPORT_ADMIN', 'SUPPORT_AGENT']),
+  getJourneyGuardAlerts
+);
+router.post(
+  '/journey-guard/scan',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SUPPORT_ADMIN']),
+  postJourneyGuardScan
+);
+router.post(
+  '/trips/:tripId/backup/promote',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']),
+  promoteBackup
 );
 
 export default router;

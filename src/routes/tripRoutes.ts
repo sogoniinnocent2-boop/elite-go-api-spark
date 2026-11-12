@@ -16,7 +16,10 @@ import {
   tipTrip,
   confirmTip,
   changePickup,
-  tripReceipt
+  tripReceipt,
+  consentSolo,
+  setBackup,
+  promoteBackup
 } from '../controllers/tripController';
 import { authenticate } from '../middleware/auth';
 import { requirePassenger, requireDriver } from '../middleware/roles';
@@ -86,6 +89,9 @@ router.post('/:tripId/decline', authenticate, sensitiveOperationLimiter, decline
 router.post('/:tripId/arrive', authenticate, sensitiveOperationLimiter, markArrived);
 router.post('/:tripId/complete', authenticate, sensitiveOperationLimiter, completeTrip);
 router.post('/:tripId/cancel', authenticate, sensitiveOperationLimiter, validateBody(cancelTripSchema), cancelTrip);
+router.post('/:tripId/share/consent-solo', authenticate, requirePassenger(), sensitiveOperationLimiter, consentSolo);
+router.post('/:tripId/backup', authenticate, requireDriver(), sensitiveOperationLimiter, setBackup);
+router.post('/:tripId/backup/promote', authenticate, sensitiveOperationLimiter, promoteBackup);
 router.post('/:tripId/expire', authenticate, expireTrip);
 
 router.post('/share', authenticate, sensitiveOperationLimiter, validateBody(generateTripShareSchema), generateTripShareToken);

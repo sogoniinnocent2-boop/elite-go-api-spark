@@ -7,7 +7,16 @@ import crypto from 'crypto';
 import { FieldValue } from 'firebase-admin/firestore';
 import { db, admin } from '../config/firebase';
 
-export const OFFER_OUTCOMES = ['OFFERED', 'ACCEPTED', 'DECLINED', 'EXPIRED', 'CANCELLED', 'MISSED'] as const;
+export const OFFER_OUTCOMES = [
+  'OFFERED',
+  'ACCEPTED',
+  'RESERVED',
+  'DECLINED',
+  'EXPIRED',
+  'CANCELLED',
+  'CANCELLED_REMATCH',
+  'MISSED',
+] as const;
 export type OfferOutcome = (typeof OFFER_OUTCOMES)[number];
 
 export const PERFORMANCE_WINDOW_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
