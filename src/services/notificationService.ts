@@ -310,6 +310,23 @@ export function tripRequestBody(rideCategory: string | null | undefined, distanc
   return `${subject} about ${Math.max(1, Math.round(distanceKm))} km away`;
 }
 
+/** Inflight fire-and-forget notification work — drain in Jest afterAll for clean exit. */
+const pendingNotificationWork = new Set<Promise<unknown>>();
+
+function trackNotificationWork<T>(work: Promise<T>): Promise<T> {
+  pendingNotificationWork.add(work);
+  void work.finally(() => pendingNotificationWork.delete(work));
+  return work;
+}
+
+/** Await outstanding notification side-effects (used by tests; safe in production). */
+export async function drainPendingNotifications(): Promise<void> {
+  // Loop in case a drained task schedules more work.
+  for (let i = 0; i < 10 && pendingNotificationWork.size > 0; i += 1) {
+    await Promise.allSettled([...pendingNotificationWork]);
+  }
+}
+
 export async function notifyTripRequested(
   tripId: string,
   passengerUid: string,
@@ -323,113 +340,117 @@ export async function notifyTripRequested(
   // Best effort, fire-and-forget. Only drivers who could actually accept are
   // notified, and the message never carries the pickup address.
   void pickupAddress;
-  try {
-    const { isCategoryEligible } = await import('./dispatchEligibility');
-    const { evaluateEliteDriverEligibility, loadDriverDiscs } = await import('./driverOnlineEligibility');
-    const driversSnap = await db
-      .collection('users')
-      .where('role', '==', 'DRIVER')
-      .where('isOnline', '==', true)
-      .where('verificationStatus', '==', 'APPROVED')
-      .get();
+  return trackNotificationWork(
+    (async () => {
+      try {
+        const { isCategoryEligible } = await import('./dispatchEligibility');
+        const { evaluateEliteDriverEligibility, loadDriverDiscs } = await import('./driverOnlineEligibility');
+        const driversSnap = await db
+          .collection('users')
+          .where('role', '==', 'DRIVER')
+          .where('isOnline', '==', true)
+          .where('verificationStatus', '==', 'APPROVED')
+          .get();
 
-    type DriverCandidate = { uid: string; distanceKm: number; data: FirebaseFirestore.DocumentData };
-    const allCandidates: DriverCandidate[] = driversSnap.docs.map((doc) => {
-      const data = doc.data() || {};
-      const loc = data.lastKnownLocation as
-        | { latitude?: number; longitude?: number }
-        | undefined;
-      const plat = Number(options?.pickupLatitude);
-      const plng = Number(options?.pickupLongitude);
-      const dlat = Number(loc?.latitude);
-      const dlng = Number(loc?.longitude);
-      let distanceKm = Number.POSITIVE_INFINITY;
-      if (
-        Number.isFinite(plat) &&
-        Number.isFinite(plng) &&
-        Number.isFinite(dlat) &&
-        Number.isFinite(dlng)
-      ) {
-        // Inline haversine — avoid circular import with driverPortalService.
-        const toRad = (deg: number) => (deg * Math.PI) / 180;
-        const R = 6371;
-        const dLat = toRad(dlat - plat);
-        const dLon = toRad(dlng - plng);
-        const a =
-          Math.sin(dLat / 2) ** 2 +
-          Math.cos(toRad(plat)) * Math.cos(toRad(dlat)) * Math.sin(dLon / 2) ** 2;
-        distanceKm = R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-      }
-      return { uid: doc.id, distanceKm, data };
-    });
+        type DriverCandidate = { uid: string; distanceKm: number; data: FirebaseFirestore.DocumentData };
+        const allCandidates: DriverCandidate[] = driversSnap.docs.map((doc) => {
+          const data = doc.data() || {};
+          const loc = data.lastKnownLocation as
+            | { latitude?: number; longitude?: number }
+            | undefined;
+          const plat = Number(options?.pickupLatitude);
+          const plng = Number(options?.pickupLongitude);
+          const dlat = Number(loc?.latitude);
+          const dlng = Number(loc?.longitude);
+          let distanceKm = Number.POSITIVE_INFINITY;
+          if (
+            Number.isFinite(plat) &&
+            Number.isFinite(plng) &&
+            Number.isFinite(dlat) &&
+            Number.isFinite(dlng)
+          ) {
+            // Inline haversine — avoid circular import with driverPortalService.
+            const toRad = (deg: number) => (deg * Math.PI) / 180;
+            const R = 6371;
+            const dLat = toRad(dlat - plat);
+            const dLon = toRad(dlng - plng);
+            const a =
+              Math.sin(dLat / 2) ** 2 +
+              Math.cos(toRad(plat)) * Math.cos(toRad(dlat)) * Math.sin(dLon / 2) ** 2;
+            distanceKm = R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+          }
+          return { uid: doc.id, distanceKm, data };
+        });
 
-    const pickupKnown =
-      Number.isFinite(Number(options?.pickupLatitude)) && Number.isFinite(Number(options?.pickupLongitude));
-    const nearby = allCandidates
-      .filter((c) => isCategoryEligible(c.data, options?.rideCategory))
-      .filter((c) => !pickupKnown || c.distanceKm <= TRIP_REQUEST_NOTIFY_RADIUS_KM)
-      .sort((a, b) => a.distanceKm - b.distanceKm);
+        const pickupKnown =
+          Number.isFinite(Number(options?.pickupLatitude)) && Number.isFinite(Number(options?.pickupLongitude));
+        const nearby = allCandidates
+          .filter((c) => isCategoryEligible(c.data, options?.rideCategory))
+          .filter((c) => !pickupKnown || c.distanceKm <= TRIP_REQUEST_NOTIFY_RADIUS_KM)
+          .sort((a, b) => a.distanceKm - b.distanceKm);
 
-    const nowMs = Date.now();
-    const candidates: DriverCandidate[] = [];
-    for (const c of nearby) {
-      if (candidates.length >= TRIP_REQUEST_NOTIFY_MAX_DRIVERS) break;
-      const discs = await loadDriverDiscs(c.uid);
-      if (evaluateEliteDriverEligibility(c.data, discs, nowMs).eligible) candidates.push(c);
-    }
-
-    const isFaster = (options?.rideCategory || '').toLowerCase() === 'faster';
-    const driverUids = candidates.map((c) => c.uid);
-    const bodyFor = (c: DriverCandidate) => tripRequestBody(options?.rideCategory, c.distanceKm);
-
-    if (isEmulatorMode()) {
-      console.log(
-        `[NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to ${driverUids.length} eligible nearby drivers`
-      );
-      // Still log one representative entry
-      const logId = crypto.createHash('sha256')
-        .update(`TRIP_REQUESTED-${tripId}-broadcast`)
-        .digest('hex')
-        .slice(0, 20);
-      await writeNotificationLog(logId, {
-        eventType: 'TRIP_REQUESTED',
-        tripId,
-        recipientUid: 'BROADCAST_DRIVERS',
-        recipientRole: 'DRIVER',
-        title: 'New Trip Request',
-        body: tripRequestBody(options?.rideCategory, candidates[0]?.distanceKm ?? Number.POSITIVE_INFINITY),
-        status: 'EMULATOR_SKIP',
-        fcmMessageIds: [],
-        failureReasons: ['FCM not available in emulator environment'],
-        tokenCount: driverUids.length,
-      });
-      return;
-    }
-
-    // Sequential for faster (closer first); parallel otherwise — same recipients either way.
-    const send = (c: DriverCandidate) =>
-      sendNotificationToUser(
-        c.uid,
-        'DRIVER',
-        {
-          title: '🚗 New Trip Request',
-          body: bodyFor(c),
-          data: { screen: 'DriverHome', tripId },
-        },
-        {
-          tripId,
-          eventType: 'TRIP_REQUESTED',
-          idempotencyKey: `TRIP_REQUESTED-${tripId}-${c.uid}`,
+        const nowMs = Date.now();
+        const candidates: DriverCandidate[] = [];
+        for (const c of nearby) {
+          if (candidates.length >= TRIP_REQUEST_NOTIFY_MAX_DRIVERS) break;
+          const discs = await loadDriverDiscs(c.uid);
+          if (evaluateEliteDriverEligibility(c.data, discs, nowMs).eligible) candidates.push(c);
         }
-      );
-    if (isFaster) {
-      for (const c of candidates) await send(c);
-    } else {
-      await Promise.all(candidates.map(send));
-    }
-  } catch (err: any) {
-    console.warn('[NotificationService] notifyTripRequested error:', err.message);
-  }
+
+        const isFaster = (options?.rideCategory || '').toLowerCase() === 'faster';
+        const driverUids = candidates.map((c) => c.uid);
+        const bodyFor = (c: DriverCandidate) => tripRequestBody(options?.rideCategory, c.distanceKm);
+
+        if (isEmulatorMode()) {
+          console.log(
+            `[NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to ${driverUids.length} eligible nearby drivers`
+          );
+          // Still log one representative entry
+          const logId = crypto.createHash('sha256')
+            .update(`TRIP_REQUESTED-${tripId}-broadcast`)
+            .digest('hex')
+            .slice(0, 20);
+          await writeNotificationLog(logId, {
+            eventType: 'TRIP_REQUESTED',
+            tripId,
+            recipientUid: 'BROADCAST_DRIVERS',
+            recipientRole: 'DRIVER',
+            title: 'New Trip Request',
+            body: tripRequestBody(options?.rideCategory, candidates[0]?.distanceKm ?? Number.POSITIVE_INFINITY),
+            status: 'EMULATOR_SKIP',
+            fcmMessageIds: [],
+            failureReasons: ['FCM not available in emulator environment'],
+            tokenCount: driverUids.length,
+          });
+          return;
+        }
+
+        // Sequential for faster (closer first); parallel otherwise — same recipients either way.
+        const send = (c: DriverCandidate) =>
+          sendNotificationToUser(
+            c.uid,
+            'DRIVER',
+            {
+              title: '🚗 New Trip Request',
+              body: bodyFor(c),
+              data: { screen: 'DriverHome', tripId },
+            },
+            {
+              tripId,
+              eventType: 'TRIP_REQUESTED',
+              idempotencyKey: `TRIP_REQUESTED-${tripId}-${c.uid}`,
+            }
+          );
+        if (isFaster) {
+          for (const c of candidates) await send(c);
+        } else {
+          await Promise.all(candidates.map(send));
+        }
+      } catch (err: any) {
+        console.warn('[NotificationService] notifyTripRequested error:', err.message);
+      }
+    })()
+  );
 }
 
 export async function notifyTripAccepted(

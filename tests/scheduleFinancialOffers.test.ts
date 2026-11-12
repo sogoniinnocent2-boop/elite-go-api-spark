@@ -3,6 +3,7 @@
  */
 import { db } from '../src/config/firebase';
 import { getMatchedOffers } from '../src/services/driverPortalService';
+import { drainPendingNotifications } from '../src/services/notificationService';
 import { driverScheduleCentre, passengerScheduleCentre } from '../src/services/scheduleCentreService';
 import { seedCompliantEliteDriver } from './fixtures/eliteDriver';
 
@@ -15,7 +16,7 @@ describe('Schedule financial offer fields', () => {
   const tripId = `${PREFIX}-std`;
 
   afterAll(async () => {
-    await new Promise((r) => setTimeout(r, 1500));
+    await drainPendingNotifications();
   });
 
   beforeAll(async () => {

@@ -11,6 +11,7 @@ import {
   markDriverArrived,
   SCHEDULE_LIVE_DISPATCH_LEAD_MS,
 } from '../src/services/tripLifecycle';
+import { drainPendingNotifications } from '../src/services/notificationService';
 import { db } from '../src/config/firebase';
 import { seedCompliantEliteDriver } from './fixtures/eliteDriver';
 
@@ -33,8 +34,7 @@ describe('Schedule reservation lifecycle', () => {
   const driver3 = `${PREFIX}-d3`;
 
   afterAll(async () => {
-    // Let deferred EMULATOR_SKIP notification promises settle so Jest can exit cleanly.
-    await new Promise((r) => setTimeout(r, 1500));
+    await drainPendingNotifications();
   });
 
   beforeAll(async () => {
