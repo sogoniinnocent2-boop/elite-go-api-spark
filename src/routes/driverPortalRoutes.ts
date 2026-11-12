@@ -114,6 +114,10 @@ router.post('/elite-courier/:id/verify-delivery', authenticate, asDriver, eliteS
 router.post('/elite-courier/:id/complete', authenticate, asDriver, eliteSend.completeEliteSend);
 router.post('/elite-courier/:id/fail', authenticate, asDriver, eliteSend.failEliteSend);
 router.post('/elite-courier/:id/returned', authenticate, asDriver, eliteSend.returnedEliteSend);
+router.post('/elite-courier/:id/condition', authenticate, asDriver, eliteSend.recordConditionEliteSend);
+router.post('/elite-courier/:id/evidence', authenticate, asDriver, eliteSend.attachEvidenceAsDriver);
+router.post('/elite-send/:id/condition', authenticate, asDriver, eliteSend.recordConditionEliteSend);
+router.post('/elite-send/:id/evidence', authenticate, asDriver, eliteSend.attachEvidenceAsDriver);
 
 // Elite Rides â€” driver-published journeys
 router.post(

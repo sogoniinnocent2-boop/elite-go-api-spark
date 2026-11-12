@@ -44,6 +44,7 @@ export async function createEliteSend(req: AuthenticatedRequest, res: Response) 
       },
       prohibitedItemsAccepted: req.body.prohibitedItemsAccepted === true,
       idempotencyKey: req.body.idempotencyKey,
+      paymentMethod: req.body.paymentMethod,
     });
     res.status(201).json(result);
   } catch (e: any) {
@@ -187,12 +188,92 @@ export async function completeEliteSend(req: AuthenticatedRequest, res: Response
 
 export async function failEliteSend(req: AuthenticatedRequest, res: Response) {
   try {
-    res
-      .status(200)
-      .json(await svc.failDelivery(req.params.id, req.uid!, String(req.body?.reason || '')));
+    res.status(200).json(
+      await svc.failDelivery(
+        req.params.id,
+        req.uid!,
+        String(req.body?.reason || ''),
+        req.body?.failCode || req.body?.code
+      )
+    );
   } catch (e: any) {
     mapError(e, res);
   }
+}
+
+export async function requestRedeliveryEliteSend(req: AuthenticatedRequest, res: Response) {
+  try {
+    res.status(200).json(await svc.requestRedelivery(req.params.id, req.uid!));
+  } catch (e: any) {
+    mapError(e, res);
+  }
+}
+
+export async function requestRefundEliteSend(req: AuthenticatedRequest, res: Response) {
+  try {
+    res
+      .status(200)
+      .json(await svc.requestCourierRefund(req.params.id, req.uid!, req.body?.reason));
+  } catch (e: any) {
+    mapError(e, res);
+  }
+}
+
+export async function confirmRefundEliteSend(req: AuthenticatedRequest, res: Response) {
+  try {
+    res
+      .status(200)
+      .json(await svc.confirmCourierRefund(req.params.id, req.uid!, req.body?.reason));
+  } catch (e: any) {
+    mapError(e, res);
+  }
+}
+
+export async function recordConditionEliteSend(req: AuthenticatedRequest, res: Response) {
+  try {
+    const phase = String(req.body?.phase || '').toUpperCase() === 'DELIVERY' ? 'DELIVERY' : 'COLLECTION';
+    res.status(200).json(
+      await svc.recordParcelCondition(req.params.id, req.uid!, phase, {
+        condition: String(req.body?.condition || ''),
+        note: req.body?.note,
+        photoStoragePath: req.body?.photoStoragePath,
+        damageReported: req.body?.damageReported === true,
+      })
+    );
+  } catch (e: any) {
+    mapError(e, res);
+  }
+}
+
+export async function attachEvidenceEliteSend(req: AuthenticatedRequest, res: Response) {
+  try {
+    const role = String(req.body?.asDriver || req.query.asDriver) === 'true' ? 'DRIVER' : 'PASSENGER';
+    // Prefer explicit role from route context when present.
+    const actorRole =
+      (req as any).courierActorRole === 'DRIVER' || (req as any).courierActorRole === 'PASSENGER'
+        ? (req as any).courierActorRole
+        : role;
+    res.status(200).json(
+      await svc.attachCourierEvidence(req.params.id, req.uid!, actorRole, {
+        type: String(req.body?.type || 'OTHER'),
+        storagePath: String(req.body?.storagePath || ''),
+        mimeType: req.body?.mimeType,
+        byteSize: req.body?.byteSize != null ? Number(req.body.byteSize) : undefined,
+      })
+    );
+  } catch (e: any) {
+    mapError(e, res);
+  }
+}
+
+export async function attachEvidenceAsPassenger(req: AuthenticatedRequest, res: Response) {
+  (req as any).courierActorRole = 'PASSENGER';
+  return attachEvidenceEliteSend(req, res);
+}
+
+export async function attachEvidenceAsDriver(req: AuthenticatedRequest, res: Response) {
+  (req as any).courierActorRole = 'DRIVER';
+  return attachEvidenceEliteSend(req, res);
 }
 
 export async function returnedEliteSend(req: AuthenticatedRequest, res: Response) {
@@ -203,13 +284,28 @@ export async function returnedEliteSend(req: AuthenticatedRequest, res: Response
   }
 }
 
+function parseAdminServiceLine(
+  raw: unknown,
+  defaultLine: 'ELITE_COURIER' | 'ELITE_SEND' | 'ALL'
+): 'ELITE_COURIER' | 'ELITE_SEND' | 'ALL' {
+  const v = String(raw || '').toUpperCase();
+  if (v === 'ALL' || v === 'ELITE_SEND' || v === 'ELITE_COURIER') return v;
+  return defaultLine;
+}
+
 export async function adminListEliteSend(req: AuthenticatedRequest, res: Response) {
   try {
+    const path = String((req as any).originalUrl || req.baseUrl || '');
+    const courierRoute = path.includes('elite-courier');
     res.status(200).json(
       await svc.adminListEliteSend({
         status: typeof req.query.status === 'string' ? req.query.status : undefined,
         bookingReference:
           typeof req.query.bookingReference === 'string' ? req.query.bookingReference : undefined,
+        serviceLine: parseAdminServiceLine(
+          req.query.serviceLine,
+          courierRoute ? 'ELITE_COURIER' : 'ALL'
+        ),
         limit: req.query.limit ? Number(req.query.limit) : 50,
       })
     );
@@ -220,7 +316,16 @@ export async function adminListEliteSend(req: AuthenticatedRequest, res: Respons
 
 export async function adminEliteSendOverview(req: AuthenticatedRequest, res: Response) {
   try {
-    res.status(200).json(await svc.adminEliteSendOverview());
+    const path = String((req as any).originalUrl || req.baseUrl || '');
+    const courierRoute = path.includes('elite-courier');
+    res.status(200).json(
+      await svc.adminEliteSendOverview({
+        serviceLine: parseAdminServiceLine(
+          req.query.serviceLine,
+          courierRoute ? 'ELITE_COURIER' : 'ALL'
+        ),
+      })
+    );
   } catch (e: any) {
     mapError(e, res);
   }

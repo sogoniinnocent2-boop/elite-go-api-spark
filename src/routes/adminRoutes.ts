@@ -37,6 +37,7 @@ import {
 import {
   adminEliteSendOverview,
   adminListEliteSend,
+  confirmRefundEliteSend,
 } from '../controllers/eliteSendController';
 import {
   adminJourneys,
@@ -124,6 +125,13 @@ router.get(
   authenticate,
   requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SUPPORT_ADMIN', 'SUPPORT_AGENT']),
   adminListEliteSend
+);
+/** Founder/ops financial confirm only — staff list access does not imply refund confirm. */
+router.post(
+  '/elite-courier/:id/refund/confirm',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']),
+  confirmRefundEliteSend
 );
 router.get(
   '/elite-rides/journeys',

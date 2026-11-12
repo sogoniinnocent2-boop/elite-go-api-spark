@@ -6,6 +6,32 @@ import crypto from 'crypto';
 import { db } from '../config/firebase';
 import { assertActivePassenger } from '../middleware/roles';
 import { assessCourierBatch, toCourierStop } from './courierBatch';
+import {
+  assertCourierEvidencePath,
+  captureOnDeliverPatch,
+  courierFinancials,
+  financialAuditSnapshot,
+  newSandboxAuthId,
+  parseFailCode,
+  resolveCourierCommissionRatePercent,
+  sandboxRefundPatch,
+  validatePhotoRefsForCourier,
+  voidAuthorisedPaymentPatch,
+  type CourierFailCode,
+  type CourierPaymentStatus,
+  type CourierPayoutStatus,
+  type CourierRefundStatus,
+  COURIER_FAIL_CODES,
+} from './courierPayments';
+
+export {
+  COURIER_FAIL_CODES,
+  resolveCourierCommissionRatePercent,
+  type CourierFailCode,
+  type CourierPaymentStatus,
+  type CourierPayoutStatus,
+  type CourierRefundStatus,
+};
 
 export const ELITE_SEND_STATUSES = [
   'REQUESTED',
@@ -51,7 +77,7 @@ const ACTIVE_DELIVERY_STATUSES: EliteSendStatus[] = [
 const TRANSITIONS: Record<EliteSendStatus, EliteSendStatus[]> = {
   REQUESTED: ['SEARCHING_FOR_DRIVER', 'CANCELLED'],
   SEARCHING_FOR_DRIVER: ['DRIVER_ASSIGNED', 'CANCELLED'],
-  DRIVER_ASSIGNED: ['DRIVER_ARRIVING', 'COLLECTED', 'CANCELLED'],
+  DRIVER_ASSIGNED: ['DRIVER_ARRIVING', 'COLLECTED', 'CANCELLED', 'DELIVERY_FAILED'],
   DRIVER_ARRIVING: ['COLLECTED', 'CANCELLED', 'DELIVERY_FAILED'],
   COLLECTED: ['IN_TRANSIT', 'RETURN_REQUESTED', 'DELIVERY_FAILED'],
   IN_TRANSIT: ['ARRIVED_AT_DESTINATION', 'DELIVERY_FAILED', 'RETURN_REQUESTED'],
@@ -73,6 +99,13 @@ export const ELITE_SEND_CONFIG = {
   fragileSurchargeZar: 15,
   largeSurchargeZar: 25,
   offerTtlMs: 15 * 60 * 1000,
+  /**
+   * Default commission when env unset. Prefer `COURIER_COMMISSION_RATE_PERCENT`.
+   * Rate is locked onto each Courier booking at create — not recomputed from live env on capture.
+   */
+  get courierCommissionRatePercent() {
+    return resolveCourierCommissionRatePercent();
+  },
 };
 
 function hashPin(pin: string): string {
@@ -179,12 +212,53 @@ function publicDelivery(id: string, data: FirebaseFirestore.DocumentData, opts?:
     delivery: data.delivery,
     distanceKm: data.distanceKm,
     estimatedFareZar: data.estimatedFareZar,
+    lockedFareZar: data.lockedFareZar ?? null,
+    fareLockedAt: data.fareLockedAt ?? null,
+    // Explicit false = locked Courier fare; missing/true = estimate (Elite Send / legacy).
     fareIsEstimate: data.fareIsEstimate !== false,
+    fareBreakdown: data.fareBreakdown || null,
     surcharges: data.surcharges || [],
+    paymentMethod: data.paymentMethod ?? null,
+    paymentProvider: data.paymentProvider ?? null,
+    paymentStatus: data.paymentStatus ?? null,
+    paymentSandbox: data.paymentSandbox === true,
+    paymentSandboxNote: data.paymentSandboxNote ?? null,
+    sandboxPaymentId: data.sandboxPaymentId ?? null,
+    sandboxCaptureId: data.sandboxCaptureId ?? null,
+    sandboxRefundId: data.sandboxRefundId ?? null,
+    commissionRatePercent: data.commissionRatePercent ?? null,
+    // Only expose settled figures — do not invent driver net for passengers before complete.
+    commissionAmountZar: data.commissionAmountZar ?? null,
+    driverNetZar: data.driverNetZar ?? null,
+    driverEarningsZar: data.driverEarningsZar ?? null,
+    driverPayableBalanceZar: data.driverPayableBalanceZar ?? null,
+    payoutStatus: data.payoutStatus ?? null,
+    payoutCompletedAt: data.payoutCompletedAt ?? null,
+    refundStatus: data.refundStatus ?? null,
+    refundEligibilityNote: data.refundEligibilityNote ?? null,
+    passengerPriceZar: data.lockedFareZar ?? data.estimatedFareZar ?? null,
+    financialAudit: financialAuditSnapshot({
+      passengerPriceZar: Number(data.lockedFareZar ?? data.estimatedFareZar ?? 0),
+      commissionAmountZar: data.commissionAmountZar ?? null,
+      driverNetZar: data.driverNetZar ?? null,
+      paymentStatus: data.paymentStatus ?? null,
+      payoutStatus: data.payoutStatus ?? null,
+      refundStatus: data.refundStatus ?? null,
+      sandboxPaymentId: data.sandboxPaymentId ?? null,
+      sandboxCaptureId: data.sandboxCaptureId ?? null,
+      sandboxRefundId: data.sandboxRefundId ?? null,
+    }),
+    receipt: data.receipt ?? null,
+    collectionCondition: data.collectionCondition ?? null,
+    deliveryCondition: data.deliveryCondition ?? null,
+    custodyEvidence: data.custodyEvidence ?? [],
     createdAt: data.createdAt,
     updatedAt: data.updatedAt,
     events: data.events || [],
     failureReason: data.failureReason ?? null,
+    failureCode: data.failureCode ?? null,
+    cancelReason: data.cancelReason ?? null,
+    cancelStage: data.cancelStage ?? null,
   };
   if (opts?.includePins) {
     out.collectionPin = data.collectionPinPlain ?? null;
@@ -238,12 +312,29 @@ export interface CreateEliteSendInput {
   };
   prohibitedItemsAccepted: boolean;
   idempotencyKey?: string;
+  /** Courier is CARD only. Elite Send may omit (legacy sandbox unpaid). */
+  paymentMethod?: string;
 }
 
 export async function createEliteSend(input: CreateEliteSendInput) {
   await assertActivePassenger(input.passengerUid);
   assertParcelAllowed(input.parcel.description || '', input.prohibitedItemsAccepted);
   const serviceLine = resolveServiceLine(input.serviceLine);
+  const rawPay = String(input.paymentMethod || '').trim().toUpperCase();
+  if (serviceLine === 'ELITE_COURIER') {
+    if (rawPay === 'CASH' || rawPay === 'PAYSHAP') {
+      throw Object.assign(
+        new Error('INVALID_ARGUMENT: Elite Courier accepts CARD only (sandbox until a live gateway is approved).'),
+        { status: 400, code: 'COURIER_CARD_ONLY' }
+      );
+    }
+    if (rawPay && rawPay !== 'CARD') {
+      throw Object.assign(
+        new Error('INVALID_ARGUMENT: Elite Courier paymentMethod must be CARD.'),
+        { status: 400, code: 'COURIER_CARD_ONLY' }
+      );
+    }
+  }
 
   if (!PARCEL_CATEGORIES.includes(input.parcel.category)) {
     throw Object.assign(new Error('INVALID_ARGUMENT: Invalid parcel category.'), { status: 400 });
@@ -285,6 +376,27 @@ export async function createEliteSend(input: CreateEliteSendInput) {
     category: input.parcel.category,
     fragile: input.parcel.fragile === true,
   });
+  const basePortion =
+    Math.round((ELITE_SEND_CONFIG.baseFareZar + distanceKm * ELITE_SEND_CONFIG.perKmZar) * 100) / 100;
+  const fareBreakdown = {
+    currency: 'ZAR',
+    baseAndDistanceZar: basePortion,
+    perKmZar: ELITE_SEND_CONFIG.perKmZar,
+    distanceKm,
+    surcharges: fare.surcharges,
+    totalZar: fare.fareZar,
+  };
+  const isCourier = serviceLine === 'ELITE_COURIER';
+  const lockedRate = resolveCourierCommissionRatePercent();
+  const fin = courierFinancials(fare.fareZar, lockedRate);
+  const photoRefs = isCourier
+    ? validatePhotoRefsForCourier(
+        Array.isArray(input.parcel.photoRefs) ? input.parcel.photoRefs.map(String) : []
+      )
+    : Array.isArray(input.parcel.photoRefs)
+      ? input.parcel.photoRefs.map((p) => String(p).slice(0, 400)).slice(0, 5)
+      : [];
+  const sandboxPaymentId = isCourier ? newSandboxAuthId() : null;
 
   const collectionPin = generatePin();
   const deliveryPin = generatePin();
@@ -329,17 +441,43 @@ export async function createEliteSend(input: CreateEliteSendInput) {
       fragile: input.parcel.fragile === true,
       specialInstructions: String(input.parcel.specialInstructions || '').slice(0, 400),
       dimensionsNote: String(input.parcel.dimensionsNote || '').slice(0, 120),
-      photoRefs: Array.isArray(input.parcel.photoRefs)
-        ? input.parcel.photoRefs.map((p) => String(p).slice(0, 400)).slice(0, 5)
-        : [],
+      photoRefs,
       photoNote:
         'Photographs are passenger-provided packaging evidence only — contents are not AI-verified.',
     },
     distanceKm,
     estimatedFareZar: fare.fareZar,
-    fareIsEstimate: true,
+    fareBreakdown,
+    // Courier: lock fare at sandbox card authorisation. Send: legacy unpaid estimate.
+    lockedFareZar: isCourier ? fare.fareZar : null,
+    fareLockedAt: isCourier ? now : null,
+    fareIsEstimate: !isCourier,
     surcharges: fare.surcharges,
-    paymentStatus: 'SANDBOX_UNPAID',
+    paymentMethod: isCourier ? 'CARD' : rawPay || null,
+    paymentProvider: isCourier ? 'SANDBOX_CARD' : null,
+    paymentStatus: (isCourier ? 'SANDBOX_AUTHORIZED' : 'SANDBOX_UNPAID') as CourierPaymentStatus,
+    paymentSandbox: true,
+    paymentSandboxNote: isCourier
+      ? 'TEST/SANDBOX card authorisation only — not a real charge. Capture happens on successful delivery in pilot.'
+      : 'Sandbox unpaid placeholder — Elite Send payment rails not claimed live.',
+    sandboxPaymentId,
+    sandboxCaptureId: null as string | null,
+    sandboxRefundId: null as string | null,
+    authorisedAt: isCourier ? now : null,
+    // Commission rate locked at booking — capture uses this, not live env.
+    commissionRatePercent: isCourier ? lockedRate : fin.commissionRatePercent,
+    commissionAmountZar: null as number | null,
+    driverNetZar: null as number | null,
+    driverEarningsZar: null as number | null,
+    driverPayableBalanceZar: null as number | null,
+    payoutStatus: isCourier ? ('SANDBOX_PENDING_DELIVERY' as CourierPayoutStatus) : null,
+    payoutCompletedAt: null as number | null,
+    refundStatus: isCourier ? ('NONE' as CourierRefundStatus) : null,
+    refundEligibilityNote: null as string | null,
+    receipt: null as Record<string, unknown> | null,
+    collectionCondition: null as Record<string, unknown> | null,
+    deliveryCondition: null as Record<string, unknown> | null,
+    custodyEvidence: [] as Array<Record<string, unknown>>,
     collectionPinHash: hashPin(collectionPin),
     deliveryPinHash: hashPin(deliveryPin),
     trackingTokenHash: crypto.createHash('sha256').update(trackingToken).digest('hex'),
@@ -437,19 +575,40 @@ export async function cancelEliteSend(deliveryId: string, passengerUid: string, 
       throw Object.assign(new Error('PERMISSION_DENIED'), { status: 403 });
     }
     const status = data.status as EliteSendStatus;
-    if (!TRANSITIONS[status]?.includes('CANCELLED') && status !== 'REQUESTED' && status !== 'SEARCHING_FOR_DRIVER') {
-      if (!['REQUESTED', 'SEARCHING_FOR_DRIVER', 'DRIVER_ASSIGNED'].includes(status)) {
-        throw Object.assign(new Error('FAILED_PRECONDITION: Cannot cancel at this stage.'), { status: 409 });
-      }
+    // After collection, use return-to-sender — do not silent-cancel in-transit parcels.
+    if (['COLLECTED', 'IN_TRANSIT', 'ARRIVED_AT_DESTINATION', 'DELIVERED', 'RETURNED'].includes(status)) {
+      throw Object.assign(
+        new Error(
+          'FAILED_PRECONDITION: Cannot cancel after collection. Request return-to-sender or report an incident.'
+        ),
+        { status: 409, code: 'CANCEL_AFTER_COLLECTION' }
+      );
+    }
+    if (!['REQUESTED', 'SEARCHING_FOR_DRIVER', 'DRIVER_ASSIGNED', 'DRIVER_ARRIVING'].includes(status)) {
+      throw Object.assign(new Error('FAILED_PRECONDITION: Cannot cancel at this stage.'), { status: 409 });
     }
     const events = appendEvent(data.events || [], 'CANCELLED', passengerUid, reason);
+    const line = resolveServiceLine(data.serviceLine);
+    const pay = String(data.paymentStatus || '');
+    const paymentPatch =
+      line === 'ELITE_COURIER' && pay === 'SANDBOX_AUTHORIZED'
+        ? voidAuthorisedPaymentPatch(reason || 'PASSENGER_CANCELLED')
+        : line === 'ELITE_COURIER' && pay === 'SANDBOX_CAPTURED'
+          ? {
+              refundStatus: 'ELIGIBLE' as CourierRefundStatus,
+              refundEligibilityNote:
+                'Captured before cancel path — refund requires server confirmCourierRefund; UI success is not enough.',
+            }
+          : {};
     tx.update(ref, {
       status: 'CANCELLED',
       updatedAt: Date.now(),
       events,
       cancelReason: String(reason || '').slice(0, 300),
+      cancelStage: status,
       collectionPinPlain: null,
       deliveryPinPlain: null,
+      ...paymentPatch,
     });
   });
   return getEliteSendForActor(deliveryId, passengerUid, 'PASSENGER');
@@ -523,6 +682,12 @@ export async function listEliteSendOffers(driverUid: string) {
       const t = d.data();
       const line = resolveServiceLine(t.serviceLine);
       const batch = assessCourierBatch(activeStops, toCourierStop(t));
+      const passengerFareZar = Number(t.lockedFareZar ?? t.estimatedFareZar ?? 0);
+      const rate =
+        typeof t.commissionRatePercent === 'number'
+          ? t.commissionRatePercent
+          : resolveCourierCommissionRatePercent();
+      const net = courierFinancials(passengerFareZar, rate);
       return {
         deliveryId: d.id,
         bookingReference: t.bookingReference,
@@ -538,7 +703,13 @@ export async function listEliteSendOffers(driverUid: string) {
           ? t.parcel.photoRefs.filter((p: unknown) => typeof p === 'string' && p.startsWith('https://')).slice(0, 5)
           : [],
         distanceKm: t.distanceKm,
-        estimatedEarningsZar: t.estimatedFareZar,
+        passengerFareZar,
+        /** Estimated courier net after platform commission — not the customer price. */
+        estimatedEarningsZar: net.driverNetZar,
+        estimatedCommissionZar: net.commissionAmountZar,
+        paymentMethod: t.paymentMethod ?? null,
+        paymentStatus: t.paymentStatus ?? null,
+        paymentSandbox: t.paymentSandbox === true,
         offerExpiresAt: t.offerExpiresAt,
         createdAt: t.createdAt,
         batchCompatible: batch.compatible,
@@ -793,51 +964,185 @@ export async function completeDelivery(
   driverUid: string,
   proof?: { photoStoragePath?: string; note?: string; latitude?: number; longitude?: number }
 ) {
-  const snap = await db.collection('elite_send_deliveries').doc(deliveryId).get();
-  if (!snap.exists) throw Object.assign(new Error('NOT_FOUND'), { status: 404 });
-  const data = snap.data()!;
-  if (!data.deliveryVerifiedAt) {
-    throw Object.assign(new Error('FAILED_PRECONDITION: Verify delivery PIN before completing.'), {
-      status: 409,
+  const ref = db.collection('elite_send_deliveries').doc(deliveryId);
+  let alreadyDone = false;
+  let notifyLine: ServiceLine = 'ELITE_COURIER';
+  let passengerUid = '';
+  let bookingReference = '';
+
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw Object.assign(new Error('NOT_FOUND'), { status: 404 });
+    const data = snap.data()!;
+    if (data.driverUid !== driverUid) {
+      throw Object.assign(new Error('PERMISSION_DENIED'), { status: 403 });
+    }
+    const line = resolveServiceLine(data.serviceLine);
+    notifyLine = line;
+    passengerUid = String(data.passengerUid || '');
+    bookingReference = String(data.bookingReference || '');
+
+    // Idempotent complete: already delivered + captured → return without second capture.
+    if (data.status === 'DELIVERED') {
+      if (line === 'ELITE_COURIER' && data.paymentStatus === 'SANDBOX_CAPTURED' && data.sandboxCaptureId) {
+        alreadyDone = true;
+        return;
+      }
+      alreadyDone = true;
+      return;
+    }
+
+    if (!data.deliveryVerifiedAt) {
+      throw Object.assign(new Error('FAILED_PRECONDITION: Verify delivery PIN before completing.'), {
+        status: 409,
+      });
+    }
+    const from = data.status as EliteSendStatus;
+    if (!TRANSITIONS[from]?.includes('DELIVERED')) {
+      throw Object.assign(new Error(`FAILED_PRECONDITION: Cannot transition ${from} → DELIVERED.`), {
+        status: 409,
+      });
+    }
+
+    if (line === 'ELITE_COURIER' && data.paymentStatus === 'SANDBOX_CAPTURED' && data.sandboxCaptureId) {
+      throw Object.assign(
+        new Error('FAILED_PRECONDITION: Payment already captured — refusing duplicate capture.'),
+        { status: 409, code: 'DUPLICATE_CAPTURE' }
+      );
+    }
+    if (line === 'ELITE_COURIER' && data.paymentStatus !== 'SANDBOX_AUTHORIZED') {
+      throw Object.assign(
+        new Error(
+          `FAILED_PRECONDITION: Cannot capture from paymentStatus=${data.paymentStatus || 'missing'}.`
+        ),
+        { status: 409, code: 'CAPTURE_INVALID_STATE' }
+      );
+    }
+
+    let proofPath: string | null = null;
+    if (proof?.photoStoragePath) {
+      proofPath = assertCourierEvidencePath(String(proof.photoStoragePath), driverUid, deliveryId);
+    }
+    const proofOfDelivery = {
+      confirmedAt: Date.now(),
+      note: String(proof?.note || '').slice(0, 400),
+      photoStoragePath: proofPath,
+      latitude: typeof proof?.latitude === 'number' ? proof.latitude : null,
+      longitude: typeof proof?.longitude === 'number' ? proof.longitude : null,
+    };
+
+    const fareZar = Number(data.lockedFareZar ?? data.estimatedFareZar ?? 0);
+    const rate =
+      typeof data.commissionRatePercent === 'number'
+        ? data.commissionRatePercent
+        : resolveCourierCommissionRatePercent();
+    const paymentPatch = line === 'ELITE_COURIER' ? captureOnDeliverPatch(fareZar, rate) : {};
+    const fin = courierFinancials(fareZar, rate);
+    const receipt =
+      line === 'ELITE_COURIER'
+        ? {
+            bookingReference: data.bookingReference,
+            currency: 'ZAR',
+            passengerPriceZar: fareZar,
+            paymentMethod: 'CARD',
+            paymentStatus: 'SANDBOX_CAPTURED',
+            sandboxPaymentId: data.sandboxPaymentId,
+            sandboxCaptureId: (paymentPatch as any).sandboxCaptureId,
+            commissionAmountZar: fin.commissionAmountZar,
+            driverNetZar: fin.driverNetZar,
+            issuedAt: Date.now(),
+            note: 'TEST/SANDBOX receipt — not a live card statement.',
+          }
+        : null;
+
+    const events = appendEvent(data.events || [], 'DELIVERED', driverUid);
+    tx.update(ref, {
+      status: 'DELIVERED',
+      updatedAt: Date.now(),
+      events,
+      proofOfDelivery,
+      receipt,
+      ...paymentPatch,
     });
+  });
+
+  if (!alreadyDone) {
+    const isSend = String(notifyLine) === 'ELITE_SEND';
+    await pushNotification(
+      passengerUid,
+      isSend ? 'Elite Send delivered' : 'Elite Courier delivered',
+      `${bookingReference} was delivered.`,
+      isSend ? 'ELITE_SEND_DELIVERED' : 'ELITE_COURIER_DELIVERED',
+      { deliveryId, serviceLine: notifyLine }
+    );
   }
-  const proofOfDelivery = {
-    confirmedAt: Date.now(),
-    note: String(proof?.note || '').slice(0, 400),
-    photoStoragePath: proof?.photoStoragePath
-      ? String(proof.photoStoragePath).slice(0, 400)
-      : null,
-    latitude: typeof proof?.latitude === 'number' ? proof.latitude : null,
-    longitude: typeof proof?.longitude === 'number' ? proof.longitude : null,
-  };
-  const result = await transition(deliveryId, driverUid, 'DELIVERED', { proofOfDelivery });
-  await pushNotification(
-    data.passengerUid,
-    'Elite Courier delivered',
-    `${data.bookingReference} was delivered.`,
-    'ELITE_SEND_DELIVERED',
-    { deliveryId }
-  );
-  return result;
+  return getEliteSendForActor(deliveryId, driverUid, 'DRIVER');
 }
 
-export async function failDelivery(deliveryId: string, driverUid: string, reason: string) {
+export async function failDelivery(
+  deliveryId: string,
+  driverUid: string,
+  reason: string,
+  failCode?: string
+) {
   if (!reason || reason.trim().length < 3) {
     throw Object.assign(new Error('INVALID_ARGUMENT: Failure reason required.'), { status: 400 });
   }
-  const result = await transition(deliveryId, driverUid, 'DELIVERY_FAILED', {
-    failureReason: reason.trim().slice(0, 400),
+  const code = parseFailCode(failCode || reason);
+  const ref = db.collection('elite_send_deliveries').doc(deliveryId);
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw Object.assign(new Error('NOT_FOUND'), { status: 404 });
+    const data = snap.data()!;
+    if (data.driverUid !== driverUid) {
+      throw Object.assign(new Error('PERMISSION_DENIED'), { status: 403 });
+    }
+    if (data.status === 'DELIVERED') {
+      throw Object.assign(
+        new Error('FAILED_PRECONDITION: Delivered parcels cannot become failed.'),
+        { status: 409, code: 'ALREADY_DELIVERED' }
+      );
+    }
+    const from = data.status as EliteSendStatus;
+    if (!TRANSITIONS[from]?.includes('DELIVERY_FAILED')) {
+      throw Object.assign(new Error(`FAILED_PRECONDITION: Cannot transition ${from} → DELIVERY_FAILED.`), {
+        status: 409,
+      });
+    }
+    const line = resolveServiceLine(data.serviceLine);
+    const pay = String(data.paymentStatus || '');
+    let paymentPatch: Record<string, unknown> = {};
+    if (line === 'ELITE_COURIER') {
+      if (pay === 'SANDBOX_AUTHORIZED') {
+        paymentPatch = voidAuthorisedPaymentPatch(`FAIL:${code}`);
+      } else if (pay === 'SANDBOX_CAPTURED') {
+        paymentPatch = {
+          refundStatus: 'ELIGIBLE' as CourierRefundStatus,
+          refundEligibilityNote:
+            'Failed after capture — refund requires confirmCourierRefund. Do not treat UI as refunded.',
+        };
+      }
+    }
+    const events = appendEvent(data.events || [], 'DELIVERY_FAILED', driverUid, `${code}: ${reason}`);
+    tx.update(ref, {
+      status: 'DELIVERY_FAILED',
+      updatedAt: Date.now(),
+      events,
+      failureReason: reason.trim().slice(0, 400),
+      failureCode: code,
+      ...paymentPatch,
+    });
   });
   const snap = await db.collection('elite_send_deliveries').doc(deliveryId).get();
   const data = snap.data()!;
   await pushNotification(
     data.passengerUid,
     'Elite Courier delivery failed',
-    `${data.bookingReference}: ${reason.trim().slice(0, 120)}. You can request a return or retry.`,
-    'ELITE_SEND_FAILED',
-    { deliveryId }
+    `${data.bookingReference}: ${reason.trim().slice(0, 120)}. You can request a return or redelivery.`,
+    'ELITE_COURIER_FAILED',
+    { deliveryId, failureCode: code }
   );
-  return result;
+  return getEliteSendForActor(deliveryId, driverUid, 'DRIVER');
 }
 
 export async function requestReturn(deliveryId: string, passengerUid: string) {
@@ -862,12 +1167,307 @@ export async function requestReturn(deliveryId: string, passengerUid: string) {
 }
 
 export async function markReturned(deliveryId: string, driverUid: string) {
-  return transition(deliveryId, driverUid, 'RETURNED');
+  const ref = db.collection('elite_send_deliveries').doc(deliveryId);
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw Object.assign(new Error('NOT_FOUND'), { status: 404 });
+    const data = snap.data()!;
+    if (data.driverUid !== driverUid) {
+      throw Object.assign(new Error('PERMISSION_DENIED'), { status: 403 });
+    }
+    const from = data.status as EliteSendStatus;
+    if (!TRANSITIONS[from]?.includes('RETURNED')) {
+      throw Object.assign(new Error(`FAILED_PRECONDITION: Cannot transition ${from} → RETURNED.`), {
+        status: 409,
+      });
+    }
+    const line = resolveServiceLine(data.serviceLine);
+    const pay = String(data.paymentStatus || '');
+    const paymentPatch =
+      line === 'ELITE_COURIER' && pay === 'SANDBOX_CAPTURED'
+        ? {
+            refundStatus: 'ELIGIBLE' as CourierRefundStatus,
+            refundEligibilityNote:
+              'Returned after capture — passenger may request refund; status stays ELIGIBLE until confirmCourierRefund.',
+          }
+        : line === 'ELITE_COURIER' && pay === 'SANDBOX_AUTHORIZED'
+          ? voidAuthorisedPaymentPatch('RETURNED_BEFORE_CAPTURE')
+          : {};
+    const events = appendEvent(data.events || [], 'RETURNED', driverUid);
+    tx.update(ref, { status: 'RETURNED', updatedAt: Date.now(), events, ...paymentPatch });
+  });
+  return getEliteSendForActor(deliveryId, driverUid, 'DRIVER');
+}
+
+/** Re-open a failed delivery for another courier attempt (same booking / auth if still open). */
+export async function requestRedelivery(deliveryId: string, passengerUid: string) {
+  const ref = db.collection('elite_send_deliveries').doc(deliveryId);
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw Object.assign(new Error('NOT_FOUND'), { status: 404 });
+    const data = snap.data()!;
+    if (data.passengerUid !== passengerUid) {
+      throw Object.assign(new Error('PERMISSION_DENIED'), { status: 403 });
+    }
+    if (data.status !== 'DELIVERY_FAILED') {
+      throw Object.assign(new Error('FAILED_PRECONDITION: Redelivery only from DELIVERY_FAILED.'), {
+        status: 409,
+      });
+    }
+    if (data.status === 'DELIVERED') {
+      throw Object.assign(new Error('FAILED_PRECONDITION: Already delivered.'), { status: 409 });
+    }
+    const pay = String(data.paymentStatus || '');
+    // Need a live authorisation for redelivery; voided/refunded bookings cannot silently re-open.
+    if (resolveServiceLine(data.serviceLine) === 'ELITE_COURIER' && pay !== 'SANDBOX_AUTHORIZED') {
+      // Re-authorise sandbox for redelivery when prior auth was voided on fail.
+      if (pay === 'SANDBOX_CANCELLED' || pay === 'SANDBOX_UNPAID') {
+        const events = appendEvent(data.events || [], 'REDELIVERY_REAUTH', passengerUid);
+        tx.update(ref, {
+          status: 'SEARCHING_FOR_DRIVER',
+          driverUid: null,
+          updatedAt: Date.now(),
+          events,
+          offerExpiresAt: Date.now() + ELITE_SEND_CONFIG.offerTtlMs,
+          paymentStatus: 'SANDBOX_AUTHORIZED' as CourierPaymentStatus,
+          sandboxPaymentId: newSandboxAuthId(),
+          authorisedAt: Date.now(),
+          payoutStatus: 'SANDBOX_PENDING_DELIVERY' as CourierPayoutStatus,
+          refundStatus: 'NONE' as CourierRefundStatus,
+          paymentSandboxNote:
+            'TEST/SANDBOX re-authorisation for redelivery — not a real charge. Prior voided auth was not captured.',
+          failureReason: null,
+          failureCode: null,
+          collectionVerifiedAt: null,
+          deliveryVerifiedAt: null,
+        });
+        return;
+      }
+      throw Object.assign(
+        new Error(`FAILED_PRECONDITION: Cannot redeliver with paymentStatus=${pay}.`),
+        { status: 409, code: 'REDELIVERY_PAYMENT_BLOCKED' }
+      );
+    }
+    const events = appendEvent(data.events || [], 'REDELIVERY_REQUESTED', passengerUid);
+    tx.update(ref, {
+      status: 'SEARCHING_FOR_DRIVER',
+      driverUid: null,
+      updatedAt: Date.now(),
+      events,
+      offerExpiresAt: Date.now() + ELITE_SEND_CONFIG.offerTtlMs,
+      failureReason: null,
+      failureCode: null,
+      collectionVerifiedAt: null,
+      deliveryVerifiedAt: null,
+    });
+  });
+  return getEliteSendForActor(deliveryId, passengerUid, 'PASSENGER');
+}
+
+/** Passenger requests refund after capture — does NOT mark refunded. */
+export async function requestCourierRefund(deliveryId: string, passengerUid: string, reason?: string) {
+  const ref = db.collection('elite_send_deliveries').doc(deliveryId);
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw Object.assign(new Error('NOT_FOUND'), { status: 404 });
+    const data = snap.data()!;
+    if (data.passengerUid !== passengerUid) {
+      throw Object.assign(new Error('PERMISSION_DENIED'), { status: 403 });
+    }
+    if (data.paymentStatus === 'SANDBOX_REFUNDED') {
+      throw Object.assign(new Error('FAILED_PRECONDITION: Already refunded (sandbox).'), {
+        status: 409,
+        code: 'ALREADY_REFUNDED',
+      });
+    }
+    if (data.paymentStatus !== 'SANDBOX_CAPTURED') {
+      throw Object.assign(
+        new Error(
+          'FAILED_PRECONDITION: Refund only after SANDBOX_CAPTURED. Authorised-only voids use cancel/fail.'
+        ),
+        { status: 409, code: 'REFUND_NOT_CAPTURED' }
+      );
+    }
+    if (!['ELIGIBLE', 'NONE', 'REQUESTED'].includes(String(data.refundStatus || 'NONE'))) {
+      throw Object.assign(new Error('FAILED_PRECONDITION: Refund not eligible.'), { status: 409 });
+    }
+    const events = appendEvent(data.events || [], 'REFUND_REQUESTED', passengerUid, reason);
+    tx.update(ref, {
+      refundStatus: 'REQUESTED' as CourierRefundStatus,
+      refundRequestedAt: Date.now(),
+      refundRequestReason: String(reason || '').slice(0, 300),
+      updatedAt: Date.now(),
+      events,
+    });
+  });
+  return getEliteSendForActor(deliveryId, passengerUid, 'PASSENGER');
+}
+
+/** Admin/server confirm sandbox refund — only path that sets SANDBOX_REFUNDED. */
+export async function confirmCourierRefund(deliveryId: string, adminUid: string, reason?: string) {
+  const ref = db.collection('elite_send_deliveries').doc(deliveryId);
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw Object.assign(new Error('NOT_FOUND'), { status: 404 });
+    const data = snap.data()!;
+    if (data.paymentStatus === 'SANDBOX_REFUNDED' && data.sandboxRefundId) {
+      return; // idempotent
+    }
+    if (data.paymentStatus !== 'SANDBOX_CAPTURED') {
+      throw Object.assign(
+        new Error('FAILED_PRECONDITION: confirmCourierRefund requires SANDBOX_CAPTURED.'),
+        { status: 409, code: 'REFUND_CONFIRM_INVALID' }
+      );
+    }
+    if (!['REQUESTED', 'ELIGIBLE'].includes(String(data.refundStatus || ''))) {
+      throw Object.assign(
+        new Error('FAILED_PRECONDITION: Refund must be ELIGIBLE or REQUESTED before confirm.'),
+        { status: 409 }
+      );
+    }
+    const events = appendEvent(data.events || [], 'SANDBOX_REFUNDED', adminUid, reason);
+    tx.update(ref, {
+      ...sandboxRefundPatch(reason || 'ADMIN_CONFIRMED'),
+      updatedAt: Date.now(),
+      events,
+      refundConfirmedBy: adminUid,
+    });
+  });
+  return getEliteSendForActor(deliveryId, adminUid, 'ADMIN');
+}
+
+export async function recordParcelCondition(
+  deliveryId: string,
+  driverUid: string,
+  phase: 'COLLECTION' | 'DELIVERY',
+  input: {
+    condition: string;
+    note?: string;
+    photoStoragePath?: string;
+    damageReported?: boolean;
+  }
+) {
+  const condition = String(input.condition || '').trim().toUpperCase();
+  if (!['GOOD', 'DAMAGED', 'SUSPECT', 'OTHER'].includes(condition)) {
+    throw Object.assign(new Error('INVALID_ARGUMENT: condition must be GOOD|DAMAGED|SUSPECT|OTHER.'), {
+      status: 400,
+    });
+  }
+  const ref = db.collection('elite_send_deliveries').doc(deliveryId);
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw Object.assign(new Error('NOT_FOUND'), { status: 404 });
+    const data = snap.data()!;
+    if (data.driverUid !== driverUid) {
+      throw Object.assign(new Error('PERMISSION_DENIED'), { status: 403 });
+    }
+    const photo = input.photoStoragePath
+      ? assertCourierEvidencePath(String(input.photoStoragePath), driverUid, deliveryId)
+      : null;
+    const record = {
+      phase,
+      condition,
+      note: String(input.note || '').slice(0, 400),
+      photoStoragePath: photo,
+      damageReported: input.damageReported === true,
+      recordedAt: Date.now(),
+      recordedBy: driverUid,
+    };
+    const evidence = Array.isArray(data.custodyEvidence) ? [...data.custodyEvidence] : [];
+    if (photo) {
+      evidence.push({
+        type: phase === 'COLLECTION' ? 'COLLECTION_CONDITION' : 'DELIVERY_CONDITION',
+        storagePath: photo,
+        at: Date.now(),
+        by: driverUid,
+      });
+    }
+    const events = appendEvent(data.events || [], `${phase}_CONDITION`, driverUid, condition);
+    const patch: Record<string, unknown> =
+      phase === 'COLLECTION'
+        ? { collectionCondition: record, custodyEvidence: evidence, events, updatedAt: Date.now() }
+        : { deliveryCondition: record, custodyEvidence: evidence, events, updatedAt: Date.now() };
+    tx.update(ref, patch);
+  });
+  return getEliteSendForActor(deliveryId, driverUid, 'DRIVER');
+}
+
+export async function attachCourierEvidence(
+  deliveryId: string,
+  uid: string,
+  role: 'PASSENGER' | 'DRIVER',
+  input: { type: string; storagePath: string; mimeType?: string; byteSize?: number }
+) {
+  const type = String(input.type || 'OTHER').toUpperCase().slice(0, 40);
+  const allowed = [
+    'PACKAGING',
+    'COLLECTION_CONDITION',
+    'DELIVERY_CONDITION',
+    'DAMAGE',
+    'PROOF_OF_DELIVERY',
+    'OTHER',
+  ];
+  if (!allowed.includes(type)) {
+    throw Object.assign(new Error(`INVALID_ARGUMENT: Evidence type must be one of ${allowed.join(',')}.`), {
+      status: 400,
+    });
+  }
+  const mime = String(input.mimeType || 'image/jpeg').toLowerCase();
+  if (!['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(mime)) {
+    throw Object.assign(new Error('INVALID_ARGUMENT: Only jpeg/png/webp evidence accepted.'), {
+      status: 400,
+      code: 'EVIDENCE_TYPE_INVALID',
+    });
+  }
+  const size = Number(input.byteSize || 0);
+  if (size <= 0 || size > 5 * 1024 * 1024) {
+    throw Object.assign(new Error('INVALID_ARGUMENT: Evidence must be 1 byte–5MB.'), {
+      status: 400,
+      code: 'EVIDENCE_SIZE_INVALID',
+    });
+  }
+  const path = assertCourierEvidencePath(String(input.storagePath), uid, deliveryId);
+  const ref = db.collection('elite_send_deliveries').doc(deliveryId);
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw Object.assign(new Error('NOT_FOUND'), { status: 404 });
+    const data = snap.data()!;
+    if (role === 'PASSENGER' && data.passengerUid !== uid) {
+      throw Object.assign(new Error('PERMISSION_DENIED'), { status: 403 });
+    }
+    if (role === 'DRIVER' && data.driverUid !== uid) {
+      throw Object.assign(new Error('PERMISSION_DENIED'), { status: 403 });
+    }
+    const evidence = Array.isArray(data.custodyEvidence) ? [...data.custodyEvidence] : [];
+    evidence.push({
+      type,
+      storagePath: path,
+      mimeType: mime,
+      byteSize: size,
+      at: Date.now(),
+      by: uid,
+      role,
+    });
+    const parcel = { ...(data.parcel || {}) };
+    const refs = Array.isArray(parcel.photoRefs) ? [...parcel.photoRefs] : [];
+    if (type === 'PACKAGING' && !refs.includes(path)) refs.push(path);
+    parcel.photoRefs = refs.slice(0, 5);
+    const events = appendEvent(data.events || [], 'EVIDENCE_ATTACHED', uid, type);
+    tx.update(ref, {
+      custodyEvidence: evidence,
+      parcel,
+      updatedAt: Date.now(),
+      events,
+    });
+  });
+  return getEliteSendForActor(deliveryId, uid, role);
 }
 
 export async function adminListEliteSend(filters: {
   status?: string;
   bookingReference?: string;
+  /** When set, only that service line. Legacy blanks count as ELITE_COURIER. */
+  serviceLine?: ServiceLine | 'ALL';
   limit?: number;
 }) {
   let query: FirebaseFirestore.Query = db.collection('elite_send_deliveries');
@@ -878,13 +1478,20 @@ export async function adminListEliteSend(filters: {
     const ref = filters.bookingReference.toUpperCase();
     docs = docs.filter((d) => String(d.data().bookingReference || '').toUpperCase() === ref);
   }
+  if (filters.serviceLine && filters.serviceLine !== 'ALL') {
+    docs = docs.filter((d) => resolveServiceLine(d.data().serviceLine) === filters.serviceLine);
+  }
   return {
     deliveries: docs.map((d) => publicDelivery(d.id, d.data(), { includePins: false })),
   };
 }
 
-export async function adminEliteSendOverview() {
+export async function adminEliteSendOverview(opts?: { serviceLine?: ServiceLine | 'ALL' }) {
   const snap = await db.collection('elite_send_deliveries').limit(200).get();
+  const lineFilter = opts?.serviceLine && opts.serviceLine !== 'ALL' ? opts.serviceLine : null;
+  const docs = lineFilter
+    ? snap.docs.filter((d) => resolveServiceLine(d.data().serviceLine) === lineFilter)
+    : snap.docs;
   const counts: Record<string, number> = {
     active: 0,
     completed: 0,
@@ -892,7 +1499,7 @@ export async function adminEliteSendOverview() {
     searching: 0,
     cancelled: 0,
   };
-  for (const d of snap.docs) {
+  for (const d of docs) {
     const s = String(d.data().status);
     if (s === 'DELIVERED') counts.completed++;
     else if (s === 'DELIVERY_FAILED') counts.failed++;
@@ -900,5 +1507,10 @@ export async function adminEliteSendOverview() {
     else if (s === 'CANCELLED') counts.cancelled++;
     else if (ACTIVE_DELIVERY_STATUSES.includes(s as EliteSendStatus)) counts.active++;
   }
-  return { counts, sampleSize: snap.size, note: 'Counts from latest sample — not fabricated.' };
+  return {
+    counts,
+    sampleSize: docs.length,
+    serviceLine: lineFilter || 'ALL',
+    note: 'Counts from latest sample — not fabricated. Filter serviceLine to separate Courier from Elite Send.',
+  };
 }

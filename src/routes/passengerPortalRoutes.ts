@@ -67,6 +67,12 @@ router.get('/elite-courier', ...authPassenger, eliteSend.listMyEliteSend);
 router.get('/elite-courier/:id', ...authPassenger, eliteSend.getMyEliteSend);
 router.post('/elite-courier/:id/cancel', ...authPassenger, sensitiveOperationLimiter, eliteSend.cancelMyEliteSend);
 router.post('/elite-courier/:id/return', ...authPassenger, sensitiveOperationLimiter, eliteSend.requestReturnEliteSend);
+router.post('/elite-courier/:id/redeliver', ...authPassenger, sensitiveOperationLimiter, eliteSend.requestRedeliveryEliteSend);
+router.post('/elite-courier/:id/refund', ...authPassenger, sensitiveOperationLimiter, eliteSend.requestRefundEliteSend);
+router.post('/elite-courier/:id/evidence', ...authPassenger, sensitiveOperationLimiter, eliteSend.attachEvidenceAsPassenger);
+router.post('/elite-send/:id/redeliver', ...authPassenger, sensitiveOperationLimiter, eliteSend.requestRedeliveryEliteSend);
+router.post('/elite-send/:id/refund', ...authPassenger, sensitiveOperationLimiter, eliteSend.requestRefundEliteSend);
+router.post('/elite-send/:id/evidence', ...authPassenger, sensitiveOperationLimiter, eliteSend.attachEvidenceAsPassenger);
 
 // Elite Rides — passenger search & seat booking
 router.get('/elite-rides/search', ...authPassenger, eliteRides.searchJourneys);

@@ -8,9 +8,30 @@
 export const SERVICE_OWNERSHIP = {
   sos: {
     authoritative: 'EXPRESS',
-    express: ['POST /passenger/sos', 'POST /taxi/incidents', 'GET /admin/passenger-sos-incidents'],
+    express: [
+      'POST /api/v1/safety/sos',
+      'PATCH /api/v1/safety/admin/safety-incidents/:incidentId/status',
+      'GET /api/v1/admin/passenger-sos-incidents',
+      'POST /api/v1/taxi/incidents',
+    ],
     cloudFunctions: ['triggerPassengerSos'],
-    note: 'Passenger SOS in the current app uses the Express passenger portal. triggerPassengerSos stays for callable clients still on Functions.',
+    note:
+      'FREEZE 2026-11-12: Current Android passenger SOS uses Express POST /api/v1/safety/sos (SafetyRepositoryImpl). ' +
+      'Creates safety_incidents for Elite Go Safety Operations — does NOT auto-dispatch police/ambulance. ' +
+      'Legacy callable triggerPassengerSos remains deployed for old clients; new work must not call it. ' +
+      'Do not delete the Function until all callable consumers are migrated.',
+  },
+  eliteCourier: {
+    authoritative: 'EXPRESS',
+    express: [
+      '/api/v1/passenger/elite-courier/*',
+      '/api/v1/driver/elite-courier/*',
+      '/api/v1/admin/elite-courier*',
+      'GET /api/v1/elite-courier/track/:token',
+    ],
+    cloudFunctions: [],
+    note:
+      'Elite Courier is Express-only (eliteSendService + courierPayments). CARD sandbox. Dual /elite-send aliases are compatibility only — serviceLine separates products.',
   },
   journeySharing: {
     authoritative: 'CLOUD_FUNCTIONS',
