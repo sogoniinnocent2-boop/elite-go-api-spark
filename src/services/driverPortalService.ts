@@ -272,6 +272,18 @@ export interface MatchedOffer {
   estimatedDurationMs?: number | null;
   hasPrimaryDriver?: boolean;
   hasBackupStandby?: boolean;
+  /** Passenger-facing fare currency label — always ZAR in this market. */
+  currency?: string | null;
+  /** CASH | ELECTRONIC — never invent Card/PayShap as available. */
+  paymentMethod?: string | null;
+  paymentStatus?: string | null;
+  paymentProvider?: string | null;
+  paymentSandbox?: boolean | null;
+  paymentSandboxNote?: string | null;
+  /** Safe public first name only — never phone or email. */
+  passengerDisplayName?: string | null;
+  /** Cash the driver should collect when paymentMethod=CASH (passenger fare estimate). */
+  cashCollectZar?: number | null;
 }
 
 export async function getMatchedOffers(driverUid: string): Promise<{
@@ -408,16 +420,19 @@ export async function getMatchedOffers(driverUid: string): Promise<{
           : isScheduledOpen || t.bookingType === 'SCHEDULED'
             ? 'SCHEDULED'
             : 'STANDARD';
+    const fareEstimate =
+      typeof t.shareFareEstimateZar === 'number'
+        ? t.shareFareEstimateZar
+        : typeof t.fareEstimate === 'number'
+          ? t.fareEstimate
+          : 0;
+    const paymentMethod =
+      t.paymentMethod === 'CASH' || t.paymentMethod === 'ELECTRONIC' ? t.paymentMethod : 'CASH';
     offers.push({
       tripId: doc.id,
       pickupAddress: String(pickup.address ?? ''),
       destinationAddress: String(t.destination?.address ?? ''),
-      fareEstimate:
-        typeof t.shareFareEstimateZar === 'number'
-          ? t.shareFareEstimateZar
-          : typeof t.fareEstimate === 'number'
-            ? t.fareEstimate
-            : 0,
+      fareEstimate,
       fareEstimateCents: typeof t.fareEstimateCents === 'number' ? t.fareEstimateCents : null,
       distanceKm,
       tripCategory: category,
@@ -453,7 +468,56 @@ export async function getMatchedOffers(driverUid: string): Promise<{
       hasPrimaryDriver: !!t.driverUid,
       // Never expose backupDriverUid to offer clients as "your driver"
       hasBackupStandby: t.backupStatus === 'STANDBY' && !!t.backupDriverUid,
-    });
+      currency: 'ZAR',
+      paymentMethod,
+      paymentStatus: typeof t.paymentStatus === 'string' ? t.paymentStatus : 'UNPAID',
+      paymentProvider:
+        t.paymentProvider === 'PAYSHAP' || t.paymentProvider === 'CARD' ? t.paymentProvider : null,
+      paymentSandbox: t.paymentSandbox === true,
+      paymentSandboxNote:
+        typeof t.paymentSandboxNote === 'string'
+          ? t.paymentSandboxNote
+          : t.paymentSandbox === true
+            ? 'TEST/SANDBOX payment path — not a real charge.'
+            : null,
+      // Filled after batch user lookup — never phone/email.
+      passengerDisplayName: null,
+      cashCollectZar: paymentMethod === 'CASH' ? fareEstimate : null,
+      // Internal only for name hydration (stripped before response if needed — kept null-safe).
+      ...(typeof t.passengerUid === 'string' ? { passengerUid: t.passengerUid } : {}),
+    } as MatchedOffer & { passengerUid?: string });
+  }
+
+  // Batch-safe public passenger names for informed accept decisions.
+  const paxIds = [
+    ...new Set(
+      offers
+        .map((o) => (o as MatchedOffer & { passengerUid?: string }).passengerUid)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0)
+    ),
+  ];
+  if (paxIds.length > 0) {
+    const nameByUid = new Map<string, string>();
+    await Promise.all(
+      paxIds.map(async (uid) => {
+        const snap = await db.collection('users').doc(uid).get();
+        if (!snap.exists) return;
+        const u = snap.data() || {};
+        const first =
+          (typeof u.firstName === 'string' && u.firstName.trim()) ||
+          (typeof u.fullName === 'string' && u.fullName.trim().split(/\s+/)[0]) ||
+          (typeof u.displayName === 'string' && u.displayName.trim().split(/\s+/)[0]) ||
+          'Passenger';
+        nameByUid.set(uid, first);
+      })
+    );
+    for (const o of offers) {
+      const uid = (o as MatchedOffer & { passengerUid?: string }).passengerUid;
+      if (uid && nameByUid.has(uid)) {
+        o.passengerDisplayName = nameByUid.get(uid)!;
+      }
+      delete (o as MatchedOffer & { passengerUid?: string }).passengerUid;
+    }
   }
 
   // Female Only / XL: same fail-closed rule as notifications and accept.

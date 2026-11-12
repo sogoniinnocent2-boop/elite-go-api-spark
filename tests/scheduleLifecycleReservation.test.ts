@@ -32,6 +32,11 @@ describe('Schedule reservation lifecycle', () => {
   const driver2 = `${PREFIX}-d2`;
   const driver3 = `${PREFIX}-d3`;
 
+  afterAll(async () => {
+    // Let deferred EMULATOR_SKIP notification promises settle so Jest can exit cleanly.
+    await new Promise((r) => setTimeout(r, 1500));
+  });
+
   beforeAll(async () => {
     await db.collection('users').doc(passenger).set({
       role: 'PASSENGER',
@@ -220,7 +225,8 @@ describe('Schedule reservation lifecycle', () => {
     const tripId = `${PREFIX}-promote`;
     const promoteDriver = `${PREFIX}-d-promote`;
     await seedDriver(promoteDriver);
-    const scheduledFor = Date.now() + Math.floor(SCHEDULE_LIVE_DISPATCH_LEAD_MS / 3);
+    // Inside the 15-minute activation lead so activateDueScheduledTrips must see it.
+    const scheduledFor = Date.now() + 5 * 60 * 1000;
     await db.collection('trips').doc(tripId).set({
       passengerUid: passenger,
       driverUid: promoteDriver,

@@ -578,7 +578,18 @@ export async function activateDueScheduledTrips(now = Date.now()): Promise<{
   tripIds: string[];
 }> {
   const windowEnd = now + SCHEDULED_ACTIVATION_LEAD_MS;
-  const snap = await db.collection('trips').where('status', '==', 'SCHEDULED').limit(50).get();
+  // Prefer soonest pickups first so a busy emulator/pilot dataset does not starve activation.
+  let snap: FirebaseFirestore.QuerySnapshot;
+  try {
+    snap = await db
+      .collection('trips')
+      .where('status', '==', 'SCHEDULED')
+      .orderBy('scheduledFor', 'asc')
+      .limit(200)
+      .get();
+  } catch {
+    snap = await db.collection('trips').where('status', '==', 'SCHEDULED').limit(200).get();
+  }
   const tripIds: string[] = [];
   let promotedLive = 0;
   for (const doc of snap.docs) {

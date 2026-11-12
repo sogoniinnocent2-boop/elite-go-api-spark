@@ -42,7 +42,49 @@ function publicTrip(id: string, t: FirebaseFirestore.DocumentData) {
     departureCity: t.departureCity || null,
     destinationCity: t.destinationCity || null,
     fareEstimate: t.shareFareEstimateZar ?? t.fareEstimate ?? null,
+    fareEstimateCents: typeof t.fareEstimateCents === 'number' ? t.fareEstimateCents : null,
     privateFareEstimateZar: t.privateFareEstimateZar ?? null,
+    currency: 'ZAR',
+    paymentMethod: t.paymentMethod === 'CASH' || t.paymentMethod === 'ELECTRONIC' ? t.paymentMethod : 'CASH',
+    paymentStatus: typeof t.paymentStatus === 'string' ? t.paymentStatus : 'UNPAID',
+    paymentProvider:
+      t.paymentProvider === 'PAYSHAP' || t.paymentProvider === 'CARD' ? t.paymentProvider : null,
+    paymentSandbox: t.paymentSandbox === true,
+    paymentSandboxNote:
+      typeof t.paymentSandboxNote === 'string'
+        ? t.paymentSandboxNote
+        : t.paymentSandbox === true
+          ? 'TEST/SANDBOX payment path — not a real charge.'
+          : null,
+    /** Passenger fare ≠ driver earnings. Net estimate uses stored commission when present. */
+    estimatedDriverNetZar: (() => {
+      const gross =
+        typeof t.shareFareEstimateZar === 'number'
+          ? t.shareFareEstimateZar
+          : typeof t.fareEstimate === 'number'
+            ? t.fareEstimate
+            : null;
+      if (gross == null) return null;
+      const rate =
+        typeof t.commissionRatePercent === 'number' && Number.isFinite(t.commissionRatePercent)
+          ? t.commissionRatePercent
+          : 10;
+      return Math.round(gross * (1 - rate / 100) * 100) / 100;
+    })(),
+    estimatedCommissionZar: (() => {
+      const gross =
+        typeof t.shareFareEstimateZar === 'number'
+          ? t.shareFareEstimateZar
+          : typeof t.fareEstimate === 'number'
+            ? t.fareEstimate
+            : null;
+      if (gross == null) return null;
+      const rate =
+        typeof t.commissionRatePercent === 'number' && Number.isFinite(t.commissionRatePercent)
+          ? t.commissionRatePercent
+          : 10;
+      return Math.round(gross * (rate / 100) * 100) / 100;
+    })(),
     shareStatus: t.shareStatus || null,
     seatsRequested: t.seatsRequested ?? null,
     driverUid: t.driverUid || null,
@@ -148,10 +190,13 @@ export async function driverScheduleCentre(driverUid: string) {
   const live = [];
   const completed = [];
   let expectedEarningsZar = 0;
+  let expectedPassengerFareZar = 0;
   for (const doc of snap.docs) {
     const t = doc.data();
     const row = publicTrip(doc.id, t);
-    const fare = typeof row.fareEstimate === 'number' ? row.fareEstimate : 0;
+    const passengerFare = typeof row.fareEstimate === 'number' ? row.fareEstimate : 0;
+    const driverNet =
+      typeof row.estimatedDriverNetZar === 'number' ? row.estimatedDriverNetZar : passengerFare * 0.9;
     if (['ACCEPTED', 'ARRIVED', 'IN_PROGRESS'].includes(String(t.status))) {
       live.push(row);
     } else if (
@@ -160,7 +205,9 @@ export async function driverScheduleCentre(driverUid: string) {
       (t.status === 'SCHEDULED' && t.driverUid)
     ) {
       reserved.push(row);
-      expectedEarningsZar += fare;
+      // Driver earnings ≠ passenger fare.
+      expectedEarningsZar += driverNet;
+      expectedPassengerFareZar += passengerFare;
     } else if (t.status === 'COMPLETED') {
       completed.push(row);
     }
@@ -171,7 +218,9 @@ export async function driverScheduleCentre(driverUid: string) {
     live,
     completed: completed.slice(0, 20),
     expectedScheduledEarningsZar: Math.round(expectedEarningsZar * 100) / 100,
-    expectedEarningsNote: 'Expected if completed — not paid yet.',
+    expectedPassengerFareZar: Math.round(expectedPassengerFareZar * 100) / 100,
+    expectedEarningsNote:
+      'Estimated driver net if completed (after platform commission) — not paid yet. Distinct from passenger fare.',
     buffers: {
       liveDispatchLeadMs: SCHEDULE_LIVE_DISPATCH_LEAD_MS,
       earlyArriveMs: SCHEDULE_EARLY_ARRIVE_MS,
