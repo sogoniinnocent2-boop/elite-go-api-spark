@@ -84,14 +84,14 @@ router.post(
   validateBody(changePickupSchema),
   changePickup
 );
-router.post('/:tripId/accept', authenticate, sensitiveOperationLimiter, acceptTrip);
-router.post('/:tripId/decline', authenticate, sensitiveOperationLimiter, declineTrip);
-router.post('/:tripId/arrive', authenticate, sensitiveOperationLimiter, markArrived);
-router.post('/:tripId/complete', authenticate, sensitiveOperationLimiter, completeTrip);
+router.post('/:tripId/accept', authenticate, requireDriver(), sensitiveOperationLimiter, acceptTrip);
+router.post('/:tripId/decline', authenticate, requireDriver(), sensitiveOperationLimiter, declineTrip);
+router.post('/:tripId/arrive', authenticate, requireDriver(), sensitiveOperationLimiter, markArrived);
+router.post('/:tripId/complete', authenticate, requireDriver(), sensitiveOperationLimiter, completeTrip);
 router.post('/:tripId/cancel', authenticate, sensitiveOperationLimiter, validateBody(cancelTripSchema), cancelTrip);
 router.post('/:tripId/share/consent-solo', authenticate, requirePassenger(), sensitiveOperationLimiter, consentSolo);
 router.post('/:tripId/backup', authenticate, requireDriver(), sensitiveOperationLimiter, setBackup);
-router.post('/:tripId/backup/promote', authenticate, sensitiveOperationLimiter, promoteBackup);
+router.post('/:tripId/backup/promote', authenticate, requireDriver(), sensitiveOperationLimiter, promoteBackup);
 router.post('/:tripId/expire', authenticate, expireTrip);
 
 router.post('/share', authenticate, sensitiveOperationLimiter, validateBody(generateTripShareSchema), generateTripShareToken);

@@ -295,9 +295,9 @@ export async function generateStatementPDF(stmt: DriverStatement, driverName: st
     doc.strokeColor(EG_GREEN).lineWidth(0.5).moveTo(50, y).lineTo(545, y).stroke();
     y += 10;
     doc.rect(50, y, 495, 40).fill(EG_DARK);
-    doc.fillColor('#9DB0A5').fontSize(9).font('Helvetica').text('Opening Balance', 60, y + 6);
+    doc.fillColor('#9DB0A5').fontSize(9).font('Helvetica').text('Opening (period start — no wallet snapshot)', 60, y + 6);
     doc.fillColor('#F0F5F2').font('Helvetica-Bold').text(formatZAR(stmt.openingBalanceCents), 170, y + 6, { align: 'right', width: 110 });
-    doc.fillColor('#9DB0A5').font('Helvetica').text('Closing Balance', 310, y + 6);
+    doc.fillColor('#9DB0A5').font('Helvetica').text('Closing (period activity only)', 310, y + 6);
     const closing = stmt.closingBalanceCents;
     doc.fillColor(closing >= 0 ? EG_GREEN : '#EF4444').font('Helvetica-Bold')
        .text(formatZAR(closing), 420, y + 6, { align: 'right', width: 110 });

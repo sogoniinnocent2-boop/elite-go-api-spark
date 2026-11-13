@@ -29,7 +29,8 @@ export function requireRole(allowedRoles: string[]) {
         return;
       }
 
-      const role = adminData.role || req.user.role;
+      // Role must come from admin_users — never fall back to JWT claims alone.
+      const role = adminData.role;
       if (!role || typeof role !== 'string') {
         res.status(403).json({ error: 'Permission denied: Administrator role is missing or invalid.' });
         return;
