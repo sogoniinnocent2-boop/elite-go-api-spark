@@ -15,6 +15,7 @@ import {
   canOperate,
   cashLabel,
   confirmHeldSeats,
+  isAuditedBoardingException,
   departureEpoch,
   holdSeats,
   orderQueue,
@@ -2095,7 +2096,7 @@ export async function scanTicket(db: TaxiDb, actorUid: string, bookingId: string
       throw new TaxiError(403, 'CANNOT_SCAN', 'Only the assigned operator or a rank marshal can scan this ticket.');
     }
     const cashRecorded = current.cashStatus === 'CASH_RECORDED_BY_DRIVER' || current.cashStatus === 'CASH_COLLECTED_DRIVER_REPORTED';
-    if (!cashRecorded && current.boardingException?.authorised !== true) {
+    if (!cashRecorded && !isAuditedBoardingException(current.boardingException)) {
       throw new TaxiError(409, 'CASH_OUTSTANDING', 'Boarding is blocked until the driver records the cash receipt, unless an authorised exception is stored on this booking.');
     }
     assertTransition(current.status, 'BOARDED');

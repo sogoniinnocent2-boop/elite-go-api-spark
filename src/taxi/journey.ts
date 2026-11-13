@@ -20,6 +20,17 @@ async function notify(db: TaxiDb, uid: string, type: string, title: string, body
   return taxiNotify(db, uid, type, title, body);
 }
 
+async function audit(db: TaxiDb, actorUid: string, action: string, details: Record<string, unknown>) {
+  const auditId = id('aud');
+  await db.set(COL.audit, auditId, {
+    auditId,
+    actorUid,
+    action,
+    details,
+    createdAt: now(),
+  });
+}
+
 async function bookingForParty(db: TaxiDb, uid: string, bookingId: string) {
   const booking = await db.get(COL.bookings, bookingId);
   if (!booking) throw new TaxiError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
@@ -324,5 +335,10 @@ export async function recordBoardingException(db: TaxiDb, actorUid: string, book
   if (!reason || reason.trim().length < 8) throw new TaxiError(400, 'REASON_REQUIRED', 'Record why boarding is allowed before cash is recorded.');
   booking.boardingException = { authorised: true, by: actorUid, reason: reason.trim().slice(0, 300), at: now() };
   await db.set(COL.bookings, bookingId, booking);
+  await audit(db, actorUid, 'BOARDING_EXCEPTION', {
+    bookingId,
+    reason: booking.boardingException.reason,
+    cashStatus: booking.cashStatus || null,
+  });
   return { bookingId, boardingException: booking.boardingException, note: 'This exception is an audit record. It does not mark the cash as received.' };
 }
