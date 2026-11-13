@@ -1470,9 +1470,16 @@ export async function adminListEliteSend(filters: {
   serviceLine?: ServiceLine | 'ALL';
   limit?: number;
 }) {
+  const want = Math.min(Math.max(filters.limit || 50, 1), 200);
+  // Newest-first so busy emulators still surface the delivery under test.
+  const fetchLimit = Math.min(want * 5, 500);
   let query: FirebaseFirestore.Query = db.collection('elite_send_deliveries');
-  if (filters.status) query = query.where('status', '==', filters.status);
-  const snap = await query.limit(Math.min(filters.limit || 50, 100)).get();
+  if (filters.status) {
+    query = query.where('status', '==', filters.status).orderBy('createdAt', 'desc');
+  } else {
+    query = query.orderBy('createdAt', 'desc');
+  }
+  const snap = await query.limit(fetchLimit).get();
   let docs = snap.docs;
   if (filters.bookingReference) {
     const ref = filters.bookingReference.toUpperCase();
@@ -1481,6 +1488,7 @@ export async function adminListEliteSend(filters: {
   if (filters.serviceLine && filters.serviceLine !== 'ALL') {
     docs = docs.filter((d) => resolveServiceLine(d.data().serviceLine) === filters.serviceLine);
   }
+  docs = docs.slice(0, want);
   return {
     deliveries: docs.map((d) => publicDelivery(d.id, d.data(), { includePins: false })),
   };
