@@ -204,6 +204,39 @@ export async function updateDriverHeartbeatLocation(
     },
     { merge: true }
   );
+
+  // One-shot "driver approaching" when within ~800m of pickup on an ACCEPTED trip.
+  void maybeNotifyApproaching(driverUid, lat, lng).catch(() => {});
+}
+
+async function maybeNotifyApproaching(driverUid: string, lat: number, lng: number): Promise<void> {
+  const snap = await db
+    .collection('trips')
+    .where('driverUid', '==', driverUid)
+    .where('status', '==', 'ACCEPTED')
+    .limit(1)
+    .get();
+  if (snap.empty) return;
+  const doc = snap.docs[0];
+  const t = doc.data();
+  if (t.approachingNotifiedAt) return;
+  const plat = Number(t.pickupLocation?.latitude);
+  const plng = Number(t.pickupLocation?.longitude);
+  if (!Number.isFinite(plat) || !Number.isFinite(plng)) return;
+  const toRad = (d: number) => (d * Math.PI) / 180;
+  const R = 6371000;
+  const dLat = toRad(plat - lat);
+  const dLon = toRad(plng - lng);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat)) * Math.cos(toRad(plat)) * Math.sin(dLon / 2) ** 2;
+  const meters = R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  if (meters > 800) return;
+  await doc.ref.set({ approachingNotifiedAt: Date.now() }, { merge: true });
+  const passengerUid = String(t.passengerUid || '');
+  if (!passengerUid) return;
+  const { notifyDriverApproaching } = await import('./notificationService');
+  await notifyDriverApproaching(doc.id, passengerUid);
 }
 
 export function resolveMatchingGps(

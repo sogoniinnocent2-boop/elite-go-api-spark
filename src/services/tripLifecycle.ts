@@ -5,9 +5,12 @@ import {
   notifyTripRequested,
   notifyTripAccepted,
   notifyDriverArrived,
+  notifyDriverApproaching,
   notifyTripStarted,
   notifyTripCompleted,
   notifyTripCancelled,
+  notifyTripOfferExpired,
+  notifyScheduledRideReminder,
 } from './notificationService';
 import {
   fareToCents,
@@ -613,6 +616,9 @@ export async function activateDueScheduledTrips(now = Date.now()): Promise<{
       tripIds.push(doc.id);
       promotedLive += 1;
       notifyTripAccepted(doc.id, String(t.passengerUid ?? '')).catch(() => {});
+      if (t.passengerUid) {
+        notifyScheduledRideReminder(doc.id, String(t.passengerUid), 'about to start').catch(() => {});
+      }
       continue;
     }
 
@@ -627,6 +633,9 @@ export async function activateDueScheduledTrips(now = Date.now()): Promise<{
     });
     tripIds.push(doc.id);
     const pickupAddress = String(t.pickupLocation?.address ?? '');
+    if (t.passengerUid) {
+      notifyScheduledRideReminder(doc.id, String(t.passengerUid), 'being matched to a driver').catch(() => {});
+    }
     notifyTripRequested(doc.id, String(t.passengerUid ?? ''), pickupAddress, {
       rideCategory: typeof t.rideCategory === 'string' ? t.rideCategory : null,
       pickupLatitude: Number(t.pickupLocation?.latitude),
@@ -1449,6 +1458,35 @@ export async function expireTripIfNeeded(tripId: string) {
     status: 'EXPIRED',
     updatedAt: Date.now()
   });
+  // Stop ride-request alerts for previously notified drivers (best-effort).
+  try {
+    const notified: string[] = Array.isArray(data.notifiedDriverUids) ? data.notifiedDriverUids : [];
+    const targets = notified.length
+      ? notified
+      : data.driverUid
+        ? [String(data.driverUid)]
+        : [];
+    await Promise.all(targets.map((uid) => notifyTripOfferExpired(tripId, uid).catch(() => {})));
+    if (data.passengerUid) {
+      const { sendNotificationToUser } = await import('./notificationService');
+      await sendNotificationToUser(
+        String(data.passengerUid),
+        'PASSENGER',
+        {
+          title: 'Request expired',
+          body: 'No driver accepted in time. You can request again.',
+          data: { screen: 'PassengerHome', tripId },
+        },
+        {
+          tripId,
+          eventType: 'TRIP_REQUEST_CANCELLED',
+          idempotencyKey: `TRIP_REQUEST_CANCELLED-${tripId}`,
+        }
+      );
+    }
+  } catch {
+    /* never block expiry */
+  }
   return { success: true, status: 'EXPIRED', expired: true };
 }
 
@@ -1708,12 +1746,12 @@ export async function changeTripPickup(
         'DRIVER',
         {
           title: 'Pickup updated',
-          body: `Passenger changed pickup to: ${newPickup.address}`,
+          body: 'The passenger updated the pickup point. Open the trip for the new location.',
           data: { screen: 'DriverHome', tripId },
         },
         {
           tripId,
-          eventType: 'TRIP_ACCEPTED',
+          eventType: 'PICKUP_CHANGED',
           idempotencyKey: `PICKUP_CHANGED-${tripId}-${now}`,
         }
       );

@@ -249,6 +249,19 @@ export async function sendMessage(uid: string, conversationId: string, body: str
   });
   await ref.update({ lastMessageAt: now, updatedAt: now, status: 'OPEN' });
 
+  // Push/inbox for other participants — body never includes message text (privacy).
+  try {
+    const { notifyChatMessage } = await import('./notificationService');
+    const others = participants.filter((p) => p !== uid);
+    await Promise.all(
+      others.map((recipientUid) =>
+        notifyChatMessage(recipientUid, 'USER', conversationId, msgRef.id)
+      )
+    );
+  } catch (err: any) {
+    console.warn('[bookingConversation] chat notify failed:', err?.message);
+  }
+
   return {
     messageId: msgRef.id,
     conversationId,

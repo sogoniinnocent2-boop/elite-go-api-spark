@@ -1,6 +1,14 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { requestAccountDeletion } from '../controllers/userController';
-import { registerToken, deregisterToken } from '../controllers/notificationController';
+import {
+  registerToken,
+  deregisterToken,
+  getPrefs,
+  putPrefs,
+  listInbox,
+  markInboxRead,
+  clearInbox,
+} from '../controllers/notificationController';
 import { authenticate } from '../middleware/auth';
 import { sensitiveOperationLimiter } from '../middleware/rateLimiter';
 import { registerDeviceTokenSchema, deregisterDeviceTokenSchema } from '../validation/schemas';
@@ -36,5 +44,12 @@ router.delete(
   validateBody(deregisterDeviceTokenSchema),
   deregisterToken
 );
+
+// Notification preferences + inbox sync
+router.get('/notification-preferences', authenticate, getPrefs);
+router.put('/notification-preferences', authenticate, putPrefs);
+router.get('/notifications', authenticate, listInbox);
+router.post('/notifications/mark-read', authenticate, markInboxRead);
+router.post('/notifications/clear', authenticate, clearInbox);
 
 export default router;

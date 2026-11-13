@@ -13,18 +13,44 @@
 import { admin, db } from '../config/firebase';
 import { FieldValue } from 'firebase-admin/firestore';
 import crypto from 'crypto';
+import { channelForEvent, categoryForEvent, screenHintForEvent } from './alertChannels';
+import { evaluateNotificationGate } from './notificationPreferences';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export type NotificationEventType =
   | 'TRIP_REQUESTED'
   | 'TRIP_ACCEPTED'
+  | 'DRIVER_APPROACHING'
   | 'DRIVER_ARRIVED'
   | 'TRIP_STARTED'
   | 'TRIP_COMPLETED'
   | 'TRIP_CANCELLED_BY_DRIVER'
   | 'TRIP_CANCELLED_BY_PASSENGER'
   | 'TRIP_REQUEST_CANCELLED'
+  | 'TRIP_OFFER_EXPIRED'
+  | 'PICKUP_CHANGED'
+  | 'SCHEDULED_RIDE_REMINDER'
+  | 'CHAT_MESSAGE'
+  | 'INCOMING_CALL'
+  | 'PAYMENT_SUCCESS'
+  | 'PAYMENT_FAILED'
+  | 'PAYMENT_REFUND'
+  | 'EARNINGS_UPDATE'
+  | 'TAXI_BOOKING'
+  | 'TAXI_CANCEL'
+  | 'TAXI_BOARDING'
+  | 'TAXI_DEPARTURE'
+  | 'FLEET_INVITE'
+  | 'FLEET_ACTIVATION'
+  | 'SAFETY_SOS'
+  | 'SAFETY_UPDATE'
+  | 'SAFETY_OPS'
+  | 'ACCOUNT_VERIFICATION'
+  | 'DOCUMENT_EXPIRY'
+  | 'SUBSCRIPTION_REMINDER'
+  | 'INSPECTION_UPDATE'
+  | 'SERVICE_FAILURE'
   | 'BROADCAST_ANNOUNCEMENT'
   | 'FOUNDER_REPLY';
 
@@ -34,7 +60,9 @@ export type NotificationStatus =
   | 'PARTIAL'
   | 'FAILED'
   | 'EMULATOR_SKIP'
-  | 'NO_TOKENS';
+  | 'NO_TOKENS'
+  | 'SUPPRESSED'
+  | 'INBOX_ONLY';
 
 export interface NotificationPayload {
   title: string;
@@ -45,7 +73,12 @@ export interface NotificationPayload {
 export interface SendToUserOptions {
   tripId?: string;
   eventType: NotificationEventType;
+  /** Required for stable dedup. If omitted, derived from eventType+uid+tripId (+ subjectId). */
   idempotencyKey?: string;
+  subjectId?: string;
+  /** Offer expiry epoch ms for ride requests (client cancels repeating alert). */
+  offerExpiresAt?: number;
+  skipInbox?: boolean;
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -138,9 +171,44 @@ async function writeNotificationLog(
 
 // ─── Core send function ───────────────────────────────────────────────────────
 
+async function writeInboxItem(
+  uid: string,
+  payload: NotificationPayload,
+  options: SendToUserOptions,
+  eventId: string
+): Promise<void> {
+  if (options.skipInbox) return;
+  try {
+    const category = categoryForEvent(options.eventType);
+    const ref = db
+      .collection('user_notifications')
+      .doc(uid)
+      .collection('items')
+      .doc(eventId);
+    await ref.set(
+      {
+        eventId,
+        title: payload.title.slice(0, 120),
+        body: payload.body.slice(0, 500),
+        type: options.eventType,
+        category,
+        tripId: options.tripId ?? null,
+        subjectId: options.subjectId ?? null,
+        screen: payload.data?.screen ?? screenHintForEvent(options.eventType, 'USER'),
+        offerExpiresAt: options.offerExpiresAt ?? null,
+        read: false,
+        createdAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+  } catch (err) {
+    console.warn('[NotificationService] Inbox write failed:', err);
+  }
+}
+
 /**
  * Sends a push notification to all active devices for a single user.
- * Never throws — failures are logged and swallowed so trip operations are not blocked.
+ * Always attempts an inbox write first. Never throws — failures are logged.
  */
 export async function sendNotificationToUser(
   uid: string,
@@ -150,16 +218,55 @@ export async function sendNotificationToUser(
 ): Promise<NotificationStatus> {
   const idempotencyKey =
     options.idempotencyKey ??
-    `${options.eventType}-${uid}-${options.tripId ?? 'no-trip'}-${Date.now()}`;
+    `${options.eventType}-${uid}-${options.tripId ?? options.subjectId ?? 'nosubject'}`;
   const logId = crypto.createHash('sha256').update(idempotencyKey).digest('hex').slice(0, 20);
+  const eventId = logId;
+  const channelId = channelForEvent(options.eventType);
 
   try {
-    // Dedup check
+    // Dedup: any prior terminal-ish attempt for this key skips re-send (inbox already present).
     const existing = await db.collection('notificationLogs').doc(logId).get();
-    if (existing.exists && existing.data()?.status === 'SENT') {
-      return 'SENT'; // Already delivered — skip
+    if (existing.exists) {
+      const st = existing.data()?.status as NotificationStatus | undefined;
+      if (st === 'SENT' || st === 'EMULATOR_SKIP' || st === 'SUPPRESSED' || st === 'INBOX_ONLY' || st === 'PARTIAL') {
+        return st;
+      }
     }
 
+    const enriched: NotificationPayload = {
+      ...payload,
+      data: {
+        screen: screenHintForEvent(options.eventType, recipientRole),
+        category: categoryForEvent(options.eventType),
+        channelId,
+        eventId,
+        ...(options.offerExpiresAt ? { offerExpiresAt: String(options.offerExpiresAt) } : {}),
+        ...payload.data,
+        eventType: options.eventType,
+        tripId: options.tripId ?? '',
+      },
+    };
+
+    await writeInboxItem(uid, enriched, options, eventId);
+
+    const gate = await evaluateNotificationGate(uid, options.eventType);
+    if (gate === 'SUPPRESS') {
+      await writeNotificationLog(logId, {
+        eventType: options.eventType,
+        tripId: options.tripId,
+        recipientUid: uid,
+        recipientRole,
+        title: enriched.title,
+        body: enriched.body,
+        status: 'SUPPRESSED',
+        fcmMessageIds: [],
+        failureReasons: ['Suppressed by user notification preferences'],
+        tokenCount: 0,
+      });
+      return 'SUPPRESSED';
+    }
+
+    const silent = gate === 'ALLOW_SILENT';
     const tokens = await getActiveTokensForUser(uid);
 
     if (isEmulatorMode()) {
@@ -168,15 +275,15 @@ export async function sendNotificationToUser(
         tripId: options.tripId,
         recipientUid: uid,
         recipientRole,
-        title: payload.title,
-        body: payload.body,
+        title: enriched.title,
+        body: enriched.body,
         status: 'EMULATOR_SKIP',
         fcmMessageIds: [],
-        failureReasons: ['FCM not available in emulator environment'],
+        failureReasons: ['FCM not available in emulator environment — inbox written'],
         tokenCount: tokens.length,
       });
       console.log(
-        `[NotificationService] EMULATOR_SKIP — ${options.eventType} to ${uid} (${tokens.length} tokens)`
+        `[NotificationService] EMULATOR_SKIP — ${options.eventType} to ${uid} (${tokens.length} tokens, inbox ok)`
       );
       return 'EMULATOR_SKIP';
     }
@@ -187,11 +294,11 @@ export async function sendNotificationToUser(
         tripId: options.tripId,
         recipientUid: uid,
         recipientRole,
-        title: payload.title,
-        body: payload.body,
+        title: enriched.title,
+        body: enriched.body,
         status: 'NO_TOKENS',
         fcmMessageIds: [],
-        failureReasons: ['No active device tokens registered for this user'],
+        failureReasons: ['No active device tokens — inbox only'],
         tokenCount: 0,
       });
       return 'NO_TOKENS';
@@ -199,23 +306,28 @@ export async function sendNotificationToUser(
 
     const message: admin.messaging.MulticastMessage = {
       tokens,
-      notification: {
-        title: payload.title,
-        body: payload.body,
-      },
+      notification: silent
+        ? undefined
+        : {
+            title: enriched.title,
+            body: enriched.body,
+          },
       data: {
-        ...payload.data,
-        eventType: options.eventType,
-        tripId: options.tripId ?? '',
-        clickAction: 'FLUTTER_NOTIFICATION_CLICK',
+        ...enriched.data,
+        title: enriched.title,
+        body: enriched.body,
+        silent: silent ? '1' : '0',
       },
       android: {
-        priority: 'high',
-        notification: {
-          channelId: 'trip_updates',
-          priority: 'max',
-          defaultSound: true,
-        },
+        priority: silent ? 'normal' : 'high',
+        notification: silent
+          ? undefined
+          : {
+              channelId,
+              priority: options.eventType === 'TRIP_REQUESTED' || options.eventType.startsWith('SAFETY_') ? 'max' : 'high',
+              defaultSound: true,
+              visibility: 'private',
+            },
       },
     };
 
@@ -240,7 +352,6 @@ export async function sendNotificationToUser(
       }
     });
 
-    // Clean up invalid tokens (best-effort, non-blocking)
     if (invalidTokens.length > 0) {
       Promise.all(invalidTokens.map((t) => deactivateToken(uid, t))).catch(() => {});
     }
@@ -257,8 +368,8 @@ export async function sendNotificationToUser(
       tripId: options.tripId,
       recipientUid: uid,
       recipientRole,
-      title: payload.title,
-      body: payload.body,
+      title: enriched.title,
+      body: enriched.body,
       status,
       fcmMessageIds: successIds,
       failureReasons,
@@ -267,7 +378,6 @@ export async function sendNotificationToUser(
     return status;
   } catch (err: any) {
     console.error(`[NotificationService] Unexpected error for ${options.eventType} → ${uid}:`, err.message);
-    // Attempt to log the failure without re-throwing
     try {
       await db.collection('notificationLogs').doc(logId).set({
         logId,
@@ -398,40 +508,16 @@ export async function notifyTripRequested(
         }
 
         const isFaster = (options?.rideCategory || '').toLowerCase() === 'faster';
-        const driverUids = candidates.map((c) => c.uid);
         const bodyFor = (c: DriverCandidate) => tripRequestBody(options?.rideCategory, c.distanceKm);
+        const offerExpiresAt = Date.now() + 90_000;
 
-        if (isEmulatorMode()) {
-          console.log(
-            `[NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to ${driverUids.length} eligible nearby drivers`
-          );
-          // Still log one representative entry
-          const logId = crypto.createHash('sha256')
-            .update(`TRIP_REQUESTED-${tripId}-broadcast`)
-            .digest('hex')
-            .slice(0, 20);
-          await writeNotificationLog(logId, {
-            eventType: 'TRIP_REQUESTED',
-            tripId,
-            recipientUid: 'BROADCAST_DRIVERS',
-            recipientRole: 'DRIVER',
-            title: 'New Trip Request',
-            body: tripRequestBody(options?.rideCategory, candidates[0]?.distanceKm ?? Number.POSITIVE_INFINITY),
-            status: 'EMULATOR_SKIP',
-            fcmMessageIds: [],
-            failureReasons: ['FCM not available in emulator environment'],
-            tokenCount: driverUids.length,
-          });
-          return;
-        }
-
-        // Sequential for faster (closer first); parallel otherwise — same recipients either way.
+        // Always per-driver send (emulator path writes inbox + EMULATOR_SKIP; never claims device delivery).
         const send = (c: DriverCandidate) =>
           sendNotificationToUser(
             c.uid,
             'DRIVER',
             {
-              title: '🚗 New Trip Request',
+              title: 'New Trip Request',
               body: bodyFor(c),
               data: { screen: 'DriverHome', tripId },
             },
@@ -439,6 +525,7 @@ export async function notifyTripRequested(
               tripId,
               eventType: 'TRIP_REQUESTED',
               idempotencyKey: `TRIP_REQUESTED-${tripId}-${c.uid}`,
+              offerExpiresAt,
             }
           );
         if (isFaster) {
@@ -571,6 +658,200 @@ export async function notifyTripCancelled(
       }
     );
   }
+}
+
+export async function notifyDriverApproaching(
+  tripId: string,
+  passengerUid: string
+): Promise<void> {
+  await sendNotificationToUser(
+    passengerUid,
+    'PASSENGER',
+    {
+      title: 'Driver approaching',
+      body: 'Your driver is nearby. Please be ready at the pickup point.',
+      data: { screen: 'PassengerHome', tripId },
+    },
+    {
+      tripId,
+      eventType: 'DRIVER_APPROACHING',
+      idempotencyKey: `DRIVER_APPROACHING-${tripId}`,
+    }
+  );
+}
+
+export async function notifyTripOfferExpired(
+  tripId: string,
+  driverUid: string
+): Promise<void> {
+  await sendNotificationToUser(
+    driverUid,
+    'DRIVER',
+    {
+      title: 'Request expired',
+      body: 'That trip request is no longer available.',
+      data: { screen: 'DriverHome', tripId, stopRideAlert: '1' },
+    },
+    {
+      tripId,
+      eventType: 'TRIP_OFFER_EXPIRED',
+      idempotencyKey: `TRIP_OFFER_EXPIRED-${tripId}-${driverUid}`,
+    }
+  );
+}
+
+export async function notifyScheduledRideReminder(
+  tripId: string,
+  passengerUid: string,
+  whenLabel: string
+): Promise<void> {
+  await sendNotificationToUser(
+    passengerUid,
+    'PASSENGER',
+    {
+      title: 'Upcoming scheduled ride',
+      body: `Reminder: your scheduled ride is ${whenLabel}.`,
+      data: { screen: 'PassengerHome', tripId },
+    },
+    {
+      tripId,
+      eventType: 'SCHEDULED_RIDE_REMINDER',
+      idempotencyKey: `SCHEDULED_RIDE_REMINDER-${tripId}`,
+    }
+  );
+}
+
+export async function notifyChatMessage(
+  recipientUid: string,
+  recipientRole: string,
+  conversationId: string,
+  messageId: string
+): Promise<void> {
+  await sendNotificationToUser(
+    recipientUid,
+    recipientRole,
+    {
+      title: 'New message',
+      body: 'You have a new message about your booking.',
+      data: { screen: 'TripChat', conversationId },
+    },
+    {
+      subjectId: conversationId,
+      eventType: 'CHAT_MESSAGE',
+      idempotencyKey: `CHAT_MESSAGE-${conversationId}-${messageId}`,
+    }
+  );
+}
+
+export async function notifyPaymentEvent(
+  uid: string,
+  role: string,
+  kind: 'PAYMENT_SUCCESS' | 'PAYMENT_FAILED' | 'PAYMENT_REFUND' | 'EARNINGS_UPDATE',
+  subjectId: string,
+  body: string
+): Promise<void> {
+  const titles: Record<typeof kind, string> = {
+    PAYMENT_SUCCESS: 'Payment successful',
+    PAYMENT_FAILED: 'Payment failed',
+    PAYMENT_REFUND: 'Refund update',
+    EARNINGS_UPDATE: 'Earnings update',
+  };
+  await sendNotificationToUser(
+    uid,
+    role,
+    { title: titles[kind], body, data: { screen: 'Wallet' } },
+    { eventType: kind, subjectId, idempotencyKey: `${kind}-${uid}-${subjectId}` }
+  );
+}
+
+export async function notifySafetySosToOps(
+  incidentId: string,
+  passengerUid: string,
+  tripId?: string | null
+): Promise<void> {
+  // Notify the passenger (ack) + ops admins. No coordinates in push body.
+  await sendNotificationToUser(
+    passengerUid,
+    'PASSENGER',
+    {
+      title: 'Safety alert recorded',
+      body: 'Your SOS was recorded for Elite Go operations. If you are in danger call 10111 or 112.',
+      data: { screen: 'Safety', incidentId },
+    },
+    {
+      eventType: 'SAFETY_SOS',
+      subjectId: incidentId,
+      tripId: tripId || undefined,
+      idempotencyKey: `SAFETY_SOS-passenger-${incidentId}`,
+    }
+  );
+
+  try {
+    const roles = ['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_ADMIN'];
+    const snaps = await Promise.all(
+      roles.map((role) => db.collection('users').where('role', '==', role).limit(25).get())
+    );
+    const uids = new Set<string>();
+    snaps.forEach((s) => s.docs.forEach((d) => uids.add(d.id)));
+    await Promise.all(
+      [...uids].map((adminUid) =>
+        sendNotificationToUser(
+          adminUid,
+          'ADMIN',
+          {
+            title: 'SOS incident',
+            body: 'A passenger SOS was submitted. Open Safety Support to review.',
+            data: { screen: 'AdminSafety', incidentId },
+          },
+          {
+            eventType: 'SAFETY_OPS',
+            subjectId: incidentId,
+            tripId: tripId || undefined,
+            idempotencyKey: `SAFETY_OPS-${incidentId}-${adminUid}`,
+          }
+        )
+      )
+    );
+  } catch (err: any) {
+    console.warn('[NotificationService] notifySafetySosToOps admin fan-out:', err.message);
+  }
+}
+
+export async function notifySafetyUpdate(
+  passengerUid: string,
+  incidentId: string,
+  statusLabel: string
+): Promise<void> {
+  await sendNotificationToUser(
+    passengerUid,
+    'PASSENGER',
+    {
+      title: 'Safety incident update',
+      body: `Your safety incident status is now ${statusLabel}.`,
+      data: { screen: 'Safety', incidentId },
+    },
+    {
+      eventType: 'SAFETY_UPDATE',
+      subjectId: incidentId,
+      idempotencyKey: `SAFETY_UPDATE-${incidentId}-${statusLabel}`,
+    }
+  );
+}
+
+export async function notifyAccountEvent(
+  uid: string,
+  role: string,
+  kind: 'ACCOUNT_VERIFICATION' | 'DOCUMENT_EXPIRY' | 'SUBSCRIPTION_REMINDER' | 'INSPECTION_UPDATE',
+  subjectId: string,
+  title: string,
+  body: string
+): Promise<void> {
+  await sendNotificationToUser(
+    uid,
+    role,
+    { title, body, data: { screen: 'Account' } },
+    { eventType: kind, subjectId, idempotencyKey: `${kind}-${uid}-${subjectId}` }
+  );
 }
 
 // ─── Device token management ──────────────────────────────────────────────────

@@ -46,24 +46,51 @@ function mapProviderStatus(status: string | undefined): TaxiPushDelivery {
   }
 }
 
+function mapTaxiEventType(type: string):
+  | 'TAXI_BOOKING'
+  | 'TAXI_CANCEL'
+  | 'TAXI_BOARDING'
+  | 'TAXI_DEPARTURE'
+  | 'FLEET_INVITE'
+  | 'FLEET_ACTIVATION'
+  | 'SAFETY_UPDATE'
+  | 'ACCOUNT_VERIFICATION'
+  | 'BROADCAST_ANNOUNCEMENT' {
+  const t = String(type || '').toUpperCase();
+  if (t.includes('CANCEL') || t.includes('DECLINE')) return 'TAXI_CANCEL';
+  if (t.includes('BOARD') || t.includes('PAYMENT') || t.includes('CONFIRM')) return 'TAXI_BOARDING';
+  if (t.includes('DEPART') || t.includes('REMIND')) return 'TAXI_DEPARTURE';
+  if (t.includes('FLEET') && t.includes('INVITE')) return 'FLEET_INVITE';
+  if (t.includes('FLEET') || t.includes('ACTIV')) return 'FLEET_ACTIVATION';
+  if (t.includes('INCIDENT') || t.includes('SOS') || t.includes('SAFETY')) return 'SAFETY_UPDATE';
+  if (t.includes('APPLICATION') || t.includes('VERIFY') || t.includes('CERT') || t.includes('INSPECT')) {
+    return 'ACCOUNT_VERIFICATION';
+  }
+  if (t.includes('BOOK') || t.includes('SEAT') || t.includes('REQUEST') || t.includes('ACCEPT')) {
+    return 'TAXI_BOOKING';
+  }
+  return 'BROADCAST_ANNOUNCEMENT';
+}
+
 async function attemptPush(
   uid: string,
   type: string,
   title: string,
   body: string
 ): Promise<TaxiPushDelivery> {
-  if (isEmulatorNotifyRuntime()) {
-    return 'EMULATOR_SKIP';
-  }
+  // Always go through notificationService so inbox is written even under emulator (EMULATOR_SKIP).
   try {
     const mod = await import('../services/notificationService');
+    const eventType = mapTaxiEventType(type);
+    const stable = createHash('sha256').update(`${type}|${uid}|${title}|${body}`).digest('hex').slice(0, 20);
     const status = await mod.sendNotificationToUser(
       uid,
       'TAXI_USER',
-      { title, body, data: { taxiType: type } },
+      { title, body, data: { taxiType: type, screen: 'TaxiHome' } },
       {
-        eventType: 'BROADCAST_ANNOUNCEMENT',
-        idempotencyKey: `taxi-${type}-${uid}-${createHash('sha256').update(`${title}|${body}|${now()}`).digest('hex').slice(0, 16)}`,
+        eventType,
+        subjectId: type,
+        idempotencyKey: `taxi-${eventType}-${uid}-${stable}`,
       }
     );
     return mapProviderStatus(status);

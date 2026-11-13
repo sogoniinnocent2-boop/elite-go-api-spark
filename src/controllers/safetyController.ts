@@ -79,6 +79,14 @@ export async function triggerPassengerSos(req: AuthenticatedRequest, res: Respon
       return { incidentId: newIncidentRef.id, status: 'SUBMITTED', ...sosHonestyFields() };
     });
 
+    // Authoritative alert fan-out (inbox + FCM or EMULATOR_SKIP). Never blocks SOS response.
+    try {
+      const { notifySafetySosToOps } = await import('../services/notificationService');
+      await notifySafetySosToOps(result.incidentId, passengerUid, tripId || null);
+    } catch (notifyErr: any) {
+      console.warn('[SOS] notifySafetySosToOps failed:', notifyErr?.message);
+    }
+
     res.status(200).json(result);
   } catch (error: any) {
     const msg = error.message || '';
@@ -121,6 +129,16 @@ export async function updateSafetyIncidentStatus(req: AuthenticatedRequest, res:
   });
 
   await logAdminAction(adminUid, `UPDATE_INCIDENT_STATUS_${newStatus}`, 'safety_incidents', trimmedIncidentId, { status: newStatus });
+
+  try {
+    const passengerUid = String(incidentSnap.data()?.passengerUid || '');
+    if (passengerUid) {
+      const { notifySafetyUpdate } = await import('../services/notificationService');
+      await notifySafetyUpdate(passengerUid, trimmedIncidentId, String(newStatus));
+    }
+  } catch (notifyErr: any) {
+    console.warn('[SOS] notifySafetyUpdate failed:', notifyErr?.message);
+  }
 
   res.status(200).json({ success: true, incidentId: trimmedIncidentId, status: newStatus });
 }
