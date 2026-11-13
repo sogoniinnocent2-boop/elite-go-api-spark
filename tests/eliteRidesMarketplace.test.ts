@@ -4,6 +4,7 @@ import {
   MARKETPLACE_QUOTE_CATEGORY_IDS,
   isRideCategoryId,
   computeCategoryFareZar,
+  createFareQuote,
 } from '../src/services/fareQuoteService';
 
 describe('Elite Rides marketplace schemas', () => {
@@ -113,6 +114,24 @@ describe('Ride Now marketplace fare categories', () => {
     expect(isRideCategoryId('priority')).toBe(true);
     expect(computeCategoryFareZar('priority', 10)).toBeGreaterThan(0);
     expect(isRideCategoryId('send')).toBe(false);
+  });
+
+  it('describes Female Only as a server eligibility flag and does not publish gender', async () => {
+    const quote = await createFareQuote({
+      passengerUid: 'quote-pax',
+      pickup: { latitude: -25.62, longitude: 27.24, address: 'Pickup' },
+      destination: { latitude: -25.67, longitude: 27.242, address: 'Dropoff' },
+      distanceKm: 8,
+      routeIsEstimated: false,
+      selectedCategory: 'female_only',
+    });
+    const female = quote.categories.find((c) => c.id === 'female_only');
+    expect(female?.femaleOnly).toBe(true);
+    expect(female?.description.toLowerCase()).toContain('marked eligible');
+    expect(female?.description.toLowerCase()).toContain('gender is not shown publicly');
+    expect(female?.description.toLowerCase()).not.toContain('opt-in');
+    expect(female?.breakdown.note.toLowerCase()).not.toContain('opt-in');
+    expect(female).not.toHaveProperty('gender');
   });
 
   it('keeps a Priority tariff for existing bookings above Fast', () => {

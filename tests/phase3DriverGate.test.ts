@@ -1,9 +1,11 @@
+import crypto from 'crypto';
 import request from 'supertest';
 import app from '../src/app';
 import { db } from '../src/config/firebase';
 import { evaluateEliteDriverEligibility, DiscSnapshot } from '../src/services/driverOnlineEligibility';
 import { categoryEligibility, parseEligibilityPatch } from '../src/services/dispatchEligibility';
-import { tripRequestBody } from '../src/services/notificationService';
+import { getMatchedOffers } from '../src/services/driverPortalService';
+import { drainPendingNotifications, notifyTripRequested, tripRequestBody } from '../src/services/notificationService';
 import { parseVehicleChanges, requiresRecertification } from '../src/services/vehicleChangeService';
 import { compliantEliteDriver, seedActiveDisc, seedCompliantEliteDriver } from './fixtures/eliteDriver';
 
@@ -280,5 +282,75 @@ describe('Phase 3 server gates over the API (emulator)', () => {
     expect(user.vehicleInfo.eliteScanStatus).toBe('INCOMPLETE_UPLOAD');
     expect(user.isOnline).toBe(false);
     expect((await request(app).post(decidePath).set(auth(admin)).send({ decision: 'APPROVED' })).status).toBe(409);
+  });
+
+  it('keeps Female Only out of the feed and the notification fan-out until the flag is true', async () => {
+    const lat = -70.5123;
+    const lng = 40.2567;
+    const loc = () => ({ latitude: lat, longitude: lng, updatedAt: Date.now() });
+    const deniedUid = `${run}-fo-feed-no`;
+    const allowedUid = `${run}-fo-feed-yes`;
+    await seedCompliantEliteDriver(deniedUid, { isOnline: true, lastKnownLocation: loc() });
+
+    async function broadcastCount(tripId: string, address: string) {
+      await notifyTripRequested(tripId, passenger, address, {
+        rideCategory: 'female_only',
+        pickupLatitude: lat,
+        pickupLongitude: lng,
+      });
+      await drainPendingNotifications();
+      const logId = crypto.createHash('sha256').update(`TRIP_REQUESTED-${tripId}-broadcast`).digest('hex').slice(0, 20);
+      const snap = await db.collection('notificationLogs').doc(logId).get();
+      expect(snap.exists).toBe(true);
+      expect(String(snap.data()!.body)).not.toContain(address);
+      return snap.data()!.tokenCount as number;
+    }
+
+    const hiddenTrip = `${run}-trip-fo-hidden`;
+    await db.collection('trips').doc(hiddenTrip).set({
+      passengerUid: passenger,
+      status: 'REQUESTED',
+      rideCategory: 'female_only',
+      tripCategory: 'LOCAL',
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 10 * 60 * 1000,
+      fareEstimate: 80,
+      distanceKm: 3,
+      pickupLocation: { latitude: lat, longitude: lng, address: 'Remote pickup hidden' },
+      destination: { latitude: lat + 0.02, longitude: lng, address: 'Remote dropoff' },
+    });
+    const withoutFlag = await broadcastCount(hiddenTrip, 'Remote pickup hidden');
+
+    await seedCompliantEliteDriver(allowedUid, { isOnline: true, lastKnownLocation: loc(), femaleOnlyEligible: true });
+    const shownTrip = `${run}-trip-fo-shown`;
+    await db.collection('trips').doc(shownTrip).set({
+      passengerUid: passenger,
+      status: 'REQUESTED',
+      rideCategory: 'female_only',
+      tripCategory: 'LOCAL',
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 10 * 60 * 1000,
+      fareEstimate: 80,
+      distanceKm: 3,
+      pickupLocation: { latitude: lat, longitude: lng, address: 'Remote pickup shown' },
+      destination: { latitude: lat + 0.02, longitude: lng, address: 'Remote dropoff' },
+    });
+    await db.collection('users').doc(deniedUid).set({ lastKnownLocation: loc() }, { merge: true });
+    await db.collection('users').doc(allowedUid).set({ lastKnownLocation: loc() }, { merge: true });
+
+    const withFlag = await broadcastCount(shownTrip, 'Remote pickup shown');
+    expect(withFlag).toBe(withoutFlag + 1);
+
+    const hidden = await getMatchedOffers(deniedUid);
+    const shown = await getMatchedOffers(allowedUid);
+    expect(hidden.offers.map((o) => o.tripId)).not.toContain(shownTrip);
+    expect(hidden.offers.map((o) => o.tripId)).not.toContain(hiddenTrip);
+    const offer = shown.offers.find((o) => o.tripId === shownTrip);
+    expect(offer).toBeTruthy();
+    expect(offer).not.toHaveProperty('gender');
+    expect(offer).not.toHaveProperty('femaleOnlyEligible');
+
+    await db.collection('trips').doc(hiddenTrip).update({ status: 'CANCELLED' });
+    await db.collection('trips').doc(shownTrip).update({ status: 'CANCELLED' });
   });
 });

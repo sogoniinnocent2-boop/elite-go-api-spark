@@ -85,7 +85,7 @@ const CATEGORY_TARIFF: Record<
   },
   female_only: {
     name: 'Female Only',
-    description: 'Matched only with eligible female drivers (opt-in) — gender is not shown publicly',
+    description: 'Only drivers marked eligible can be matched. Gender is not shown publicly.',
     capacity: '4 seats',
     baseZar: 42,
     perKmZar: 14.5,
@@ -213,7 +213,7 @@ export async function createFareQuote(input: FareQuoteRequest) {
         passengerCount,
         routeIsEstimated: input.routeIsEstimated === true,
         note: tariff.femaleOnly
-          ? 'Eligible female drivers only — gender is not exposed publicly.'
+          ? 'Only drivers marked eligible can be matched. Gender is not exposed publicly.'
           : tariff.dispatchPriority
             ? 'Higher dispatch priority — arrival time is not guaranteed.'
             : tariff.priorityMatching
