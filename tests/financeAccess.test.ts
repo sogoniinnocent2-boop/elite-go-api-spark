@@ -57,10 +57,11 @@ async function signIn(email: string): Promise<string> {
 describe('Company finance API authorisation', () => {
   const tokens = new Map<string, string>();
 
+  // Auth emulator sign-up for 8 roles can exceed the default 30s under parallel pilot load.
   beforeAll(async () => {
     const roles = ['FOUNDER', 'SUPER_ADMIN', ...STAFF];
     for (const role of roles) {
-      const email = `${role.toLowerCase()}-${Date.now()}@finance-test.elitego`;
+      const email = `${role.toLowerCase()}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}@finance-test.elitego`;
       const token = await signIn(email);
       const decoded = await admin.auth().verifyIdToken(token);
       await db.collection('admin_users').doc(decoded.uid).set({
@@ -82,7 +83,7 @@ describe('Company finance API authorisation', () => {
       });
       tokens.set(role, token);
     }
-  });
+  }, 120000);
 
   it('returns 401 when the caller is unauthenticated', async () => {
     for (const path of PATHS) {
