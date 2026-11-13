@@ -663,10 +663,28 @@ router.post('/bookings/:bookingId/cancel', authenticate, asyncRoute(async (req, 
   res.json(await taxi.cancelBooking(db, req.uid!, req.params.bookingId, req.body || {}));
 }));
 
+/** Taxi Scan inspection pack (not boarding QR). */
+router.post('/inspection-scans', authenticate, asyncRoute(async (req, res) => {
+  res.status(201).json(await taxi.submitInspectionScan(db, req.uid!, req.body || {}));
+}));
+
+router.get('/inspection-scans/latest', authenticate, asyncRoute(async (req, res) => {
+  res.json(await taxi.getLatestInspectionScan(db, req.uid!));
+}));
+
+/** Backward-compatible alias used by older clients looking for /taxi/scan/latest. */
+router.get('/scan/latest', authenticate, asyncRoute(async (req, res) => {
+  res.json(await taxi.getLatestInspectionScan(db, req.uid!));
+}));
+
+router.post('/admin/inspection-scans/:scanId/decide', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
+  res.json(await taxi.decideInspectionScan(db, req.uid!, req.params.scanId, req.body || {}));
+}));
+
 router.post('/scan', authenticate, asyncRoute(async (req, res) => {
   const parsed = parseTicketPayload(String(req.body?.payload || req.body?.qrPayload || req.body?.token || ''));
   if (!parsed) {
-    throw new TaxiError(400, 'BAD_TICKET', 'This QR code is not an Elite Taxi boarding ticket.');
+    throw new TaxiError(400, 'BAD_TICKET', 'This QR code is not an Elite Taxi boarding ticket. Use POST /taxi/inspection-scans for vehicle inspections.');
   }
   res.json(await taxi.scanTicket(db, req.uid!, parsed.bookingId, parsed.token));
 }));

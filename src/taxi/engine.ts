@@ -50,6 +50,8 @@ export const COL = {
   bookings: 'taxi_bookings',
   cash: 'taxi_cash_records',
   inspections: 'taxi_inspections',
+  /** Driver/fleet-submitted photo inspection packs awaiting safety review (API-owned). */
+  inspectionScans: 'taxi_inspection_scans',
   subscriptions: 'taxi_subscriptions',
   incidents: 'taxi_incidents',
   notifications: 'taxi_notifications',
@@ -692,6 +694,207 @@ export async function recordInspection(db: TaxiDb, inspectorUid: string, body: R
   await db.set(COL.vehicles, vehicle.vehicleId, vehicle);
   await audit(db, inspectorUid, 'INSPECTION_RECORDED', { inspectionId, vehicleId: vehicle.vehicleId, critical });
   return inspection;
+}
+
+const REQUIRED_TAXI_SCAN_VIEWS = [
+  'vehicle_front',
+  'vehicle_rear',
+  'vehicle_left',
+  'vehicle_right',
+  'passenger_seats',
+  'taxi_meter',
+  'licence_disc',
+  'association_permit',
+] as const;
+
+function publicInspectionScan(row: Record<string, any>) {
+  return {
+    scanId: row.scanId,
+    taxiDriverUid: row.taxiDriverUid,
+    fleetId: row.fleetId || null,
+    vehicleId: row.vehicleId || null,
+    vehicleRegistration: row.vehicleRegistration || '',
+    kind: row.kind || 'INITIAL',
+    reviewStatus: row.reviewStatus || 'AWAITING_MANUAL_REVIEW',
+    rejectionReason: row.rejectionReason || null,
+    correctionInstructions: row.correctionInstructions || null,
+    photos: Array.isArray(row.photos) ? row.photos : [],
+    createdAt: row.createdAt || null,
+    reviewedAt: row.reviewedAt || null,
+    reviewedBy: row.reviewedBy || null,
+    note:
+      row.note ||
+      'Taxi Scan is queued for an authorised safety reviewer. Submitting photos does not set Fresh Certified.',
+  };
+}
+
+/**
+ * Driver/fleet owner submits a Taxi Scan photo pack for manual review.
+ * Does not award Fresh Certified — only /admin decide / recordInspection may.
+ */
+export async function submitInspectionScan(db: TaxiDb, uid: string, body: Record<string, any>) {
+  const vehicleRegistration = clip(String(body.vehicleRegistration || ''), 32).toUpperCase();
+  if (!vehicleRegistration) {
+    throw new TaxiError(400, 'REGISTRATION_REQUIRED', 'vehicleRegistration is required.');
+  }
+  const kind = String(body.kind || 'INITIAL').toUpperCase();
+  if (!['INITIAL', 'PERIODIC_RENEWAL', 'RESUBMISSION'].includes(kind)) {
+    throw new TaxiError(400, 'BAD_KIND', 'kind must be INITIAL, PERIODIC_RENEWAL, or RESUBMISSION.');
+  }
+  const photosIn = Array.isArray(body.photos) ? body.photos : [];
+  const byKey = new Map<string, Record<string, any>>();
+  for (const raw of photosIn) {
+    if (!raw || typeof raw !== 'object') continue;
+    const viewKey = String(raw.viewKey || '').trim();
+    if (!viewKey) continue;
+    byKey.set(viewKey, {
+      viewKey,
+      storagePath: String(raw.storagePath || ''),
+      capturedAt: Number(raw.capturedAt) || now(),
+      mimeType: String(raw.mimeType || 'image/jpeg'),
+      byteSize: Number(raw.byteSize) || 0,
+      sha256: String(raw.sha256 || '').slice(0, 64),
+    });
+  }
+  const missing = REQUIRED_TAXI_SCAN_VIEWS.filter((k) => !byKey.has(k));
+  if (missing.length) {
+    throw new TaxiError(
+      400,
+      'PHOTOS_INCOMPLETE',
+      `Capture all required Taxi Scan views before submitting: ${missing.join(', ')}`
+    );
+  }
+
+  let vehicleId = String(body.vehicleId || '').trim() || null;
+  let vehicle: Record<string, any> | null = vehicleId ? await db.get(COL.vehicles, vehicleId) : null;
+  if (!vehicle) {
+    const all = await db.list(COL.vehicles);
+    vehicle =
+      all
+        .map((r) => r.data)
+        .find(
+          (v) =>
+            String(v.registration || '').toUpperCase() === vehicleRegistration &&
+            (v.ownerUid === uid || v.assignedDriverUid === uid)
+        ) || null;
+    vehicleId = vehicle?.vehicleId || null;
+  }
+  if (vehicle && vehicle.ownerUid !== uid && vehicle.assignedDriverUid !== uid) {
+    throw new TaxiError(403, 'NOT_YOUR_VEHICLE', 'You can only submit a Taxi Scan for a vehicle you own or are assigned to.');
+  }
+
+  const scanId = id('tscan');
+  const scan = {
+    scanId,
+    taxiDriverUid: uid,
+    fleetId: body.fleetId ? String(body.fleetId) : vehicle?.fleetId || null,
+    vehicleId,
+    vehicleRegistration,
+    kind,
+    reviewStatus: 'AWAITING_MANUAL_REVIEW',
+    rejectionReason: null,
+    correctionInstructions: null,
+    photos: REQUIRED_TAXI_SCAN_VIEWS.map((k) => byKey.get(k)),
+    createdAt: now(),
+    reviewedAt: null,
+    reviewedBy: null,
+    note: 'API-owned Taxi Scan. Client Firestore/Storage writes are not used. Fresh Certified requires authorised decide.',
+  };
+  await db.set(COL.inspectionScans, scanId, scan);
+  if (vehicle && vehicleId) {
+    vehicle.inspectionStatus = 'AWAITING_MANUAL_REVIEW';
+    vehicle.lastScanId = scanId;
+    vehicle.updatedAt = now();
+    await db.set(COL.vehicles, vehicleId, vehicle);
+  }
+  await audit(db, uid, 'TAXI_INSPECTION_SCAN_SUBMITTED', {
+    scanId,
+    vehicleId,
+    vehicleRegistration,
+    photosCount: REQUIRED_TAXI_SCAN_VIEWS.length,
+  });
+  return { scan: publicInspectionScan(scan) };
+}
+
+export async function getLatestInspectionScan(db: TaxiDb, uid: string) {
+  const rows = await db.list(COL.inspectionScans);
+  const mine = rows
+    .map((r) => r.data)
+    .filter((row) => row.taxiDriverUid === uid)
+    .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+  const latest = mine[0] || null;
+  return { scan: latest ? publicInspectionScan(latest) : null };
+}
+
+/**
+ * Safety/ops decide on a submitted Taxi Scan. Approve runs recordInspection (Fresh Certified path).
+ */
+export async function decideInspectionScan(
+  db: TaxiDb,
+  actorUid: string,
+  scanId: string,
+  body: Record<string, any>
+) {
+  const scan = await db.get(COL.inspectionScans, scanId);
+  if (!scan) throw new TaxiError(404, 'SCAN_NOT_FOUND', 'Taxi Scan not found.');
+  if (scan.reviewStatus !== 'AWAITING_MANUAL_REVIEW' && scan.reviewStatus !== 'CORRECTIONS_REQUESTED') {
+    throw new TaxiError(409, 'SCAN_NOT_PENDING', `Scan is already ${scan.reviewStatus}.`);
+  }
+  const decision = String(body.decision || '').toUpperCase();
+  if (!['APPROVE', 'REJECT', 'REQUEST_CORRECTIONS'].includes(decision)) {
+    throw new TaxiError(400, 'BAD_DECISION', 'decision must be APPROVE, REJECT, or REQUEST_CORRECTIONS.');
+  }
+  if (decision === 'APPROVE') {
+    if (!scan.vehicleId) {
+      throw new TaxiError(409, 'VEHICLE_REQUIRED', 'This scan has no linked vehicleId. Link a vehicle before approving.');
+    }
+    const inspection = await recordInspection(db, actorUid, {
+      vehicleId: scan.vehicleId,
+      outcome: 'PASS',
+      defects: [],
+      nextInspectionDate: body.nextInspectionDate || null,
+    });
+    scan.reviewStatus = 'APPROVED';
+    scan.reviewedAt = now();
+    scan.reviewedBy = actorUid;
+    scan.rejectionReason = null;
+    scan.correctionInstructions = null;
+    scan.linkedInspectionId = inspection.inspectionId;
+    await db.set(COL.inspectionScans, scanId, scan);
+    await audit(db, actorUid, 'TAXI_INSPECTION_SCAN_APPROVED', { scanId, inspectionId: inspection.inspectionId });
+    return { scan: publicInspectionScan(scan), inspection };
+  }
+  if (decision === 'REJECT') {
+    const reason = clip(String(body.reason || ''), 400);
+    if (!reason) throw new TaxiError(400, 'REASON_REQUIRED', 'reason is required when rejecting.');
+    scan.reviewStatus = 'REJECTED';
+    scan.rejectionReason = reason;
+    scan.correctionInstructions = null;
+    scan.reviewedAt = now();
+    scan.reviewedBy = actorUid;
+    await db.set(COL.inspectionScans, scanId, scan);
+    if (scan.vehicleId) {
+      const vehicle = await db.get(COL.vehicles, scan.vehicleId);
+      if (vehicle) {
+        vehicle.inspectionStatus = 'REJECTED';
+        vehicle.updatedAt = now();
+        await db.set(COL.vehicles, scan.vehicleId, vehicle);
+      }
+    }
+    await audit(db, actorUid, 'TAXI_INSPECTION_SCAN_REJECTED', { scanId, reason });
+    return { scan: publicInspectionScan(scan) };
+  }
+  const instructions = clip(String(body.correctionInstructions || body.reason || ''), 400);
+  if (!instructions) {
+    throw new TaxiError(400, 'INSTRUCTIONS_REQUIRED', 'correctionInstructions are required.');
+  }
+  scan.reviewStatus = 'CORRECTIONS_REQUESTED';
+  scan.correctionInstructions = instructions;
+  scan.reviewedAt = now();
+  scan.reviewedBy = actorUid;
+  await db.set(COL.inspectionScans, scanId, scan);
+  await audit(db, actorUid, 'TAXI_INSPECTION_SCAN_CORRECTIONS', { scanId });
+  return { scan: publicInspectionScan(scan) };
 }
 
 export async function reviewOperator(
