@@ -12,11 +12,11 @@ import { admin, db } from '../src/config/firebase';
 
 describe('Alert channels', () => {
   it('maps event types to distinct channels and categories', () => {
-    expect(channelForEvent('TRIP_REQUESTED')).toBe('ride_requests');
-    expect(channelForEvent('CHAT_MESSAGE')).toBe('messages');
-    expect(channelForEvent('SAFETY_SOS')).toBe('safety_emergency');
-    expect(channelForEvent('PAYMENT_SUCCESS')).toBe('payments');
-    expect(channelForEvent('TAXI_BOOKING')).toBe('taxi_fleet');
+    expect(channelForEvent('TRIP_REQUESTED')).toBe('eg_ride_requests_v2');
+    expect(channelForEvent('CHAT_MESSAGE')).toBe('eg_messages_v2');
+    expect(channelForEvent('SAFETY_SOS')).toBe('eg_safety_emergency_v2');
+    expect(channelForEvent('PAYMENT_SUCCESS')).toBe('eg_payments_v2');
+    expect(channelForEvent('TAXI_BOOKING')).toBe('eg_taxi_fleet_v2');
     expect(categoryForEvent('TRIP_ACCEPTED')).toBe('RIDES');
     expect(categoryForEvent('DOCUMENT_EXPIRY')).toBe('ACCOUNT');
   });

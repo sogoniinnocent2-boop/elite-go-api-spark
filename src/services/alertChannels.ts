@@ -1,9 +1,7 @@
 /**
- * Elite Go notification channel + category mapping (Phase 2–3).
- * Channel IDs must match Android NotificationChannels.
+ * Elite Go notification channel + category mapping.
+ * Channel IDs must match Android NotificationChannels v2 (`eg_*_v2`).
  */
-
-import type { NotificationEventType } from './notificationService';
 
 export type AlertCategory =
   | 'RIDES'
@@ -15,24 +13,20 @@ export type AlertCategory =
   | 'GENERAL';
 
 export type AndroidChannelId =
-  | 'ride_requests'
-  | 'ride_updates'
-  | 'messages'
-  | 'calls'
-  | 'payments'
-  | 'taxi_fleet'
-  | 'safety_emergency'
-  | 'account_verification'
-  | 'general_updates'
-  /** Legacy aliases kept for older client installs */
-  | 'trip_updates'
-  | 'chat_messages'
-  | 'announcements';
+  | 'eg_ride_requests_v2'
+  | 'eg_ride_updates_v2'
+  | 'eg_messages_v2'
+  | 'eg_calls_v2'
+  | 'eg_payments_v2'
+  | 'eg_taxi_fleet_v2'
+  | 'eg_safety_emergency_v2'
+  | 'eg_account_verification_v2'
+  | 'eg_general_updates_v2';
 
 export function channelForEvent(eventType: string): AndroidChannelId {
   switch (eventType) {
     case 'TRIP_REQUESTED':
-      return 'ride_requests';
+      return 'eg_ride_requests_v2';
     case 'TRIP_ACCEPTED':
     case 'DRIVER_APPROACHING':
     case 'DRIVER_ARRIVED':
@@ -44,55 +38,55 @@ export function channelForEvent(eventType: string): AndroidChannelId {
     case 'TRIP_OFFER_EXPIRED':
     case 'PICKUP_CHANGED':
     case 'SCHEDULED_RIDE_REMINDER':
-      return 'ride_updates';
+      return 'eg_ride_updates_v2';
     case 'CHAT_MESSAGE':
-      return 'messages';
+      return 'eg_messages_v2';
     case 'INCOMING_CALL':
-      return 'calls';
+      return 'eg_calls_v2';
     case 'PAYMENT_SUCCESS':
     case 'PAYMENT_FAILED':
     case 'PAYMENT_REFUND':
     case 'EARNINGS_UPDATE':
-      return 'payments';
+      return 'eg_payments_v2';
     case 'TAXI_BOOKING':
     case 'TAXI_CANCEL':
     case 'TAXI_BOARDING':
     case 'TAXI_DEPARTURE':
     case 'FLEET_INVITE':
     case 'FLEET_ACTIVATION':
-      return 'taxi_fleet';
+      return 'eg_taxi_fleet_v2';
     case 'SAFETY_SOS':
     case 'SAFETY_UPDATE':
     case 'SAFETY_OPS':
-      return 'safety_emergency';
+      return 'eg_safety_emergency_v2';
     case 'ACCOUNT_VERIFICATION':
     case 'DOCUMENT_EXPIRY':
     case 'SUBSCRIPTION_REMINDER':
     case 'INSPECTION_UPDATE':
-      return 'account_verification';
+      return 'eg_account_verification_v2';
     case 'BROADCAST_ANNOUNCEMENT':
     case 'FOUNDER_REPLY':
     case 'SERVICE_FAILURE':
     default:
-      return 'general_updates';
+      return 'eg_general_updates_v2';
   }
 }
 
 export function categoryForEvent(eventType: string): AlertCategory {
   switch (channelForEvent(eventType)) {
-    case 'ride_requests':
-    case 'ride_updates':
+    case 'eg_ride_requests_v2':
+    case 'eg_ride_updates_v2':
       return 'RIDES';
-    case 'messages':
-    case 'calls':
+    case 'eg_messages_v2':
+    case 'eg_calls_v2':
       return 'MESSAGES';
-    case 'payments':
+    case 'eg_payments_v2':
       return 'PAYMENTS';
-    case 'safety_emergency':
+    case 'eg_safety_emergency_v2':
       return 'SAFETY';
-    case 'taxi_fleet':
+    case 'eg_taxi_fleet_v2':
       return 'TAXI';
-    case 'account_verification':
+    case 'eg_account_verification_v2':
       return 'ACCOUNT';
     default:
       return 'GENERAL';
