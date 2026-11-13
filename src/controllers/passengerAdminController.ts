@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import { AuthenticatedRequest } from '../middleware/auth';
 import { db } from '../config/firebase';
 import { logAdminAction } from '../audit/auditLogger';
+import { sosHonestyFields } from '../safety/sosHonesty';
 
 function mapErr(error: any, res: Response) {
   const msg = String(error?.message || 'Request failed.');
@@ -46,7 +47,14 @@ export async function listPassengerSosIncidents(_req: AuthenticatedRequest, res:
   try {
     const snap = await db.collection('safety_incidents').limit(150).get();
     const incidents = snap.docs
-      .map((d) => ({ id: d.id, ...d.data() }))
+      .map((d) => {
+        const row = { id: d.id, ...d.data() } as Record<string, any>;
+        return {
+          ...row,
+          type: row.type || row.incidentType || null,
+          ...sosHonestyFields(),
+        };
+      })
       .filter((row: any) => {
         const type = String(row.type || row.incidentType || '').toUpperCase();
         const source = String(row.source || '').toUpperCase();

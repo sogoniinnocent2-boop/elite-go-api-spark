@@ -17,7 +17,8 @@ export const SERVICE_OWNERSHIP = {
     cloudFunctions: ['triggerPassengerSos'],
     note:
       'FREEZE 2026-11-12: Current Android passenger SOS uses Express POST /api/v1/safety/sos (SafetyRepositoryImpl). ' +
-      'Creates safety_incidents for Elite Go Safety Operations — does NOT auto-dispatch police/ambulance. ' +
+      'Creates safety_incidents for Elite Go operations — does NOT contact police or ambulance. ' +
+      'Confirmation: incident recorded; call 10111 or 112. ' +
       'Legacy callable triggerPassengerSos remains deployed for old clients; new work must not call it. ' +
       'Do not delete the Function until all callable consumers are migrated.',
   },

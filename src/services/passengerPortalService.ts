@@ -556,7 +556,8 @@ export async function runPersonalAssistant(passengerUid: string, prompt: string)
   } else if (q.includes('cancel')) {
     reply = 'Open the Cancellation Centre on your active trip or Activity card, choose a reason, then confirm. Policies may apply after the driver accepts.';
   } else if (q.includes('sos') || q.includes('emergency')) {
-    reply = 'Open Safety Centre → hold SOS. Verified emergency contacts can receive share links. SOS creates an incident for Elite Go support — it does not auto-dial 10111 unless a dispatch provider is connected.';
+    reply =
+      'Open Safety Centre and hold SOS. Verified emergency contacts can receive share links. Incident recorded for Elite Go operations. Elite Go does not contact the police or an ambulance. If you are in danger, call 10111 or 112.';
   } else if (q.includes('fare') || q.includes('price')) {
     reply = 'Fares are quoted by the server before you request. Look for the fare breakdown and protection badge on the booking sheet.';
   } else if (q.includes('reward') || q.includes('point')) {
@@ -584,7 +585,7 @@ export async function runPersonalAssistant(passengerUid: string, prompt: string)
       'Open Promotions under Services, enter a voucher code, then Validate. Invalid or expired codes are rejected by the server — Elite Go never invents a discount.';
   } else if (q.includes('check-in') || q.includes('check in') || q.includes('feel safe')) {
     reply =
-      'During an active trip, open Safety Centre → Safety Check-In. Feeling unsafe creates a support incident for Elite Go operations; it does not auto-dial 10111.';
+      'During an active trip, open Safety Centre → Safety Check-In. Feeling unsafe creates a support incident for Elite Go operations. It does not contact the police or an ambulance. If you are in danger, call 10111 or 112.';
   } else if (q.includes('preference') || q.includes('cabin') || q.includes('quiet ride')) {
     reply =
       'Open Ride Preferences under Services to save cabin notes and driver notes. Preferences sync to your passenger profile for future trips.';

@@ -3,6 +3,7 @@ import { AuthenticatedRequest } from '../middleware/auth';
 import { db } from '../config/firebase';
 import { FieldValue } from 'firebase-admin/firestore';
 import { logAdminAction } from '../audit/auditLogger';
+import { sosHonestyFields } from '../safety/sosHonesty';
 
 export async function triggerPassengerSos(req: AuthenticatedRequest, res: Response): Promise<void> {
   const passengerUid = req.uid!;
@@ -17,14 +18,17 @@ export async function triggerPassengerSos(req: AuthenticatedRequest, res: Respon
   try {
     const result = await db.runTransaction(async (transaction) => {
       const existingQuery = await db.collection('safety_incidents')
-        .where('passengerUid', '==', passengerUid)
         .where('idempotencyKey', '==', trimmedRequestId)
-        .limit(1)
+        .limit(5)
         .get();
+      const existingDoc = existingQuery.docs.find((doc) => doc.data()?.passengerUid === passengerUid);
 
-      if (!existingQuery.empty) {
-        const existingDoc = existingQuery.docs[0];
-        return { incidentId: existingDoc.id };
+      if (existingDoc) {
+        return {
+          incidentId: existingDoc.id,
+          status: existingDoc.data()?.status || 'SUBMITTED',
+          ...sosHonestyFields(),
+        };
       }
 
       let driverUid = null;
@@ -61,8 +65,9 @@ export async function triggerPassengerSos(req: AuthenticatedRequest, res: Respon
         tripId: tripId || null,
         driverUid,
         incidentType: 'SOS_ALERT',
-        description: 'Passenger triggered emergency SOS alert.',
+        description: 'Passenger recorded an SOS incident for Elite Go operations.',
         status: 'SUBMITTED',
+        ...sosHonestyFields(),
         idempotencyKey: trimmedRequestId,
         passengerLocation: currentLocation || null,
         pickupLocation,
@@ -71,7 +76,7 @@ export async function triggerPassengerSos(req: AuthenticatedRequest, res: Respon
       };
 
       transaction.set(newIncidentRef, incidentData);
-      return { incidentId: newIncidentRef.id };
+      return { incidentId: newIncidentRef.id, status: 'SUBMITTED', ...sosHonestyFields() };
     });
 
     res.status(200).json(result);

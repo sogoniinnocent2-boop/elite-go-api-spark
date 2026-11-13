@@ -1,3 +1,5 @@
+import { SOS_INCIDENT_CONFIRMATION } from '../safety/sosHonesty';
+
 /**
  * Elite Taxi domain rules. Pure functions only.
  * Seat inventory, booking status, cash labels and activation are decided here
@@ -129,6 +131,18 @@ export function cashLabel(status: CashStatus | string | null | undefined): strin
 /** Passenger fares are never an electronic payment. */
 export function isElectronicPaymentLabel(label: string): boolean {
   return /\b(paid|card|eft|wallet)\b/i.test(label);
+}
+
+/**
+ * Pay-before-board waiver. The stored record must name who allowed it, why, and when.
+ * A bare authorised flag is not an audited exception.
+ */
+export function isAuditedBoardingException(exception: Record<string, any> | null | undefined): boolean {
+  if (!exception || exception.authorised !== true) return false;
+  const by = String(exception.by || '').trim();
+  const reason = String(exception.reason || '').trim();
+  const at = Number(exception.at);
+  return by.length > 0 && reason.length >= 8 && Number.isFinite(at) && at > 0;
 }
 
 export function releaseExpiredSeats(seats: SeatCell[], now: number): SeatCell[] {
@@ -508,13 +522,16 @@ export function sosView(incident: Record<string, any>) {
     incidentId: incident.incidentId,
     status: incident.status || 'SUBMITTED',
     emergencyServicesContacted: false,
+    emergencyDispatch: 'UNAVAILABLE',
+    recorded: true,
     deliveryAttempts: incident.deliveryAttempts || [],
     escalation: incident.escalation || 'NOT_ESCALATED',
     supportChannels: [
       'In-app support case',
       'Share your live journey with a trusted contact',
-      'Call 10111 for police or 10177 for an ambulance yourself if you are in immediate danger',
+      'Call 10111 or 112 yourself if you are in immediate danger',
     ],
-    note: 'Elite Go records this report and notifies in-app support. It does not contact emergency services for you.',
+    message: SOS_INCIDENT_CONFIRMATION,
+    note: SOS_INCIDENT_CONFIRMATION,
   };
 }

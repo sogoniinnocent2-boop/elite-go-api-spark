@@ -254,8 +254,14 @@ describe('Elite Taxi long-distance journey', () => {
     const db = createMemoryDb();
     const incident = await taxi.reportIncident(db, 'passenger-a', { description: 'I need help', category: 'SOS' });
     expect(incident.emergencyServicesContacted).toBe(false);
+    expect(incident.emergencyDispatch).toBe('UNAVAILABLE');
+    expect(incident.note).toMatch(/Incident recorded/);
+    expect(incident.note).toMatch(/10111/);
+    expect(incident.note).toMatch(/112/);
+    expect(incident.note.toLowerCase()).not.toContain('emergency services contacted');
     expect(incident.escalation).toBe('NOT_ESCALATED');
-    expect(incident.supportChannels.length).toBeGreaterThan(0);
+    expect(incident.supportChannels.join(' ')).toMatch(/10111/);
+    expect(incident.supportChannels.join(' ')).toMatch(/112/);
   });
 });
 

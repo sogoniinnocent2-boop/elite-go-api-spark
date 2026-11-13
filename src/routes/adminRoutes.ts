@@ -95,7 +95,12 @@ const passengerPromoAuth = [
 ];
 
 router.get('/passenger-support-cases', ...passengerOpsAuth, listPassengerSupportCases);
-router.get('/passenger-sos-incidents', ...passengerOpsAuth, listPassengerSosIncidents);
+/** SOS lists are ops/safety/support only. Marketing must not read incident records. */
+const passengerSosAuth = [
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER', 'SUPPORT_AGENT']),
+];
+router.get('/passenger-sos-incidents', ...passengerSosAuth, listPassengerSosIncidents);
 router.get('/passenger-ratings', ...passengerOpsAuth, listPassengerRatings);
 router.get('/passenger-promotions', ...passengerOpsAuth, listPassengerPromotions);
 router.post('/passenger-promotions', ...passengerPromoAuth, createPassengerPromotion);

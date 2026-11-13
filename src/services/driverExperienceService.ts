@@ -664,7 +664,7 @@ export async function listLearningContent() {
       contentId: 'safety_basics',
       title: 'Driver safety basics',
       category: 'SAFETY',
-      body: 'Keep doors locked when waiting, share trip status with a trusted contact, and never claim Elite Go contacted emergency services unless a live integration confirms it.',
+      body: 'Keep doors locked when waiting and share trip status with a trusted contact. Elite Go does not contact the police or an ambulance. If you are in danger, call 10111 or 112.',
       isActive: true,
     },
     {
