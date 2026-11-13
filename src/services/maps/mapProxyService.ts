@@ -1,0 +1,359 @@
+/**
+ * Phase 0 maps proxy: server-side Nominatim-compatible geocode + OSRM-compatible routing
+ * with in-memory cache and per-uid rate limits. No paid keys.
+ */
+
+import { mapsUpstreamMode, geocodeBaseUrl, routeBaseUrl, mapsUserAgent } from './mapProviderConfig';
+
+export class MapsProxyError extends Error {
+  status: number;
+  code: string;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+type CacheEntry = { expiresAt: number; value: unknown };
+const cache = new Map<string, CacheEntry>();
+
+const GEOCODE_TTL_MS = 30 * 60 * 1000;
+const ROUTE_TTL_MS = 10 * 60 * 1000;
+const MAX_CACHE = 2000;
+
+/** Per-uid sliding window: max requests per minute for maps proxy. */
+const uidHits = new Map<string, number[]>();
+const PER_UID_PER_MIN = 30;
+
+/** Global upstream spacing for public Nominatim/OSRM (pilot). */
+let lastUpstreamAt = 0;
+const UPSTREAM_MIN_GAP_MS = 1100;
+
+function cacheGet<T>(key: string): T | null {
+  const hit = cache.get(key);
+  if (!hit) return null;
+  if (hit.expiresAt < Date.now()) {
+    cache.delete(key);
+    return null;
+  }
+  return hit.value as T;
+}
+
+function cacheSet(key: string, value: unknown, ttlMs: number) {
+  if (cache.size > MAX_CACHE) {
+    const first = cache.keys().next().value;
+    if (first) cache.delete(first);
+  }
+  cache.set(key, { expiresAt: Date.now() + ttlMs, value });
+}
+
+function assertUpstreamAllowed() {
+  if (mapsUpstreamMode() === 'DISABLED') {
+    throw new MapsProxyError(
+      503,
+      'MAPS_UPSTREAM_NOT_CONFIGURED',
+      'Map geocode/route upstream is not configured. Phase 1 hosted providers are deferred.'
+    );
+  }
+}
+
+function assertUidRateLimit(uid: string) {
+  const now = Date.now();
+  const windowStart = now - 60_000;
+  const prev = (uidHits.get(uid) || []).filter((t) => t > windowStart);
+  if (prev.length >= PER_UID_PER_MIN) {
+    throw new MapsProxyError(429, 'MAPS_RATE_LIMITED', 'Too many map requests. Wait a moment and try again.');
+  }
+  prev.push(now);
+  uidHits.set(uid, prev);
+}
+
+async function throttleUpstream() {
+  const wait = UPSTREAM_MIN_GAP_MS - (Date.now() - lastUpstreamAt);
+  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+  lastUpstreamAt = Date.now();
+}
+
+async function fetchText(url: string): Promise<{ status: number; body: string }> {
+  await throttleUpstream();
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: {
+      'User-Agent': mapsUserAgent(),
+      Accept: 'application/json'
+    },
+    signal: AbortSignal.timeout(10_000)
+  });
+  const body = await res.text();
+  return { status: res.status, body };
+}
+
+export interface GeocodePrediction {
+  placeId: string;
+  primaryText: string;
+  secondaryText: string;
+  fullText: string;
+  lat: number | null;
+  lng: number | null;
+  osmType: string | null;
+  osmId: string | null;
+}
+
+function buildLookupId(osmType: string | null | undefined, osmId: string | null | undefined): string | null {
+  if (!osmType || !osmId) return null;
+  const t = osmType.toLowerCase();
+  const prefix = t === 'node' ? 'N' : t === 'way' ? 'W' : t === 'relation' ? 'R' : null;
+  if (!prefix || !/^\d+$/.test(osmId)) return null;
+  return `${prefix}${osmId}`;
+}
+
+export async function geocodeSearch(uid: string, query: string, countryCodes = 'za'): Promise<{
+  state: 'IDLE' | 'RESULTS' | 'EMPTY' | 'FAILED';
+  predictions: GeocodePrediction[];
+  cached: boolean;
+  attribution: string;
+}> {
+  assertUpstreamAllowed();
+  assertUidRateLimit(uid);
+  const q = query.trim();
+  if (!q) return { state: 'IDLE', predictions: [], cached: false, attribution: '© OpenStreetMap contributors' };
+
+  const cacheKey = `search:${countryCodes}:${q.toLowerCase()}`;
+  const cached = cacheGet<GeocodePrediction[]>(cacheKey);
+  if (cached) {
+    return {
+      state: cached.length ? 'RESULTS' : 'EMPTY',
+      predictions: cached,
+      cached: true,
+      attribution: '© OpenStreetMap contributors'
+    };
+  }
+
+  const url =
+    `${geocodeBaseUrl()}/search?q=${encodeURIComponent(q)}` +
+    `&format=json&addressdetails=1&limit=5&countrycodes=${encodeURIComponent(countryCodes)}`;
+
+  try {
+    const { status, body } = await fetchText(url);
+    if (status !== 200) {
+      return { state: 'FAILED', predictions: [], cached: false, attribution: '© OpenStreetMap contributors' };
+    }
+    const arr = JSON.parse(body) as any[];
+    const predictions: GeocodePrediction[] = [];
+    for (const obj of arr) {
+      const osmType = String(obj.osm_type || 'node');
+      const osmId = String(obj.osm_id || '');
+      const placeId = buildLookupId(osmType, osmId);
+      if (!placeId) continue;
+      const display = String(obj.display_name || q);
+      const parts = display.split(',');
+      const lat = obj.lat != null ? Number(obj.lat) : null;
+      const lng = obj.lon != null ? Number(obj.lon) : null;
+      predictions.push({
+        placeId,
+        primaryText: (parts[0] || display).trim(),
+        secondaryText: parts.slice(1).join(',').trim() || 'South Africa',
+        fullText: display,
+        lat: Number.isFinite(lat as number) ? lat : null,
+        lng: Number.isFinite(lng as number) ? lng : null,
+        osmType,
+        osmId
+      });
+    }
+    cacheSet(cacheKey, predictions, GEOCODE_TTL_MS);
+    return {
+      state: predictions.length ? 'RESULTS' : 'EMPTY',
+      predictions,
+      cached: false,
+      attribution: '© OpenStreetMap contributors'
+    };
+  } catch {
+    return { state: 'FAILED', predictions: [], cached: false, attribution: '© OpenStreetMap contributors' };
+  }
+}
+
+export async function geocodeReverse(uid: string, lat: number, lng: number): Promise<{
+  address: string;
+  lat: number;
+  lng: number;
+  cached: boolean;
+  attribution: string;
+}> {
+  assertUpstreamAllowed();
+  assertUidRateLimit(uid);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+    throw new MapsProxyError(400, 'BAD_COORDINATES', 'Valid lat and lng are required.');
+  }
+  const cacheKey = `rev:${lat.toFixed(4)},${lng.toFixed(4)}`;
+  const cached = cacheGet<{ address: string }>(cacheKey);
+  if (cached) {
+    return { address: cached.address, lat, lng, cached: true, attribution: '© OpenStreetMap contributors' };
+  }
+
+  const url = `${geocodeBaseUrl()}/reverse?lat=${lat}&lon=${lng}&format=json`;
+  try {
+    const { status, body } = await fetchText(url);
+    let address = `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+    if (status === 200) {
+      const obj = JSON.parse(body);
+      if (obj.display_name) address = String(obj.display_name);
+    }
+    cacheSet(cacheKey, { address }, GEOCODE_TTL_MS);
+    return { address, lat, lng, cached: false, attribution: '© OpenStreetMap contributors' };
+  } catch {
+    return {
+      address: `${lat.toFixed(4)}, ${lng.toFixed(4)}`,
+      lat,
+      lng,
+      cached: false,
+      attribution: '© OpenStreetMap contributors'
+    };
+  }
+}
+
+export async function geocodeLookup(uid: string, osmIds: string): Promise<{
+  address: string;
+  lat: number;
+  lng: number;
+  cached: boolean;
+  attribution: string;
+}> {
+  assertUpstreamAllowed();
+  assertUidRateLimit(uid);
+  const id = osmIds.trim().toUpperCase();
+  if (!/^[NWR]\d+$/.test(id)) {
+    throw new MapsProxyError(400, 'BAD_OSM_ID', 'osmIds must look like N123, W456 or R789.');
+  }
+  const cacheKey = `lookup:${id}`;
+  const cached = cacheGet<{ address: string; lat: number; lng: number }>(cacheKey);
+  if (cached) {
+    return { ...cached, cached: true, attribution: '© OpenStreetMap contributors' };
+  }
+
+  const url = `${geocodeBaseUrl()}/lookup?osm_ids=${encodeURIComponent(id)}&format=json`;
+  const { status, body } = await fetchText(url);
+  if (status !== 200) {
+    throw new MapsProxyError(502, 'GEOCODE_UPSTREAM_FAILED', 'Place lookup failed upstream.');
+  }
+  const arr = JSON.parse(body) as any[];
+  if (!arr.length) {
+    throw new MapsProxyError(404, 'PLACE_NOT_FOUND', 'Place not found.');
+  }
+  const obj = arr[0];
+  const lat = Number(obj.lat);
+  const lng = Number(obj.lon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+    throw new MapsProxyError(502, 'GEOCODE_UPSTREAM_FAILED', 'Place lookup missing coordinates.');
+  }
+  const resolved = { address: String(obj.display_name || id), lat, lng };
+  cacheSet(cacheKey, resolved, GEOCODE_TTL_MS);
+  return { ...resolved, cached: false, attribution: '© OpenStreetMap contributors' };
+}
+
+export interface RoutePoint {
+  latitude: number;
+  longitude: number;
+}
+
+function haversineMeters(a: RoutePoint, b: RoutePoint): number {
+  const R = 6371000;
+  const dLat = ((b.latitude - a.latitude) * Math.PI) / 180;
+  const dLon = ((b.longitude - a.longitude) * Math.PI) / 180;
+  const lat1 = (a.latitude * Math.PI) / 180;
+  const lat2 = (b.latitude * Math.PI) / 180;
+  const x =
+    Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(x), Math.sqrt(1 - x));
+}
+
+function straightLineFallback(origin: RoutePoint, destination: RoutePoint) {
+  const distanceMeters = Math.round(haversineMeters(origin, destination));
+  const durationSeconds = Math.max(60, Math.round((distanceMeters / 1000) * 120));
+  return {
+    polylinePoints: [origin, destination],
+    distanceMeters,
+    durationSeconds,
+    distanceText: `Straight-line ${(distanceMeters / 1000).toFixed(1)} km (not a verified road route)`,
+    durationText: `Rough ${Math.max(1, Math.round(durationSeconds / 60))} mins`,
+    isEstimated: true,
+    isStraightLineFallback: true,
+    verifiedRoadRoute: false,
+    sourceLabel: 'Straight-line estimate — not a verified road route',
+    cached: false
+  };
+}
+
+export async function routeDriving(
+  uid: string,
+  origin: RoutePoint,
+  destination: RoutePoint,
+  waypoints: RoutePoint[] = []
+) {
+  assertUpstreamAllowed();
+  assertUidRateLimit(uid);
+
+  const via = waypoints.slice(0, 5);
+  const path = [origin, ...via, destination]
+    .map((p) => `${p.longitude},${p.latitude}`)
+    .join(';');
+  const cacheKey = `route:${path}`;
+  const cached = cacheGet<ReturnType<typeof straightLineFallback> & { verifiedRoadRoute: boolean }>(cacheKey);
+  if (cached) return { ...cached, cached: true };
+
+  const alternatives = via.length === 0 ? 'true' : 'false';
+  const url =
+    `${routeBaseUrl()}/route/v1/driving/${path}` +
+    `?overview=full&geometries=geojson&alternatives=${alternatives}`;
+
+  try {
+    const { status, body } = await fetchText(url);
+    if (status !== 200) {
+      return straightLineFallback(origin, destination);
+    }
+    const json = JSON.parse(body);
+    const routes = json.routes;
+    if (!Array.isArray(routes) || !routes.length) {
+      return straightLineFallback(origin, destination);
+    }
+    const route = routes[0];
+    const distanceMeters = Math.round(Number(route.distance) || 0);
+    const durationSeconds = Math.round(Number(route.duration) || 0);
+    const coords = route.geometry?.coordinates;
+    const polylinePoints: RoutePoint[] = [];
+    if (Array.isArray(coords)) {
+      for (const c of coords) {
+        polylinePoints.push({ longitude: Number(c[0]), latitude: Number(c[1]) });
+      }
+    }
+    if (polylinePoints.length < 2) {
+      return straightLineFallback(origin, destination);
+    }
+    const result = {
+      polylinePoints,
+      distanceMeters,
+      durationSeconds,
+      distanceText: `${(distanceMeters / 1000).toFixed(1)} km`,
+      durationText: durationSeconds < 60 ? '1 min' : `${Math.round(durationSeconds / 60)} mins`,
+      isEstimated: false,
+      isStraightLineFallback: false,
+      verifiedRoadRoute: true,
+      sourceLabel: 'Primary road route (proxied)',
+      cached: false
+    };
+    cacheSet(cacheKey, result, ROUTE_TTL_MS);
+    return result;
+  } catch {
+    return straightLineFallback(origin, destination);
+  }
+}
+
+/** Test helpers */
+export function __mapsCacheSizeForTests() {
+  return cache.size;
+}
+export function __clearMapsCachesForTests() {
+  cache.clear();
+  uidHits.clear();
+  lastUpstreamAt = 0;
+}

@@ -15,6 +15,7 @@ import driverExcellenceRoutes from './routes/driverExcellenceRoutes';
 import driverExpansionRoutes from './routes/driverExpansionRoutes';
 import passengerPortalRoutes from './routes/passengerPortalRoutes';
 import taxiRoutes from './routes/taxiRoutes';
+import mapsRoutes from './routes/mapsRoutes';
 import { identityRouter, adminIdentityRouter } from './routes/identityRoutes';
 import { publicResolverLimiter } from './middleware/rateLimiter';
 import { trackEliteCourier } from './controllers/eliteSendController';
@@ -46,6 +47,7 @@ app.use('/api/v1/driver', driverExperienceRoutes);
 app.use('/api/v1/driver', driverExcellenceRoutes);
 app.use('/api/v1/driver', driverExpansionRoutes);
 app.use('/api/v1/taxi', taxiRoutes);
+app.use('/api/v1/maps', mapsRoutes);
 app.get('/api/v1/elite-courier/track/:token', publicResolverLimiter, trackEliteCourier);
 
 // 404 handler

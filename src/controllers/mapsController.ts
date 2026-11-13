@@ -1,0 +1,80 @@
+import { Response } from 'express';
+import { AuthenticatedRequest } from '../middleware/auth';
+import { buildMapProvidersDocument } from '../services/maps/mapProviderConfig';
+import * as maps from '../services/maps/mapProxyService';
+
+function mapErr(e: any, res: Response) {
+  if (e instanceof maps.MapsProxyError) {
+    res.status(e.status).json({ error: e.message, code: e.code });
+    return;
+  }
+  res.status(500).json({ error: e?.message || 'Maps proxy error.' });
+}
+
+export async function getMapProviders(_req: AuthenticatedRequest, res: Response) {
+  const doc = buildMapProvidersDocument();
+  res.setHeader('ETag', doc.etag);
+  res.status(200).json(doc);
+}
+
+export async function geocodeSearch(req: AuthenticatedRequest, res: Response) {
+  try {
+    const q = String(req.body?.query ?? req.query?.q ?? '').trim();
+    const countryCodes = String(req.body?.countryCodes ?? req.query?.countryCodes ?? 'za');
+    const result = await maps.geocodeSearch(req.uid!, q, countryCodes);
+    res.status(200).json(result);
+  } catch (e: any) {
+    mapErr(e, res);
+  }
+}
+
+export async function geocodeReverse(req: AuthenticatedRequest, res: Response) {
+  try {
+    const lat = Number(req.body?.lat ?? req.query?.lat);
+    const lng = Number(req.body?.lng ?? req.body?.lon ?? req.query?.lng ?? req.query?.lon);
+    const result = await maps.geocodeReverse(req.uid!, lat, lng);
+    res.status(200).json(result);
+  } catch (e: any) {
+    mapErr(e, res);
+  }
+}
+
+export async function geocodeLookup(req: AuthenticatedRequest, res: Response) {
+  try {
+    const osmIds = String(req.body?.osmIds ?? req.query?.osmIds ?? '');
+    const result = await maps.geocodeLookup(req.uid!, osmIds);
+    res.status(200).json(result);
+  } catch (e: any) {
+    mapErr(e, res);
+  }
+}
+
+export async function routeDriving(req: AuthenticatedRequest, res: Response) {
+  try {
+    const origin = req.body?.origin;
+    const destination = req.body?.destination;
+    if (
+      !origin ||
+      !destination ||
+      !Number.isFinite(Number(origin.latitude)) ||
+      !Number.isFinite(Number(origin.longitude)) ||
+      !Number.isFinite(Number(destination.latitude)) ||
+      !Number.isFinite(Number(destination.longitude))
+    ) {
+      res.status(400).json({ error: 'origin and destination with latitude/longitude are required.', code: 'BAD_ROUTE_BODY' });
+      return;
+    }
+    const waypoints = Array.isArray(req.body?.waypoints) ? req.body.waypoints : [];
+    const result = await maps.routeDriving(
+      req.uid!,
+      { latitude: Number(origin.latitude), longitude: Number(origin.longitude) },
+      { latitude: Number(destination.latitude), longitude: Number(destination.longitude) },
+      waypoints
+        .filter((w: any) => Number.isFinite(Number(w?.latitude)) && Number.isFinite(Number(w?.longitude)))
+        .map((w: any) => ({ latitude: Number(w.latitude), longitude: Number(w.longitude) }))
+    );
+    res.status(200).json(result);
+  } catch (e: any) {
+    mapErr(e, res);
+  }
+}

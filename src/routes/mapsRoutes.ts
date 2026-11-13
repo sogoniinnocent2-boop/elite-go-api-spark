@@ -1,0 +1,17 @@
+import { Router } from 'express';
+import { authenticate } from '../middleware/auth';
+import { sensitiveOperationLimiter } from '../middleware/rateLimiter';
+import * as c from '../controllers/mapsController';
+
+const router = Router();
+
+/** Any authenticated Elite Go role (passenger, driver, taxi, …). Taxi UI must still avoid maps. */
+const auth = [authenticate];
+
+router.get('/providers', ...auth, c.getMapProviders);
+router.post('/geocode/search', ...auth, sensitiveOperationLimiter, c.geocodeSearch);
+router.post('/geocode/reverse', ...auth, sensitiveOperationLimiter, c.geocodeReverse);
+router.post('/geocode/lookup', ...auth, sensitiveOperationLimiter, c.geocodeLookup);
+router.post('/route/driving', ...auth, sensitiveOperationLimiter, c.routeDriving);
+
+export default router;

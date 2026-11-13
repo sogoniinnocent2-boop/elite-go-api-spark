@@ -1,5 +1,6 @@
 import { LIVE_CHARGING_ENABLED } from './liveGates';
 import { taxiNotificationProviders } from '../taxi/notify';
+import { mapsUpstreamMode } from '../services/maps/mapProviderConfig';
 
 function usingEmulator(): boolean {
   return (
@@ -33,6 +34,12 @@ export function buildHealthPayload(now = new Date()) {
       email: providers.email,
       deliveryClaimed: providers.deliveryClaimed,
       note: providers.note,
+    },
+    maps: {
+      mode: mapsUpstreamMode(),
+      phase: 'PHASE_0_PROXY',
+      paidProvidersActivated: false,
+      note: 'Geocode/route via /api/v1/maps. Phase 1 hosted providers deferred.',
     },
   };
 }
