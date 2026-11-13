@@ -578,9 +578,13 @@ export async function notifyTripCancelled(
 export async function registerDeviceToken(
   uid: string,
   token: string,
-  platform: 'ANDROID' | 'IOS' | 'WEB'
+  platform: 'ANDROID' | 'IOS' | 'WEB',
+  replacedToken?: string | null
 ): Promise<void> {
   if (!token || token.length < 10) throw new Error('Invalid FCM token.');
+  if (replacedToken && replacedToken !== token) {
+    await deregisterDeviceToken(uid, replacedToken);
+  }
   const tokenHash = hashToken(token);
   const ref = db.collection('users').doc(uid).collection('deviceTokens').doc(tokenHash);
 

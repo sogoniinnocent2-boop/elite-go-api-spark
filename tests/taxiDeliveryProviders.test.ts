@@ -129,6 +129,9 @@ describe('deliveryProviders honesty', () => {
     expect(providers.inviteDelivery).toBeTruthy();
     expect(providers.inviteDelivery.channels.sms).toBe('UNAVAILABLE');
     expect(providers.inviteDelivery.channels.pilotCode).toBe('AVAILABLE');
+    expect(providers.deliveryClaimed).toBe(false);
+    expect(providers.push).not.toBe('SENT');
+    expect(providers.sms).not.toBe('DELIVERED');
     expect(inviteDeliveryProviderSummary().note).toMatch(/Never claims DELIVERED/i);
   });
 

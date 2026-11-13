@@ -37,8 +37,61 @@ describe('phase 3 sandbox membership payment', () => {
     expect(started.purpose).toBe('TAXI_MEMBERSHIP');
     expect(started.status).toBe('PENDING');
     expect(started.environment).toBe('SANDBOX_ONLY');
+    expect(started.liveChargingEnabled).toBe(false);
     expect(started.checkoutSecret).toHaveLength(48);
     expect(started.paymentCollectedByApp).toBe(false);
+  });
+
+  it('client live flags and amounts cannot flip the sandbox gate', async () => {
+    const db = createMemoryDb();
+    const sub = await seedApprovedDriver(db);
+    const started = await taxi.initiateMembershipSandboxCheckout(db, 'driver-pay', {
+      subscriptionId: sub.subscriptionId,
+      environment: 'LIVE',
+      amountCents: 1,
+      provider: 'LIVE_PSP',
+      liveChargingEnabled: true,
+      paymentCollectedByApp: true,
+    });
+    expect(started.environment).toBe('SANDBOX_ONLY');
+    expect(started.amountCents).toBe(sub.amountCents);
+    expect(started.amountCents).not.toBe(1);
+    expect(started.provider).toBe('ELITE_GO_SANDBOX');
+    expect(started.liveChargingEnabled).toBe(false);
+    expect(started.sandbox).toBe(true);
+    expect(started.paymentCollectedByApp).toBe(false);
+
+    const recorded = await taxi.recordExternalPayment(db, 'ops-admin', sub.subscriptionId, 'LIVE-CARD-9999');
+    expect(recorded.status).toBe('SANDBOX_RECORDED');
+    const billing = await taxi.billingFor(db, 'driver-pay');
+    const paidRow = billing.find((row) => row.subscriptionId === sub.subscriptionId);
+    expect(String(paidRow?.paymentReference || '')).toMatch(/^SANDBOX:/);
+    expect(paidRow?.paid).toBe(false);
+    expect(paidRow?.paymentCollectedByApp).toBe(false);
+
+    const poisonedId = 'pay_poisoned';
+    await db.set('taxi_payment_records', poisonedId, {
+      paymentId: poisonedId,
+      uid: 'driver-pay',
+      purpose: 'TAXI_MEMBERSHIP',
+      status: 'SUCCESSFUL',
+      environment: 'LIVE',
+      sandbox: false,
+      liveChargingEnabled: true,
+      amountCents: 1,
+      currency: 'ZAR',
+      provider: 'LIVE_PSP',
+      paymentCollectedByApp: true,
+      createdAt: Date.now(),
+    });
+    const history = await taxi.listMembershipPayments(db, 'driver-pay');
+    const poisoned = history.payments.find((row: { paymentId: string }) => row.paymentId === poisonedId);
+    if (!poisoned) throw new Error('poisoned payment was not listed');
+    expect(poisoned.environment).toBe('SANDBOX_ONLY');
+    expect(poisoned.sandbox).toBe(true);
+    expect(poisoned.liveChargingEnabled).toBe(false);
+    expect(poisoned.paymentCollectedByApp).toBe(false);
+    expect(history.environment).toBe('SANDBOX_ONLY');
   });
 
   it('2/3: another user cannot charge or confirm this membership', async () => {

@@ -170,7 +170,9 @@ export const broadcastNotificationSchema = z.object({
 
 export const registerDeviceTokenSchema = z.object({
   token: z.string().min(10).max(512, "FCM token too long"),
-  platform: z.enum(["ANDROID", "IOS", "WEB"]).default("ANDROID")
+  platform: z.enum(["ANDROID", "IOS", "WEB"]).default("ANDROID"),
+  /** Previous token from this device. Deactivated for this user only. */
+  replacedToken: z.string().min(10).max(512).optional()
 });
 
 export const deregisterDeviceTokenSchema = z.object({

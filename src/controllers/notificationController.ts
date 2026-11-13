@@ -13,10 +13,14 @@ import { registerDeviceToken, deregisterDeviceToken } from '../services/notifica
  */
 export async function registerToken(req: AuthenticatedRequest, res: Response): Promise<void> {
   const uid = req.uid!;
-  const { token, platform } = req.body as { token: string; platform: 'ANDROID' | 'IOS' | 'WEB' };
+  const { token, platform, replacedToken } = req.body as {
+    token: string;
+    platform: 'ANDROID' | 'IOS' | 'WEB';
+    replacedToken?: string;
+  };
 
   try {
-    await registerDeviceToken(uid, token, platform ?? 'ANDROID');
+    await registerDeviceToken(uid, token, platform ?? 'ANDROID', replacedToken);
     res.status(200).json({ success: true, message: 'Device token registered.' });
   } catch (err: any) {
     res.status(400).json({ error: err.message ?? 'Failed to register device token.' });

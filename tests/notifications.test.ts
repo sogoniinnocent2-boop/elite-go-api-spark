@@ -148,6 +148,20 @@ describe('Device token registration', () => {
     await expect(registerDeviceToken(TEST_UID_1, '', 'ANDROID')).rejects.toThrow('Invalid FCM token');
     await expect(registerDeviceToken(TEST_UID_1, 'short', 'ANDROID')).rejects.toThrow('Invalid FCM token');
   });
+
+  it('deactivates replacedToken for this user when a refreshed token is registered', async () => {
+    const oldToken = `fcm-replaced-old-${Date.now()}`;
+    const newToken = `fcm-replaced-new-${Date.now()}`;
+    await registerDeviceToken(TEST_UID_1, oldToken, 'ANDROID');
+    await registerDeviceToken(TEST_UID_1, newToken, 'ANDROID', oldToken);
+
+    const snap = await db.collection('users').doc(TEST_UID_1).collection('deviceTokens').get();
+    const oldDoc = snap.docs.find((d) => d.data().token === oldToken);
+    const newDoc = snap.docs.find((d) => d.data().token === newToken);
+    expect(oldDoc?.data().isActive).toBe(false);
+    expect(newDoc?.data().isActive).toBe(true);
+    await deregisterDeviceToken(TEST_UID_1, newToken);
+  });
 });
 
 // ─── 2. Device token deregistration ─────────────────────────────────────────

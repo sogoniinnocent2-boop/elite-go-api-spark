@@ -8,7 +8,7 @@ import { createHash, randomBytes } from 'crypto';
 import { TaxiDb } from './db';
 import { inviteDeliveryProviderSummary, smtpEnvPresent, twilioEnvPresent } from './deliveryProviders';
 
-export type TaxiPushDelivery = 'SENT' | 'EMULATOR_SKIP' | 'UNAVAILABLE' | 'FAILED';
+export type TaxiPushDelivery = 'SENT' | 'PARTIAL' | 'EMULATOR_SKIP' | 'UNAVAILABLE' | 'FAILED';
 
 const NOTIFICATIONS = 'taxi_notifications';
 
@@ -32,8 +32,9 @@ function isEmulatorNotifyRuntime(): boolean {
 function mapProviderStatus(status: string | undefined): TaxiPushDelivery {
   switch (status) {
     case 'SENT':
-    case 'PARTIAL':
       return 'SENT';
+    case 'PARTIAL':
+      return 'PARTIAL';
     case 'EMULATOR_SKIP':
       return 'EMULATOR_SKIP';
     case 'NO_TOKENS':
@@ -90,7 +91,12 @@ export async function taxiNotify(
     channel: 'IN_APP',
     pushDelivery,
     attempts: 1,
-    lastError: pushDelivery === 'FAILED' ? 'Push provider failed or unavailable' : null,
+    lastError:
+      pushDelivery === 'FAILED'
+        ? 'Push provider failed or unavailable'
+        : pushDelivery === 'PARTIAL'
+          ? 'FCM accepted at least one token and rejected at least one. Not a full delivery.'
+          : null,
     createdAt: now(),
     read: false,
     readAt: null,
@@ -110,15 +116,17 @@ export function taxiNotificationProviders() {
     ? 'SMTP env present — dry-run adapter only; paid email send BLOCKED.'
     : 'Email UNAVAILABLE: SMTP env not configured.';
   const pushNote = onEmulator
-    ? 'Real device push requires a non-emulator API (no FIRESTORE_EMULATOR_HOST / FIREBASE_AUTH_EMULATOR_HOST / USE_EMULATOR). Emulator path records EMULATOR_SKIP only.'
+    ? 'Real device push requires a non-emulator API (no FIRESTORE_EMULATOR_HOST / FIREBASE_AUTH_EMULATOR_HOST / USE_EMULATOR). Emulator path records EMULATOR_SKIP only. EMULATOR_SKIP is not delivery.'
     : pushConfigured
-      ? 'Push provider configured for non-emulator runtime.'
+      ? 'Firebase project id or credentials are present. Delivery is not claimed until FCM returns a message id.'
       : 'Push UNAVAILABLE: Firebase project credentials not configured.';
   const inviteDelivery = inviteDeliveryProviderSummary();
   return {
-    sms: twilio ? 'DRY_RUN_CONFIGURED' : 'UNAVAILABLE',
-    push: onEmulator ? 'EMULATOR_SKIP' : pushConfigured ? 'CONFIGURED' : 'UNAVAILABLE',
-    email: smtp ? 'DRY_RUN_CONFIGURED' : 'UNAVAILABLE',
+    sms: twilio ? ('DRY_RUN_CONFIGURED' as const) : ('UNAVAILABLE' as const),
+    push: onEmulator ? ('EMULATOR_SKIP' as const) : pushConfigured ? ('CREDENTIALS_PRESENT' as const) : ('UNAVAILABLE' as const),
+    email: smtp ? ('DRY_RUN_CONFIGURED' as const) : ('UNAVAILABLE' as const),
+    /** Never true from this summary. SENT requires an FCM message id on a send attempt. */
+    deliveryClaimed: false as const,
     inviteDelivery,
     note: `${smsNote} ${emailNote} ${pushNote}`,
     pushHonesty: pushNote,

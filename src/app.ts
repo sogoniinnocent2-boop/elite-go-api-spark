@@ -18,6 +18,7 @@ import taxiRoutes from './routes/taxiRoutes';
 import { identityRouter, adminIdentityRouter } from './routes/identityRoutes';
 import { publicResolverLimiter } from './middleware/rateLimiter';
 import { trackEliteCourier } from './controllers/eliteSendController';
+import { buildHealthPayload } from './platform/healthSnapshot';
 
 const app: Application = express();
 
@@ -26,25 +27,8 @@ app.use(cors());
 app.use(express.json());
 
 // Health check endpoint — includes environment markers for pilot operators.
-app.get('/health', (req: Request, res: Response) => {
-  const usingEmulator =
-    process.env.USE_EMULATOR === 'true' ||
-    !!process.env.FIRESTORE_EMULATOR_HOST ||
-    !!process.env.FIREBASE_AUTH_EMULATOR_HOST;
-  res.status(200).json({
-    status: 'healthy',
-    timestamp: new Date().toISOString(),
-    environment: usingEmulator ? 'EMULATOR_PILOT' : 'NON_EMULATOR',
-    projectId: process.env.FIREBASE_PROJECT_ID || null,
-    emulators: usingEmulator
-      ? {
-          auth: process.env.FIREBASE_AUTH_EMULATOR_HOST || null,
-          firestore: process.env.FIRESTORE_EMULATOR_HOST || null,
-          storage: process.env.FIREBASE_STORAGE_EMULATOR_HOST || null,
-        }
-      : null,
-    payments: 'SANDBOX_ONLY',
-  });
+app.get('/health', (_req: Request, res: Response) => {
+  res.status(200).json(buildHealthPayload());
 });
 
 // API Routes

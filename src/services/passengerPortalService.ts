@@ -55,7 +55,13 @@ export function getProviderStatus() {
   return {
     sms: { name: smsProvider.name, available: smsProvider.available },
     callMasking: { name: callProvider.name, available: callProvider.available },
-    payments: { available: false, reason: 'No passenger PSP connected (Stage 3 cash / UNPAID).' }
+    payments: {
+      available: false,
+      mode: 'SANDBOX_ONLY',
+      liveChargingEnabled: false,
+      reason:
+        'No live PSP is connected. Cash is an in-app record. PayShap and card stay sandbox and are not collected.',
+    }
   };
 }
 

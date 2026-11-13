@@ -1002,8 +1002,18 @@ function derivedBillingStatus(sub: Record<string, any>) {
     if (sub.dueAt && clock > sub.dueAt) return 'OVERDUE';
     return 'AWAITING_PAYMENT';
   }
-  if (String(sub.paymentReference).startsWith('SANDBOX:')) return 'SANDBOX_RECORDED';
-  return 'ACTIVE';
+  // Any stored reference is a sandbox record. Live charging is not implemented
+  // (see src/platform/liveGates.ts). A missing SANDBOX: prefix, a client field,
+  // or a stored status of ACTIVE cannot mean collected funds.
+  return 'SANDBOX_RECORDED';
+}
+
+/** Membership gate for operations. Ignores a stored status of ACTIVE unless the derived status agrees. */
+function membershipGateStatus(rows: Array<Record<string, any>>): 'COVERED_BY_FLEET' | 'SANDBOX_RECORDED' | 'AWAITING_PAYMENT' {
+  const statuses = rows.map((row) => derivedBillingStatus(row));
+  if (statuses.includes('COVERED_BY_FLEET')) return 'COVERED_BY_FLEET';
+  if (statuses.includes('SANDBOX_RECORDED')) return 'SANDBOX_RECORDED';
+  return 'AWAITING_PAYMENT';
 }
 
 export async function refreshSubscription(db: TaxiDb, uid: string, kind: 'INDEPENDENT' | 'FLEET_VEHICLE'): Promise<Record<string, any>> {
@@ -1076,8 +1086,9 @@ function publicPaymentView(row: Record<string, any>, includeSecret = false) {
     providerReference: row.providerReference || null,
     paymentReference: row.paymentReference || null,
     invoiceReference: row.invoiceReference || null,
-    environment: row.environment || 'SANDBOX_ONLY',
+    environment: 'SANDBOX_ONLY',
     sandbox: true,
+    liveChargingEnabled: false,
     paymentCollectedByApp: false,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -1102,7 +1113,7 @@ async function activateSubscriptionFromVerifiedPayment(
   if (sub.paymentReference === sandboxRef && (sub.status === 'SANDBOX_RECORDED' || derivedBillingStatus(sub) === 'SANDBOX_RECORDED')) {
     return { ...sub, status: derivedBillingStatus(sub), replayed: true, message: 'Sandbox reference already recorded for this membership.' };
   }
-  if (sub.paymentReference && sub.paymentReference !== sandboxRef && ['SANDBOX_RECORDED', 'ACTIVE'].includes(derivedBillingStatus(sub))) {
+  if (sub.paymentReference && sub.paymentReference !== sandboxRef && derivedBillingStatus(sub) === 'SANDBOX_RECORDED') {
     throw new TaxiError(409, 'MEMBERSHIP_ALREADY_PAID', 'This membership already has a recorded payment reference.');
   }
   sub.paymentReference = sandboxRef;
@@ -1243,10 +1254,14 @@ export async function initiateMembershipSandboxCheckout(
     throw new TaxiError(403, 'NOT_YOUR_MEMBERSHIP', 'You can only pay your own membership invoice.');
   }
   const status = derivedBillingStatus(sub);
-  if (status === 'SANDBOX_RECORDED' || status === 'ACTIVE' || status === 'COVERED_BY_FLEET') {
+  if (status === 'SANDBOX_RECORDED' || status === 'COVERED_BY_FLEET') {
     throw new TaxiError(409, 'MEMBERSHIP_ALREADY_PAID', 'This membership is already recorded as paid or covered. No new charge was created.');
   }
-  // Amount is always taken from the trusted subscription/commercial quote — never from the client.
+  // Amount, environment, and provider are server-owned. Client amountCents / environment / provider / live flags are ignored.
+  void body.amountCents;
+  void body.environment;
+  void body.provider;
+  void body.liveChargingEnabled;
   const amountCents = Number(sub.amountCents);
   if (!Number.isFinite(amountCents) || amountCents <= 0) {
     throw new TaxiError(500, 'INVALID_MEMBERSHIP_AMOUNT', 'Membership amount is not configured on the server.');
@@ -2330,9 +2345,9 @@ export async function joinQueue(
     const docs = operator?.documents || {};
     const gate = canOperate({
       accountStatus: operator?.accountStatus || 'UNDER_REVIEW',
-      subscriptionStatus: (await db.list(COL.subscriptions)).some((s) => s.data.uid === uid && s.data.status === 'ACTIVE')
-        ? 'ACTIVE'
-        : 'AWAITING_PAYMENT',
+      subscriptionStatus: membershipGateStatus(
+        (await db.list(COL.subscriptions)).map((s) => s.data).filter((s) => s.uid === uid)
+      ),
       servicesApproved: operator?.servicesApproved || [],
       requestedService: 'LOCAL',
       vehicleStatus: vehicle.operatingStatus,
