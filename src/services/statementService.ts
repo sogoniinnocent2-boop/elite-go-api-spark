@@ -154,8 +154,9 @@ function calculateStatementFigures(
   }
 
   const netEarningsCents = grossEarningsCents - commissionCents + tipsCents + adjustmentsCents;
-  // Opening/closing balances are approximated here; a full implementation would query wallet snapshots
-  const openingBalanceCents = 0; // placeholder — requires wallet history snapshots
+  // Honest approximation: we do not yet store period-start wallet snapshots.
+  // openingBalanceCents is always 0 for period statements; closing is period activity only — not a live wallet cash balance.
+  const openingBalanceCents = 0;
   const closingBalanceCents = netEarningsCents - withdrawalsCents - withdrawalFeesCents;
 
   return {

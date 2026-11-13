@@ -275,7 +275,7 @@ export async function getDemandHeatmap(_driverUid: string) {
     windowHours: base.windowHours,
     generatedAt: base.generatedAt ?? Date.now(),
     lastUpdated: base.generatedAt ?? Date.now(),
-    freshnessNote: `Aggregated last ${base.windowHours}h request cells only â€” not live passenger pins.`,
+    freshnessNote: `Aggregated last ${base.windowHours}h request cells only — not live passenger pins.`,
     insufficientData: !base.sufficient || cells.length === 0,
     note:
       !base.sufficient || cells.length === 0
