@@ -1321,19 +1321,22 @@ export async function markUnconfirmedJourneysAtRisk(limit = 40): Promise<{
 }> {
   const now = Date.now();
   const windowEnd = now + ELITE_RIDES_CONFIG.reconfirmLeadMs;
+  // Query by departure window first so busy emulators with many stale BOOKING_OPEN
+  // journeys cannot hide T-2 candidates behind an arbitrary status limit(100).
   const snap = await db
     .collection('driver_journeys')
-    .where('status', 'in', ['BOOKING_OPEN', 'FULL', 'PUBLISHED'])
-    .limit(100)
+    .where('departureAt', '>', now)
+    .where('departureAt', '<=', windowEnd)
+    .limit(Math.max(limit * 5, 100))
     .get();
+  const openStatuses = new Set(['BOOKING_OPEN', 'FULL', 'PUBLISHED']);
   let journeysMarked = 0;
   let bookingsMarked = 0;
   let scanned = 0;
   for (const doc of snap.docs) {
     if (scanned >= limit) break;
     const j = doc.data();
-    const departureAt = Number(j.departureAt || 0);
-    if (departureAt <= now || departureAt > windowEnd) continue;
+    if (!openStatuses.has(String(j.status || ''))) continue;
     if (j.reconfirmedAt) continue;
     scanned += 1;
 
