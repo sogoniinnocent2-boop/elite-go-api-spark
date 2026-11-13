@@ -533,6 +533,32 @@ export async function notifyTripRequested(
         } else {
           await Promise.all(candidates.map(send));
         }
+
+        // Audit summary for the fan-out (not a device push). tokenCount = drivers notified.
+        // Idempotency key TRIP_REQUESTED-{tripId}-broadcast is what eligibility tests assert.
+        const broadcastKey = `TRIP_REQUESTED-${tripId}-broadcast`;
+        const broadcastLogId = crypto.createHash('sha256').update(broadcastKey).digest('hex').slice(0, 20);
+        const summaryBody =
+          candidates.length === 0
+            ? 'No eligible drivers notified'
+            : tripRequestBody(options?.rideCategory, candidates[0]?.distanceKm);
+        await writeNotificationLog(broadcastLogId, {
+          eventType: 'TRIP_REQUESTED',
+          tripId,
+          recipientUid: 'BROADCAST',
+          recipientRole: 'DRIVER',
+          title: 'New Trip Request',
+          body: summaryBody,
+          status: isEmulatorMode() ? 'EMULATOR_SKIP' : candidates.length > 0 ? 'SENT' : 'NO_TOKENS',
+          fcmMessageIds: [],
+          failureReasons:
+            candidates.length === 0
+              ? ['No category/radius/eligibility-qualified online drivers']
+              : isEmulatorMode()
+                ? ['FCM not available in emulator environment — per-driver inbox written']
+                : [],
+          tokenCount: candidates.length,
+        });
       } catch (err: any) {
         console.warn('[NotificationService] notifyTripRequested error:', err.message);
       }
