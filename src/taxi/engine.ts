@@ -779,6 +779,34 @@ export async function submitInspectionScan(db: TaxiDb, uid: string, body: Record
         ) || null;
     vehicleId = vehicle?.vehicleId || null;
   }
+  // EMULATOR_PILOT only: if the operator has no enrolled vehicle yet, link a stub from the
+  // submitted registration so admin APPROVE → recordInspection can complete. Production must enroll first.
+  if (!vehicle && isEmulatorPilotRuntime()) {
+    const operator = await db.get(COL.operators, uid);
+    if (operator) {
+      vehicleId = id('veh');
+      vehicle = {
+        vehicleId,
+        ownerUid: uid,
+        fleetId: body.fleetId ? String(body.fleetId) : null,
+        registration: vehicleRegistration,
+        makeModel: String(body.makeModel || 'PILOT'),
+        year: String(body.year || ''),
+        colour: String(body.colour || ''),
+        capacity: Number(body.capacity) > 0 ? Number(body.capacity) : 16,
+        serviceType: 'LOCAL',
+        servicesEligible: [],
+        operatingLicenceNumber: '',
+        operatingStatus: 'INSPECTION_REQUIRED',
+        freshCertified: false,
+        criticalDefectOpen: false,
+        photoCount: REQUIRED_TAXI_SCAN_VIEWS.length,
+        createdAt: now(),
+        note: 'EMULATOR_PILOT auto-linked vehicle from Taxi Scan registration — not a production enrollment.',
+      };
+      await db.set(COL.vehicles, vehicleId, vehicle);
+    }
+  }
   if (vehicle && vehicle.ownerUid !== uid && vehicle.assignedDriverUid !== uid) {
     throw new TaxiError(403, 'NOT_YOUR_VEHICLE', 'You can only submit a Taxi Scan for a vehicle you own or are assigned to.');
   }
