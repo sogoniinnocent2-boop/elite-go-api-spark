@@ -1,4 +1,4 @@
-﻿import { Router, Request, Response, NextFunction } from 'express';
+import { Router, Request, Response, NextFunction } from 'express';
 import { authenticate } from '../middleware/auth';
 import { requireDriver } from '../middleware/roles';
 import { requireRole } from '../middleware/authorization';
@@ -119,7 +119,7 @@ router.post('/elite-courier/:id/evidence', authenticate, asDriver, eliteSend.att
 router.post('/elite-send/:id/condition', authenticate, asDriver, eliteSend.recordConditionEliteSend);
 router.post('/elite-send/:id/evidence', authenticate, asDriver, eliteSend.attachEvidenceAsDriver);
 
-// Elite Rides â€” driver-published journeys
+// Elite Rides — driver-published journeys
 router.post(
   '/elite-rides/journeys',
   authenticate,
@@ -143,7 +143,7 @@ router.patch(
   validateBody(updateDriverJourneySchema),
   eliteRides.updateJourneyDetails
 );
-// POST alias â€” Android HttpURLConnection often cannot send PATCH.
+// POST alias — Android HttpURLConnection often cannot send PATCH.
 router.post(
   '/elite-rides/journeys/:id/update',
   authenticate,

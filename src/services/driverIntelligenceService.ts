@@ -1,5 +1,5 @@
-﻿/**
- * Elite Go â€” Shared Driver Intelligence Engine + Expansion features (1â€“12)
+/**
+ * Elite Go — Shared Driver Intelligence Engine + Expansion features (1–12)
  * Deterministic calculations only. Never fabricates demand, earnings, or partners.
  * Never mutates ledger, auto-approves drivers, or claims emergency dispatch.
  */
@@ -46,7 +46,7 @@ function startOfPeriod(period: 'day' | 'week' | 'month', now = Date.now()): numb
   return jozi.getTime() - 2 * 3600 * 1000;
 }
 
-// â”€â”€â”€ Offline queue worker â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── Offline queue worker ─────────────────────────────────────────────────────
 
 export const PROCESSABLE_OFFLINE = new Set([
   'SYNC_PING',
@@ -85,7 +85,7 @@ export async function processOfflineActionQueue(driverUid: string, limitN = 20) 
           status: 'REJECTED',
           serverAck: false,
           processedAt: Date.now(),
-          note: 'Action type cannot be applied offline â€” requires online trip/financial confirmation.',
+          note: 'Action type cannot be applied offline — requires online trip/financial confirmation.',
         },
         { merge: true }
       );
@@ -130,7 +130,7 @@ export async function processOfflineActionQueue(driverUid: string, limitN = 20) 
   };
 }
 
-// â”€â”€â”€ Feature 1 â€” Smart Earnings Coach â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── Feature 1 — Smart Earnings Coach ─────────────────────────────────────────
 
 export async function getEarningsCoach(driverUid: string) {
   const txs = await getDriverTransactions(driverUid, 500);
@@ -212,7 +212,7 @@ export async function getEarningsCoach(driverUid: string) {
   const recommendations: string[] = [];
   if (prevGross > 0 && week.grossTripEarningsCents < prevGross * 0.7) {
     recommendations.push(
-      'Gross trip earnings this week are materially below last week (ledger-based). Review online hours and demand areas â€” this is not a forecast.'
+      'Gross trip earnings this week are materially below last week (ledger-based). Review online hours and demand areas — this is not a forecast.'
     );
   }
   if (week.personalExpensesCents > week.grossTripEarningsCents * 0.4 && week.grossTripEarningsCents > 0) {
@@ -250,7 +250,7 @@ export async function getEarningsCoach(driverUid: string) {
   };
 }
 
-// â”€â”€â”€ Feature 2 â€” Demand heatmap enhancement â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── Feature 2 — Demand heatmap enhancement ───────────────────────────────────
 
 export async function getDemandHeatmap(_driverUid: string) {
   const base = await getDemandSummary();
@@ -284,7 +284,7 @@ export async function getDemandHeatmap(_driverUid: string) {
   };
 }
 
-// â”€â”€â”€ Feature 3 â€” Vehicle Health Intelligence â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── Feature 3 — Vehicle Health Intelligence ──────────────────────────────────
 
 export async function getVehicleHealth(driverUid: string) {
   const recordsSnap = await db
@@ -320,7 +320,7 @@ export async function getVehicleHealth(driverUid: string) {
     .get();
   const intervals = configSnap.exists
     ? configSnap.data()!
-    : { serviceEveryKm: 15000, tyreCheckEveryKm: 8000, note: 'Default guidance intervals â€” not OEM diagnostics.' };
+    : { serviceEveryKm: 15000, tyreCheckEveryKm: 8000, note: 'Default guidance intervals — not OEM diagnostics.' };
 
   const warnings: string[] = [];
   if (typeof latestOdo === 'number' && typeof intervals.serviceEveryKm === 'number') {
@@ -380,7 +380,7 @@ export async function addVehicleDowntime(
   return doc;
 }
 
-// â”€â”€â”€ Feature 4 â€” Digital Vault â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── Feature 4 — Digital Vault ────────────────────────────────────────────────
 
 export const VAULT_SLOTS = [
   'IDENTITY_DOCUMENT',
@@ -469,7 +469,7 @@ export async function confirmVaultUpload(
   if (!allowedPrefix.some((p) => path.startsWith(p))) {
     throw new Error('storagePath must be under an owned vault prefix.');
   }
-  // Vehicle year eligibility â€” reject < 2010 when year is supplied or already on profile.
+  // Vehicle year eligibility — reject < 2010 when year is supplied or already on profile.
   {
     const { assertVehicleYearEligible, vehicleYearBlocksOnline } = await import('./vehiclePolicy');
     if (body.vehicleYear != null && body.vehicleYear !== '') {
@@ -529,7 +529,7 @@ export async function confirmVaultUpload(
     { merge: true }
   );
   await audit('VAULT_UPLOAD_CONFIRMED', driverUid, { slot, path });
-  return { ...doc, note: 'Pending Admin review â€” does not approve the driver.' };
+  return { ...doc, note: 'Pending Admin review — does not approve the driver.' };
 }
 
 export async function adminReviewVaultSlot(
@@ -584,7 +584,7 @@ export async function adminListVaultReviews(status = 'PENDING_REVIEW') {
   };
 }
 
-// â”€â”€â”€ Feature 7 â€” Fuel Intelligence â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── Feature 7 — Fuel Intelligence ────────────────────────────────────────────
 
 export async function addFuelPurchase(
   driverUid: string,
@@ -615,7 +615,7 @@ export async function addFuelPurchase(
     purchasedAt: body.purchasedAt || Date.now(),
     notes: String(body.notes || '').slice(0, 500),
     receiptStoragePath: body.receiptStoragePath ?? null,
-    accountingNote: 'Personal fuel log â€” not a Stage 6 ledger transaction. No wallet deduction.',
+    accountingNote: 'Personal fuel log — not a Stage 6 ledger transaction. No wallet deduction.',
     createdAt: Date.now(),
   };
   await db.collection('driverFuelPurchases').doc(id).set(doc);
@@ -663,7 +663,7 @@ export async function getFuelIntelligence(driverUid: string) {
   };
 }
 
-// â”€â”€â”€ Feature 6 â€” Pickup / drop-off evidence â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── Feature 6 — Pickup / drop-off evidence ───────────────────────────────────
 
 export async function getTripEvidence(tripId: string, requesterUid: string, roleHint?: string) {
   const trip = await db.collection('trips').doc(tripId).get();
@@ -724,7 +724,7 @@ export async function appendTripEvidenceEvent(
   return doc;
 }
 
-// â”€â”€â”€ Feature 8 â€” Intelligent Shift Planner â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── Feature 8 — Intelligent Shift Planner ────────────────────────────────────
 
 export async function getShiftPlanner(driverUid: string) {
   const schedule = await db
@@ -778,7 +778,7 @@ export async function upsertPersonalAvailability(
   return doc;
 }
 
-// â”€â”€â”€ Feature 9 â€” Benefits Marketplace â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── Feature 9 — Benefits Marketplace ─────────────────────────────────────────
 
 export async function listBenefits(activeOnly = true) {
   const snap = await db.collection('driverBenefitsProviders').limit(100).get();
@@ -827,7 +827,7 @@ export async function reportBenefitIssue(driverUid: string, providerId: string, 
   return doc;
 }
 
-// â”€â”€â”€ Feature 10 â€” Fairness disputes upgrade â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── Feature 10 — Fairness disputes upgrade ───────────────────────────────────
 
 export async function createFairnessDispute(
   driverUid: string,
@@ -901,7 +901,7 @@ export async function adminPatchDispute(
   if (body.decisionNote != null) updates.decisionNote = String(body.decisionNote).slice(0, 2000);
   if (body.ledgerCorrectionRef !== undefined) {
     updates.ledgerCorrectionRef = body.ledgerCorrectionRef;
-    // Never write ledger here â€” reference only
+    // Never write ledger here — reference only
   }
   if (body.reply) {
     updates.thread = FieldValue.arrayUnion({
@@ -917,7 +917,7 @@ export async function adminPatchDispute(
   return (await refDoc.get()).data();
 }
 
-// â”€â”€â”€ Feature 11 â€” Safety check-ins â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── Feature 11 — Safety check-ins ────────────────────────────────────────────
 
 export async function startSafetyCheckIn(
   driverUid: string,
@@ -992,7 +992,7 @@ export async function adminListSafetyCheckIns() {
   });
 }
 
-// â”€â”€â”€ Feature 12 â€” Elite Membership â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── Feature 12 — Elite Membership ────────────────────────────────────────────
 
 export async function getMembership(driverUid: string) {
   const completed = await db
@@ -1027,7 +1027,7 @@ export async function getMembership(driverUid: string) {
 
 /**
  * Transparent Bronze / Silver / Gold recognition from real completed trips,
- * rating, and acceptance rate (driverPortalIntegrity). Recognition only â€” no auto cash.
+ * rating, and acceptance rate (driverPortalIntegrity). Recognition only — no auto cash.
  */
 export const RECOGNITION_THRESHOLDS = {
   BRONZE: {
@@ -1059,7 +1059,7 @@ export async function getDriverRecognition(driverUid: string) {
   ): boolean => {
     if (completed < t.minCompletedTrips) return false;
     if (rating == null || rating < t.minAverageRating) return false;
-    // Acceptance rate may be hidden until enough fair offers â€” treat as not met yet.
+    // Acceptance rate may be hidden until enough fair offers — treat as not met yet.
     if (acceptance == null || acceptance < t.minAcceptanceRatePercent) return false;
     return true;
   };
@@ -1115,7 +1115,7 @@ export async function adminUpsertMembershipRule(adminUid: string, body: any) {
   return doc;
 }
 
-// â”€â”€â”€ Shared Intelligence overview â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+// ─── Shared Intelligence overview ─────────────────────────────────────────────
 
 export async function getDriverIntelligence(driverUid: string) {
   const [coach, health, vault, fuel, demand, membership, work] = await Promise.all([
@@ -1167,7 +1167,7 @@ export async function getDriverIntelligence(driverUid: string) {
 }
 
 export async function adminIntelligenceOverview() {
-  // Aggregate counts only â€” no private PII dumps
+  // Aggregate counts only — no private PII dumps
   const [disputes, checkIns, benefits, fuel] = await Promise.all([
     db.collection('driverDisputes').limit(50).get(),
     db.collection('driverSafetyCheckIns').limit(50).get(),
