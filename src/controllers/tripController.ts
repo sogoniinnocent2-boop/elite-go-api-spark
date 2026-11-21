@@ -14,6 +14,7 @@ import {
   markPassengerReady,
   createTripRequest,
   expireTripIfNeeded,
+  getTripForRequester,
   getTripReceipt,
   mapApiError,
   markDriverArrived,
@@ -408,6 +409,20 @@ export async function changePickup(req: AuthenticatedRequest, res: Response): Pr
   }
 }
 
+export async function getTrip(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const tripId = String(req.params.tripId || '').trim();
+    if (!tripId) {
+      res.status(400).json({ error: 'Valid tripId is required.' });
+      return;
+    }
+    const result = await getTripForRequester(tripId, req.uid!);
+    res.status(200).json(result);
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
 export async function tripReceipt(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const tripId = String(req.params.tripId || '').trim();
@@ -623,6 +638,39 @@ export async function getTripWaiting(req: AuthenticatedRequest, res: Response): 
       arrivedAt: data.arrivedAt ?? null,
       waiting,
     });
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+/** Authoritative live GPS for assigned driver during ACCEPTED / ARRIVED / IN_PROGRESS. */
+export async function publishDriverLocation(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const driverUid = req.uid!;
+    const { tripId } = req.params;
+    const {
+      publishDriverTripLocation,
+      DriverTripLocationError
+    } = await import('../services/driverTripLocationService');
+    try {
+      const result = await publishDriverTripLocation(driverUid, tripId, {
+        latitude: Number(req.body?.latitude),
+        longitude: Number(req.body?.longitude),
+        heading: req.body?.heading != null ? Number(req.body.heading) : undefined,
+        speed: req.body?.speed != null ? Number(req.body.speed) : undefined,
+        accuracy: req.body?.accuracy != null ? Number(req.body.accuracy) : undefined,
+        clientTimestampMs:
+          req.body?.clientTimestampMs != null ? Number(req.body.clientTimestampMs) : undefined,
+        sequence: req.body?.sequence != null ? Number(req.body.sequence) : undefined
+      });
+      res.status(200).json(result);
+    } catch (err: any) {
+      if (err instanceof DriverTripLocationError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      throw err;
+    }
   } catch (error: any) {
     mapApiError(error, res);
   }

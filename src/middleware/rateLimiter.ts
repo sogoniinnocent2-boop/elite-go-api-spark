@@ -1,4 +1,5 @@
 import rateLimit from 'express-rate-limit';
+import type { Request } from 'express';
 
 export const sensitiveOperationLimiter = rateLimit({
   windowMs: 60 * 1000, // 1 minute
@@ -8,12 +9,46 @@ export const sensitiveOperationLimiter = rateLimit({
   message: { error: 'Too many requests. Please try again later.' }
 });
 
+/**
+ * Dedicated limiter for assigned-driver live GPS.
+ * Keyed by authenticated uid so adb-reverse / NAT shared IPs do not starve tracking.
+ * Allows ~1–2 Hz sustained (Android uses 2–4s intervals) with burst headroom.
+ */
+export const driverLocationLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 90,
+  standardHeaders: true,
+  legacyHeaders: false,
+  // Custom uid key — cast options so older @types accept the generator.
+  keyGenerator: ((req: Request) => {
+    const uid = (req as Request & { uid?: string }).uid;
+    if (uid && typeof uid === 'string' && uid.length > 0) {
+      return `driver-loc:${uid}`;
+    }
+    // Unauthenticated calls should not reach this route; fall back safely.
+    return `driver-loc-ip:${req.ip || 'unknown'}`;
+  }) as any,
+  message: {
+    error: 'Driver location update rate exceeded. Reduce GPS publish cadence.',
+    code: 'LOCATION_RATE_LIMITED'
+  }
+});
+
 export const publicResolverLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 60,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many requests resolving trip share. Please try again later.' }
+});
+
+/** Basemap tiles: many concurrent fetches per map viewport; IP-keyed for unauthenticated osmdroid. */
+export const mapsTileLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 240,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many map tile requests. Slow down.', code: 'TILE_RATE_LIMITED' }
 });
 
 /** Public fleet-driver activation creates Auth users; keep guessing and account spam slow. */

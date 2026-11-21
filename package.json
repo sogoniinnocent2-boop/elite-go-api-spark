@@ -9,8 +9,9 @@
     "verify:offer-ttl": "node scripts/verifyOfferTtlConsistency.js",
     "start": "node dist/server.js",
     "dev": "ts-node-dev --respawn --transpile-only src/server.ts",
-    "test": "jest --runInBand --detectOpenHandles",
-    "test:offer-safety": "jest --runInBand --detectOpenHandles --testPathPattern=offerSafetyRegression && jest --runInBand --detectOpenHandles --testPathPattern=offerTtlLifecycle && jest --runInBand --detectOpenHandles --testPathPattern=buildOfferTtlConsistency"
+    "test": "jest --runInBand --forceExit",
+    "test:detect-open-handles": "jest --runInBand --detectOpenHandles",
+    "test:offer-safety": "jest --runInBand --forceExit --testPathPattern=offerSafetyRegression && jest --runInBand --forceExit --testPathPattern=offerTtlLifecycle && jest --runInBand --forceExit --testPathPattern=buildOfferTtlConsistency"
   },
   "dependencies": {
     "cors": "^2.8.5",

@@ -37,10 +37,13 @@ export function routeBaseUrl(): string {
   return (process.env.MAPS_ROUTE_BASE_URL || 'https://router.project-osrm.org').replace(/\/$/, '');
 }
 
-/** Raster XYZ template with {z}/{x}/{y}. Pilot default = OSMF public tiles. */
+/**
+ * Raster XYZ template with {z}/{x}/{y}.
+ * Pilot default = Elite Go API tile proxy (PC fetches Esri; phones use adb-reverse).
+ */
 export function tileUrlTemplate(): string | null {
   if (process.env.MAPS_TILE_URL_TEMPLATE) return process.env.MAPS_TILE_URL_TEMPLATE;
-  if (isEmulatorPilotRuntime()) return 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+  if (isEmulatorPilotRuntime()) return '/api/v1/maps/tiles/{z}/{x}/{y}';
   return null;
 }
 
@@ -70,11 +73,11 @@ export function buildMapProvidersDocument() {
       urlTemplate: tile,
       minZoom: 1,
       maxZoom: 19,
-      attribution: '© OpenStreetMap contributors',
+      attribution: 'Tiles © Esri · © OpenStreetMap contributors',
       userAgentHint: 'EliteGoApp/1.0 (support@elitego.co.za)',
       note:
         mode === 'PILOT_PUBLIC'
-          ? 'PILOT_PUBLIC tiles via OSMF — not for production scale.'
+          ? 'PILOT_PUBLIC tiles via /api/v1/maps/tiles (Esri upstream on API host) — not for production scale.'
           : tile
             ? 'Configured tile template.'
             : 'Tiles disabled until Phase 1 hosted provider approval.'

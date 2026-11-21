@@ -1,12 +1,15 @@
 import { Router } from 'express';
 import { authenticate } from '../middleware/auth';
-import { sensitiveOperationLimiter } from '../middleware/rateLimiter';
+import { mapsTileLimiter, sensitiveOperationLimiter } from '../middleware/rateLimiter';
 import * as c from '../controllers/mapsController';
 
 const router = Router();
 
 /** Any authenticated Elite Go role (passenger, driver, taxi, …). Taxi UI must still avoid maps. */
 const auth = [authenticate];
+
+/** Unauthenticated XYZ tiles for osmdroid — pilot only (service enforces EMULATOR_PILOT). */
+router.get('/tiles/:z/:x/:y', mapsTileLimiter, c.getBasemapTile);
 
 router.get('/providers', ...auth, c.getMapProviders);
 router.post('/geocode/search', ...auth, sensitiveOperationLimiter, c.geocodeSearch);

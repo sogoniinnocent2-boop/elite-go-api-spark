@@ -303,12 +303,16 @@ export async function createTripRequest(input: CreateTripInput) {
 
   const bookingType = input.bookingType === 'SCHEDULED' ? 'SCHEDULED' : 'NOW';
   const isScheduled = bookingType === 'SCHEDULED';
+  /**
+   * Product authority is explicit rideProduct only.
+   * Never promote Ride Now / STANDARD to CITY_TO_CITY just because trip length ≥ 40 km —
+   * passengers may book any origin→destination on Ride Now; City to City is a separate product.
+   * tripCategory CITY_TO_CITY still means "long trip" for matching/radius, not the City to City product.
+   */
   const rideProduct =
     input.rideProduct === 'SHARE' || input.rideProduct === 'CITY_TO_CITY' || input.rideProduct === 'STANDARD'
       ? input.rideProduct
-      : input.tripCategory === 'CITY_TO_CITY'
-        ? 'CITY_TO_CITY'
-        : 'STANDARD';
+      : 'STANDARD';
   if (isScheduled) {
     if (typeof input.scheduledFor !== 'number' || input.scheduledFor <= Date.now() + 5 * 60 * 1000) {
       throw new Error('INVALID_ARGUMENT: Scheduled rides must be at least 5 minutes in the future.');
@@ -1000,6 +1004,8 @@ export async function completeTripTrusted(tripId: string, driverUid: string) {
       ...tripCompanyFieldDeletes(),
       completedAt: now,
       updatedAt: now,
+      // Stop live passenger tracking — location is only for active trips.
+      driverLocation: FieldValue.delete(),
       paymentStatus: 'UNPAID',
       financialProcessingStatus: 'PENDING',
       electronicSettlementStatus: tripPaymentMethod === 'ELECTRONIC' ? 'PENDING' : 'N_A',
@@ -1234,6 +1240,7 @@ export async function cancelTripTrusted(
       },
       assignmentStatus: 'NONE',
       updatedAt: now,
+      driverLocation: FieldValue.delete(),
       ...waitingPause,
     });
 
@@ -1769,6 +1776,61 @@ export async function changeTripPickup(
     fareNeedsRefresh: true,
     pickupChangePending: data.status === 'ACCEPTED',
     pickupUpdatedAt: now,
+  };
+}
+
+/**
+ * Sanitized trip detail for passenger or assigned driver.
+ * Never returns pickup PIN, pin hash, or other secure material.
+ */
+export async function getTripForRequester(tripId: string, requesterUid: string) {
+  const id = String(tripId || '').trim();
+  if (!id) throw new Error('INVALID_ARGUMENT: Valid tripId is required.');
+
+  const snap = await db.collection('trips').doc(id).get();
+  if (!snap.exists) throw new Error('NOT_FOUND: Trip not found.');
+  const data = snap.data()!;
+
+  const isPassenger = data.passengerUid === requesterUid;
+  const isDriver = !!data.driverUid && data.driverUid === requesterUid;
+  if (!isPassenger && !isDriver) {
+    throw new Error('PERMISSION_DENIED: Only the passenger or assigned driver can view this trip.');
+  }
+
+  return {
+    tripId: id,
+    status: data.status ?? null,
+    passengerUid: data.passengerUid ?? null,
+    driverUid: data.driverUid ?? null,
+    serviceType: data.serviceType ?? null,
+    vehicleType: data.vehicleType ?? null,
+    rideCategory: data.rideCategory ?? null,
+    paymentMethod: data.paymentMethod ?? null,
+    paymentStatus: data.paymentStatus ?? null,
+    fare: data.fare ?? null,
+    fareBreakdown: data.fareBreakdown ?? null,
+    estimatedFare: data.estimatedFare ?? null,
+    distanceKm: data.distanceKm ?? null,
+    durationMinutes: data.durationMinutes ?? null,
+    pickupLocation: data.pickupLocation ?? null,
+    destination: data.destination ?? null,
+    stops: Array.isArray(data.stops) ? data.stops : [],
+    passengerCount: data.passengerCount ?? null,
+    notes: data.notes ?? null,
+    createdAt: data.createdAt ?? null,
+    acceptedAt: data.acceptedAt ?? null,
+    arrivedAt: data.arrivedAt ?? null,
+    startedAt: data.startedAt ?? null,
+    completedAt: data.completedAt ?? null,
+    cancelledAt: data.cancelledAt ?? null,
+    cancelReason: data.cancelReason ?? null,
+    cancelledBy: data.cancelledBy ?? null,
+    rating: data.rating ?? null,
+    driverRating: data.driverRating ?? null,
+    passengerRating: data.passengerRating ?? null,
+    otpVerified: data.otpVerified === true,
+    otpVerifiedAt: data.otpVerifiedAt ?? null,
+    updatedAt: data.updatedAt ?? null,
   };
 }
 

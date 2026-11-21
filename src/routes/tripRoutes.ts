@@ -16,14 +16,20 @@ import {
   tipTrip,
   confirmTip,
   changePickup,
+  getTrip,
   tripReceipt,
   consentSolo,
   setBackup,
-  promoteBackup
+  promoteBackup,
+  publishDriverLocation
 } from '../controllers/tripController';
 import { authenticate } from '../middleware/auth';
 import { requirePassenger, requireDriver } from '../middleware/roles';
-import { sensitiveOperationLimiter, publicResolverLimiter } from '../middleware/rateLimiter';
+import {
+  sensitiveOperationLimiter,
+  publicResolverLimiter,
+  driverLocationLimiter
+} from '../middleware/rateLimiter';
 import {
   generateTripShareSchema,
   verifyPinSchema,
@@ -61,6 +67,8 @@ router.post(
 );
 router.get('/:tripId/waiting', authenticate, getTripWaiting);
 router.get('/:tripId/receipt', authenticate, tripReceipt);
+// Register after /waiting and /receipt so those paths are not captured by :tripId.
+router.get('/:tripId', authenticate, getTrip);
 router.post(
   '/:tripId/tip',
   authenticate,
@@ -87,6 +95,13 @@ router.post(
 router.post('/:tripId/accept', authenticate, requireDriver(), sensitiveOperationLimiter, acceptTrip);
 router.post('/:tripId/decline', authenticate, requireDriver(), sensitiveOperationLimiter, declineTrip);
 router.post('/:tripId/arrive', authenticate, requireDriver(), sensitiveOperationLimiter, markArrived);
+router.post(
+  '/:tripId/driver-location',
+  authenticate,
+  requireDriver(),
+  driverLocationLimiter,
+  publishDriverLocation
+);
 router.post('/:tripId/complete', authenticate, requireDriver(), sensitiveOperationLimiter, completeTrip);
 router.post('/:tripId/cancel', authenticate, sensitiveOperationLimiter, validateBody(cancelTripSchema), cancelTrip);
 router.post('/:tripId/share/consent-solo', authenticate, requirePassenger(), sensitiveOperationLimiter, consentSolo);

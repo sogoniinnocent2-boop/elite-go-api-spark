@@ -3,7 +3,13 @@
  * with in-memory cache and per-uid rate limits. No paid keys.
  */
 
-import { mapsUpstreamMode, geocodeBaseUrl, routeBaseUrl, mapsUserAgent } from './mapProviderConfig';
+import {
+  mapsUpstreamMode,
+  geocodeBaseUrl,
+  routeBaseUrl,
+  mapsUserAgent,
+  isEmulatorPilotRuntime
+} from './mapProviderConfig';
 
 export class MapsProxyError extends Error {
   status: number;
@@ -280,6 +286,9 @@ function straightLineFallback(origin: RoutePoint, destination: RoutePoint) {
     isStraightLineFallback: true,
     verifiedRoadRoute: false,
     sourceLabel: 'Straight-line estimate — not a verified road route',
+    steps: [] as RouteStep[],
+    nextInstruction: null as string | null,
+    distanceToNextMeters: null as number | null,
     cached: false
   };
 }
@@ -304,7 +313,7 @@ export async function routeDriving(
   const alternatives = via.length === 0 ? 'true' : 'false';
   const url =
     `${routeBaseUrl()}/route/v1/driving/${path}` +
-    `?overview=full&geometries=geojson&alternatives=${alternatives}`;
+    `?overview=full&geometries=geojson&steps=true&alternatives=${alternatives}`;
 
   try {
     const { status, body } = await fetchText(url);
@@ -329,6 +338,7 @@ export async function routeDriving(
     if (polylinePoints.length < 2) {
       return straightLineFallback(origin, destination);
     }
+    const steps = extractOsrmSteps(route);
     const result = {
       polylinePoints,
       distanceMeters,
@@ -339,6 +349,9 @@ export async function routeDriving(
       isStraightLineFallback: false,
       verifiedRoadRoute: true,
       sourceLabel: 'Primary road route (proxied)',
+      steps,
+      nextInstruction: steps[0]?.instruction ?? null,
+      distanceToNextMeters: steps[0]?.distanceMeters ?? null,
       cached: false
     };
     cacheSet(cacheKey, result, ROUTE_TTL_MS);
@@ -348,6 +361,116 @@ export async function routeDriving(
   }
 }
 
+export type RouteStep = {
+  instruction: string;
+  distanceMeters: number;
+  durationSeconds: number;
+  latitude: number;
+  longitude: number;
+  maneuverType: string;
+};
+
+function extractOsrmSteps(route: any): RouteStep[] {
+  const out: RouteStep[] = [];
+  const legs = route?.legs;
+  if (!Array.isArray(legs)) return out;
+  for (const leg of legs) {
+    const steps = leg?.steps;
+    if (!Array.isArray(steps)) continue;
+    for (const step of steps) {
+      const man = step?.maneuver || {};
+      const loc = Array.isArray(man.location) ? man.location : null;
+      const modifier = man.modifier ? String(man.modifier) : '';
+      const type = man.type ? String(man.type) : 'turn';
+      const name = step?.name ? String(step.name) : '';
+      const instruction =
+        [type.replace(/_/g, ' '), modifier, name ? `onto ${name}` : '']
+          .filter(Boolean)
+          .join(' ')
+          .trim() || 'Continue';
+      out.push({
+        instruction,
+        distanceMeters: Math.round(Number(step.distance) || 0),
+        durationSeconds: Math.round(Number(step.duration) || 0),
+        latitude: loc ? Number(loc[1]) : 0,
+        longitude: loc ? Number(loc[0]) : 0,
+        maneuverType: type
+      });
+    }
+  }
+  return out.filter((s) => s.maneuverType !== 'arrive' || out.length === 1);
+}
+
+const TILE_TTL_MS = 6 * 60 * 60 * 1000;
+const TILE_MAX_CACHE = 512;
+const tileCache = new Map<string, { expiresAt: number; bytes: Buffer; contentType: string }>();
+
+/** Esri World Street Map — ArcGIS path is z/y/x. Used only as pilot upstream behind our proxy. */
+function esriStreetTileUrl(z: number, x: number, y: number): string {
+  return `https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${z}/${y}/${x}`;
+}
+
+/**
+ * Pilot basemap tile proxy: phones load tiles via adb-reverse → Elite Go API → Esri.
+ * Avoids Samsung/carrier CDN blocks that return empty Esri placeholders on-device.
+ * No auth — osmdroid cannot attach Bearer; gated to emulator/pilot runtime + IP rate limit.
+ */
+export async function fetchBasemapTile(
+  z: number,
+  x: number,
+  y: number
+): Promise<{ bytes: Buffer; contentType: string; cached: boolean }> {
+  if (!isEmulatorPilotRuntime()) {
+    throw new MapsProxyError(
+      503,
+      'MAPS_TILE_PROXY_DISABLED',
+      'Basemap tile proxy is only available in EMULATOR_PILOT / MAPS_ALLOW_PUBLIC_UPSTREAM.'
+    );
+  }
+  if (!Number.isInteger(z) || !Number.isInteger(x) || !Number.isInteger(y)) {
+    throw new MapsProxyError(400, 'BAD_TILE', 'Tile z/x/y must be integers.');
+  }
+  if (z < 1 || z > 19 || x < 0 || y < 0) {
+    throw new MapsProxyError(400, 'BAD_TILE', 'Tile coordinates out of range.');
+  }
+  const maxIndex = 2 ** z;
+  if (x >= maxIndex || y >= maxIndex) {
+    throw new MapsProxyError(400, 'BAD_TILE', 'Tile x/y exceed zoom bounds.');
+  }
+
+  const key = `tile:${z}:${x}:${y}`;
+  const hit = tileCache.get(key);
+  if (hit && hit.expiresAt > Date.now()) {
+    return { bytes: hit.bytes, contentType: hit.contentType, cached: true };
+  }
+
+  // Do not use Nominatim throttleUpstream — tiles need parallel viewport fetches.
+  const url = esriStreetTileUrl(z, x, y);
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: {
+      'User-Agent': mapsUserAgent(),
+      Accept: 'image/jpeg,image/png,image/*,*/*'
+    },
+    signal: AbortSignal.timeout(12_000)
+  });
+  if (!res.ok) {
+    throw new MapsProxyError(502, 'TILE_UPSTREAM_FAILED', `Upstream tile HTTP ${res.status}`);
+  }
+  const contentType = res.headers.get('content-type') || 'image/jpeg';
+  const ab = await res.arrayBuffer();
+  const bytes = Buffer.from(ab);
+  if (bytes.length < 64) {
+    throw new MapsProxyError(502, 'TILE_UPSTREAM_EMPTY', 'Upstream returned an empty or stub tile.');
+  }
+  if (tileCache.size >= TILE_MAX_CACHE) {
+    const first = tileCache.keys().next().value;
+    if (first) tileCache.delete(first);
+  }
+  tileCache.set(key, { expiresAt: Date.now() + TILE_TTL_MS, bytes, contentType });
+  return { bytes, contentType, cached: false };
+}
+
 /** Test helpers */
 export function __mapsCacheSizeForTests() {
   return cache.size;
@@ -355,5 +478,6 @@ export function __mapsCacheSizeForTests() {
 export function __clearMapsCachesForTests() {
   cache.clear();
   uidHits.clear();
+  tileCache.clear();
   lastUpstreamAt = 0;
 }

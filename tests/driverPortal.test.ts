@@ -194,6 +194,12 @@ describe('Driver Portal — matching GPS readiness', () => {
     expect(isFreshLocationUpdatedAt(undefined, now)).toBe(false);
   });
 
+  it('accepts client clock slightly ahead of server (skew) but rejects absurd future', () => {
+    // Phone 5s ahead of API host — previously rejected as stale (age < 0).
+    expect(isFreshLocationUpdatedAt(now + 5_000, now)).toBe(true);
+    expect(isFreshLocationUpdatedAt(now + 60_000, now)).toBe(false);
+  });
+
   it('matching excludes drivers without a recent valid fix', () => {
     expect(resolveMatchingGps(undefined, now).ok).toBe(false);
     expect(resolveMatchingGps({ latitude: phokeng.lat, longitude: phokeng.lng }, now).ok).toBe(false);

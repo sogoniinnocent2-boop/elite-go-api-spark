@@ -1,4 +1,4 @@
-import { Response } from 'express';
+import { Request, Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/auth';
 import { buildMapProvidersDocument } from '../services/maps/mapProviderConfig';
 import * as maps from '../services/maps/mapProxyService';
@@ -9,6 +9,22 @@ function mapErr(e: any, res: Response) {
     return;
   }
   res.status(500).json({ error: e?.message || 'Maps proxy error.' });
+}
+
+/** Public pilot tile endpoint (no Bearer) — osmdroid raster fetches. */
+export async function getBasemapTile(req: Request, res: Response) {
+  try {
+    const z = Number(req.params.z);
+    const x = Number(req.params.x);
+    const y = Number(req.params.y);
+    const tile = await maps.fetchBasemapTile(z, x, y);
+    res.setHeader('Content-Type', tile.contentType);
+    res.setHeader('Cache-Control', 'public, max-age=21600');
+    res.setHeader('X-EliteGo-Tile-Cache', tile.cached ? 'HIT' : 'MISS');
+    res.status(200).send(tile.bytes);
+  } catch (e: any) {
+    mapErr(e, res);
+  }
 }
 
 export async function getMapProviders(_req: AuthenticatedRequest, res: Response) {

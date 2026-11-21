@@ -1,14 +1,22 @@
-/** Ride Now search radius. Scheduled and city trips stay on the wider cap. */
+/** Ride Now search radius. Long trips and scheduled bookings use a wider cap. */
 
 export function dispatchRadiusKm(input: {
   pickupRadiusKm: number;
   categoryId?: string;
   rideProduct?: string;
+  /** Distance-band category (LOCAL / CITY_TO_CITY). Not the City to City product. */
+  tripCategory?: string;
+  distanceKm?: number | null;
   scheduledOpen?: boolean;
 }): number {
   const radius = Number(input.pickupRadiusKm);
-  if (input.rideProduct === 'CITY_TO_CITY' || input.scheduledOpen) {
-    return Math.max(radius, 80);
+  const longTrip =
+    input.rideProduct === 'CITY_TO_CITY' ||
+    input.tripCategory === 'CITY_TO_CITY' ||
+    (typeof input.distanceKm === 'number' && input.distanceKm >= 40);
+  if (longTrip || input.scheduledOpen) {
+    // Long Ride Now (any cities) and City to City product both need a wide pickup search.
+    return Math.max(radius, 120);
   }
   const category = String(input.categoryId || '').toLowerCase();
   if (category === 'priority') return radius * 1.5;

@@ -140,6 +140,13 @@ export async function updateDriverPreferences(
 /** Matching refuses heartbeats / locations older than this (ms). */
 export const MAX_MATCHING_LOCATION_AGE_MS = 120_000;
 
+/**
+ * Phones and the API host routinely disagree by a few hundred ms to a few seconds.
+ * Rejecting `age < 0` (client slightly ahead) caused false "Stale GPS fix rejected"
+ * while live trip GPS was still publishing successfully.
+ */
+export const MAX_LOCATION_CLOCK_SKEW_MS = 15_000;
+
 export function isValidLatLng(lat: number, lng: number): boolean {
   return (
     Number.isFinite(lat) &&
@@ -155,16 +162,24 @@ export function isValidLatLng(lat: number, lng: number): boolean {
 export function isFreshLocationUpdatedAt(
   updatedAt: number | null | undefined,
   now = Date.now(),
-  maxAgeMs = MAX_MATCHING_LOCATION_AGE_MS
+  maxAgeMs = MAX_MATCHING_LOCATION_AGE_MS,
+  maxSkewMs = MAX_LOCATION_CLOCK_SKEW_MS
 ): boolean {
   if (typeof updatedAt !== 'number' || !Number.isFinite(updatedAt) || updatedAt <= 0) return false;
   const age = now - updatedAt;
-  return age >= 0 && age <= maxAgeMs;
+  // Client ahead of server (negative age) is OK within skew; truly old fixes are not.
+  if (age < -maxSkewMs) return false;
+  if (age > maxAgeMs) return false;
+  return true;
 }
 
 /**
  * Persist the exact field consumed by [getMatchedOffers]: users.lastKnownLocation.
  * Never falls back to seeded currentLat/currentLng.
+ *
+ * Authoritative freshness for matching is the server accept time (`updatedAt` /
+ * `receivedAt` = now), not the device wall clock. The client timestamp is only used
+ * to reject genuinely old samples.
  */
 export async function updateDriverHeartbeatLocation(
   driverUid: string,
@@ -174,11 +189,11 @@ export async function updateDriverHeartbeatLocation(
 ): Promise<void> {
   if (!isValidLatLng(lat, lng)) throw new Error('Invalid coordinates.');
   const now = options?.now ?? Date.now();
-  const locationUpdatedAt =
+  const clientUpdatedAt =
     typeof options?.locationUpdatedAt === 'number' && Number.isFinite(options.locationUpdatedAt)
       ? options.locationUpdatedAt
       : now;
-  if (!isFreshLocationUpdatedAt(locationUpdatedAt, now)) {
+  if (!isFreshLocationUpdatedAt(clientUpdatedAt, now)) {
     throw new Error('Stale GPS fix rejected.');
   }
   if (
@@ -193,7 +208,9 @@ export async function updateDriverHeartbeatLocation(
       lastKnownLocation: {
         latitude: lat,
         longitude: lng,
-        updatedAt: locationUpdatedAt,
+        // Server accept time — matching / stale detection must not depend on device clock.
+        updatedAt: now,
+        clientUpdatedAt,
         accuracyMeters:
           typeof options?.accuracyMeters === 'number' && Number.isFinite(options.accuracyMeters)
             ? options.accuracyMeters
@@ -403,21 +420,11 @@ export async function getMatchedOffers(driverUid: string): Promise<{
     if (!Number.isFinite(plat) || !Number.isFinite(plng)) continue;
 
     const pickupDistanceKm = haversineKm(loc.latitude!, loc.longitude!, plat, plng);
-    // Scheduled / city-to-city may be farther; still apply radius for local NOW offers.
+    // Explicit product only — long Ride Now stays STANDARD with tripCategory CITY_TO_CITY.
     const rideProduct =
       t.rideProduct === 'SHARE' || t.rideProduct === 'CITY_TO_CITY' || t.rideProduct === 'STANDARD'
         ? t.rideProduct
-        : t.tripCategory === 'CITY_TO_CITY'
-          ? 'CITY_TO_CITY'
-          : 'STANDARD';
-    const radiusLimit = dispatchRadiusKm({
-      pickupRadiusKm: prefs.pickupRadiusKm,
-      categoryId: String(t.rideCategory || ''),
-      rideProduct,
-      scheduledOpen: isScheduledOpen,
-    });
-    if (pickupDistanceKm > radiusLimit) continue;
-
+        : 'STANDARD';
     const distanceKm = typeof t.distanceKm === 'number' ? t.distanceKm : null;
     const category: TripCategory =
       (t.tripCategory === 'CITY_TO_CITY' || t.tripCategory === 'LOCAL'
@@ -425,8 +432,23 @@ export async function getMatchedOffers(driverUid: string): Promise<{
         : t.rideCategory === 'CITY_TO_CITY' || t.rideCategory === 'LOCAL'
           ? t.rideCategory
           : inferTripCategory(distanceKm)) as TripCategory;
-    if (!prefs.tripCategories.includes(category) && rideProduct !== 'CITY_TO_CITY') continue;
-    if (rideProduct === 'CITY_TO_CITY' && !prefs.tripCategories.includes('CITY_TO_CITY') && !prefs.tripCategories.includes('LOCAL')) {
+    const radiusLimit = dispatchRadiusKm({
+      pickupRadiusKm: prefs.pickupRadiusKm,
+      categoryId: String(t.rideCategory || ''),
+      rideProduct,
+      tripCategory: category,
+      distanceKm,
+      scheduledOpen: isScheduledOpen,
+    });
+    if (pickupDistanceKm > radiusLimit) continue;
+
+    // Default prefs include LOCAL + CITY_TO_CITY so long Ride Now (STANDARD + tripCategory CITY_TO_CITY) is offered.
+    // Dedicated City to City product keeps the legacy permissive check.
+    if (rideProduct === 'CITY_TO_CITY') {
+      if (!prefs.tripCategories.includes('CITY_TO_CITY') && !prefs.tripCategories.includes('LOCAL')) {
+        continue;
+      }
+    } else if (!prefs.tripCategories.includes(category)) {
       continue;
     }
 
