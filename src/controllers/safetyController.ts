@@ -105,7 +105,7 @@ export async function triggerPassengerSos(req: AuthenticatedRequest, res: Respon
 export async function updateSafetyIncidentStatus(req: AuthenticatedRequest, res: Response): Promise<void> {
   const adminUid = req.uid!;
   const { incidentId } = req.params;
-  const { newStatus } = req.body;
+  const { newStatus, assignedToUid, investigationNote } = req.body;
 
   const trimmedIncidentId = incidentId ? incidentId.trim() : '';
   if (!trimmedIncidentId) {
@@ -120,15 +120,48 @@ export async function updateSafetyIncidentStatus(req: AuthenticatedRequest, res:
     return;
   }
 
+  const previous = incidentSnap.data() || {};
+  const note = typeof investigationNote === 'string' ? investigationNote.trim().slice(0, 2000) : '';
+  const assignee =
+    typeof assignedToUid === 'string' && assignedToUid.trim() ? assignedToUid.trim().slice(0, 128) : null;
+  const historyEntry = {
+    atMs: Date.now(),
+    byUid: adminUid,
+    previousStatus: previous.status || null,
+    newStatus,
+    assignedToUid: assignee || previous.assignedToUid || null,
+    note: note || null,
+    // Honest: Admin status changes are operational records — not emergency-service dispatch.
+    emergencyServicesClaimed: false,
+  };
+  const priorHistory = Array.isArray(previous.investigationHistory) ? previous.investigationHistory : [];
+  const investigationHistory = [...priorHistory, historyEntry].slice(-50);
+
   const now = FieldValue.serverTimestamp();
+  const patch: Record<string, unknown> = {
+    status: newStatus,
+    updatedAt: now,
+    investigationHistory,
+    lastUpdatedByUid: adminUid,
+  };
+  if (assignee) patch.assignedToUid = assignee;
+  if (note) {
+    patch.lastInvestigationNote = note;
+    patch.lastInvestigationNoteAt = now;
+    patch.lastInvestigationNoteByUid = adminUid;
+  }
+
   await db.runTransaction(async (transaction) => {
-    transaction.update(incidentRef, {
-      status: newStatus,
-      updatedAt: now
-    });
+    transaction.update(incidentRef, patch);
   });
 
-  await logAdminAction(adminUid, `UPDATE_INCIDENT_STATUS_${newStatus}`, 'safety_incidents', trimmedIncidentId, { status: newStatus });
+  await logAdminAction(adminUid, `UPDATE_INCIDENT_STATUS_${newStatus}`, 'safety_incidents', trimmedIncidentId, {
+    status: newStatus,
+    previousStatus: previous.status || null,
+    assignedToUid: assignee,
+    investigationNote: note || null,
+    emergencyServicesClaimed: false,
+  });
 
   try {
     const passengerUid = String(incidentSnap.data()?.passengerUid || '');
@@ -140,5 +173,12 @@ export async function updateSafetyIncidentStatus(req: AuthenticatedRequest, res:
     console.warn('[SOS] notifySafetyUpdate failed:', notifyErr?.message);
   }
 
-  res.status(200).json({ success: true, incidentId: trimmedIncidentId, status: newStatus });
+  res.status(200).json({
+    success: true,
+    incidentId: trimmedIncidentId,
+    status: newStatus,
+    assignedToUid: assignee || previous.assignedToUid || null,
+    investigationHistoryCount: investigationHistory.length,
+    emergencyServicesClaimed: false,
+  });
 }

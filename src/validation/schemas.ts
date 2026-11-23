@@ -151,11 +151,19 @@ export const rejectDriverSchema = z.object({
 });
 
 export const updatePassengerStatusSchema = z.object({
-  newStatus: z.enum(["ACTIVE", "SUSPENDED"])
+  newStatus: z.enum(["ACTIVE", "SUSPENDED"]),
+  reason: z.string().min(3).max(500).optional()
+});
+
+export const updateDriverAccountStatusSchema = z.object({
+  newStatus: z.enum(["ACTIVE", "SUSPENDED"]),
+  reason: z.string().min(3).max(500),
 });
 
 export const updateSafetyIncidentStatusSchema = z.object({
-  newStatus: z.enum(["SUBMITTED", "DELIVERY_PENDING", "DELIVERED", "ACKNOWLEDGED", "INVESTIGATING", "RESOLVED", "CLOSED"])
+  newStatus: z.enum(["SUBMITTED", "DELIVERY_PENDING", "DELIVERED", "ACKNOWLEDGED", "INVESTIGATING", "RESOLVED", "CLOSED"]),
+  assignedToUid: z.string().trim().min(1).max(128).optional(),
+  investigationNote: z.string().trim().max(2000).optional(),
 });
 
 export const updateSupportCaseStatusSchema = z.object({
