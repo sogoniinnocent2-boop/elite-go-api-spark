@@ -69,8 +69,16 @@ export async function decideEliteScanHandler(req: AuthenticatedRequest, res: Res
 
 export async function checkDriverApprovalGateHandler(req: AuthenticatedRequest, res: Response): Promise<void> {
   const driverUid = String(req.params.driverUid || '').trim();
-  const block = await assertDriverReadyForApproval(driverUid);
-  res.status(200).json({ ready: !block, blockReason: block });
+  if (!driverUid) {
+    res.status(400).json({ ready: false, blockReason: 'Valid driverUid is required.', error: 'Valid driverUid is required.' });
+    return;
+  }
+  try {
+    const block = await assertDriverReadyForApproval(driverUid);
+    res.status(200).json({ ready: !block, blockReason: block });
+  } catch (err: any) {
+    res.status(err.status || 500).json({ ready: false, blockReason: err.message || 'Approval gate failed', error: err.message });
+  }
 }
 
 export async function migrateLegacyEliteScanHandler(req: AuthenticatedRequest, res: Response): Promise<void> {

@@ -2,6 +2,7 @@ import { db } from '../config/firebase';
 import { FieldValue } from 'firebase-admin/firestore';
 import { logAdminAction } from '../audit/auditLogger';
 import { sendNotificationToUser } from './notificationService';
+import { upsertDocumentRegistryEntry } from './eliteShieldService';
 
 export interface EliteScanConfig {
   initialFreeScanAllowance: number;
@@ -145,6 +146,19 @@ export async function decideEliteScan(params: {
 
   await db.collection('users').doc(driverUid).update(userUpdates);
 
+  try {
+    await upsertDocumentRegistryEntry({
+      ownerUid: driverUid,
+      category: 'ELITE_SCAN_INSPECTION',
+      associatedVehicleId: String(scan.vehicleId || '') || null,
+      verificationStatus: String(updates.reviewStatus),
+      sourceCollection: 'elite_scans',
+      sourceId: params.scanId,
+    });
+  } catch {
+    // Registry index must not roll back the authoritative scan decision.
+  }
+
   await logAdminAction(params.adminUid, `ELITE_SCAN_${params.decision}`, 'elite_scans', params.scanId, {
     driverUid,
     reason: params.reason.trim(),
@@ -207,7 +221,9 @@ export async function decideEliteScan(params: {
  * Does not auto-approve; only blocks incomplete applications.
  */
 export async function assertDriverReadyForApproval(driverUid: string): Promise<string | null> {
-  const snap = await db.collection('users').doc(driverUid).get();
+  const uid = String(driverUid || '').trim();
+  if (!uid) return 'Valid driverUid is required.';
+  const snap = await db.collection('users').doc(uid).get();
   if (!snap.exists) return 'Driver profile not found.';
   const d = snap.data()!;
   if (d.role !== 'DRIVER') return 'User is not a driver.';

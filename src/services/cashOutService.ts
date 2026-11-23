@@ -237,6 +237,36 @@ export async function confirmWithdrawalPaid(
 }
 
 /**
+ * Resolve net/fee for reversal when older or seeded docs used alternate field names.
+ * Prefer canonical netAmountCents; fall back to requestedAmountCents / amountCents.
+ */
+function resolveWithdrawalAmounts(w: Withdrawal & { amountCents?: number }): {
+  netAmountCents: number;
+  feeCents: number;
+} {
+  const feeCents = Number.isInteger(w.feeCents) && (w.feeCents as number) >= 0 ? (w.feeCents as number) : 0;
+  if (Number.isInteger(w.netAmountCents) && (w.netAmountCents as number) > 0) {
+    return { netAmountCents: w.netAmountCents as number, feeCents };
+  }
+  const requested =
+    Number.isInteger(w.requestedAmountCents) && (w.requestedAmountCents as number) > 0
+      ? (w.requestedAmountCents as number)
+      : Number.isInteger(w.amountCents) && (w.amountCents as number) > 0
+        ? (w.amountCents as number)
+        : NaN;
+  if (!Number.isInteger(requested) || requested <= 0) {
+    throw new Error(
+      `[CashOut] Cannot reverse withdrawal ${w.withdrawalId}: missing netAmountCents / requestedAmountCents / amountCents`
+    );
+  }
+  const net = Math.max(0, requested - feeCents);
+  if (net <= 0) {
+    throw new Error(`[CashOut] Cannot reverse withdrawal ${w.withdrawalId}: net amount is not positive`);
+  }
+  return { netAmountCents: net, feeCents };
+}
+
+/**
  * Fail a withdrawal and reverse reserved net + fee (failed withdrawal = no fee kept).
  */
 export async function failWithdrawal(
@@ -246,14 +276,18 @@ export async function failWithdrawal(
   const ref = db.collection('withdrawals').doc(withdrawalId);
   const snap = await ref.get();
   if (!snap.exists) throw new Error('Withdrawal not found.');
-  const w = snap.data() as Withdrawal;
+  const w = snap.data() as Withdrawal & { amountCents?: number };
   if (w.status === 'PAID') throw new Error('Cannot fail a PAID withdrawal — use explicit reversal.');
   if (w.status === 'FAILED') return w;
+
+  const { netAmountCents, feeCents } = resolveWithdrawalAmounts(w);
 
   await ref.update({
     status: 'FAILED',
     processedAt: Date.now(),
     failureReason,
+    // Backfill canonical amounts when rejecting legacy/seeded docs so audit/ledger stay coherent.
+    ...(Number.isInteger(w.netAmountCents) ? {} : { netAmountCents, feeCents }),
   });
   await db.collection('driverWallets').doc(w.driverUid).set(
     { openWithdrawalId: null, updatedAt: Date.now() },
@@ -261,20 +295,20 @@ export async function failWithdrawal(
   );
 
   await recordTransaction(
-    w.driverUid, 'REVERSAL', w.netAmountCents,
+    w.driverUid, 'REVERSAL', netAmountCents,
     `Reversal of failed withdrawal ${withdrawalId}`,
     { withdrawalId, idempotencyKey: `WD-REVERSAL-${withdrawalId}` }
   );
 
-  if (w.feeCents > 0) {
+  if (feeCents > 0) {
     await recordTransaction(
-      w.driverUid, 'REVERSAL', w.feeCents,
+      w.driverUid, 'REVERSAL', feeCents,
       `Fee reversal for failed withdrawal ${withdrawalId}`,
       { withdrawalId, idempotencyKey: `WD-FEE-REVERSAL-${withdrawalId}` }
     );
   }
 
-  return { ...w, status: 'FAILED', failureReason };
+  return { ...w, netAmountCents, feeCents, status: 'FAILED', failureReason };
 }
 
 /**
