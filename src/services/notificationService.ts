@@ -20,15 +20,20 @@ import { evaluateNotificationGate } from './notificationPreferences';
 
 export type NotificationEventType =
   | 'TRIP_REQUESTED'
+  | 'TRIP_SUBMITTED'
+  | 'FINDING_DRIVER'
   | 'TRIP_ACCEPTED'
   | 'DRIVER_APPROACHING'
+  | 'DRIVER_NEARBY'
   | 'DRIVER_ARRIVED'
+  | 'DRIVER_WAITING'
   | 'TRIP_STARTED'
   | 'TRIP_COMPLETED'
   | 'TRIP_CANCELLED_BY_DRIVER'
   | 'TRIP_CANCELLED_BY_PASSENGER'
   | 'TRIP_REQUEST_CANCELLED'
   | 'TRIP_OFFER_EXPIRED'
+  | 'NO_DRIVER_AVAILABLE'
   | 'PICKUP_CHANGED'
   | 'SCHEDULED_RIDE_REMINDER'
   | 'CHAT_MESSAGE'
@@ -36,6 +41,7 @@ export type NotificationEventType =
   | 'PAYMENT_SUCCESS'
   | 'PAYMENT_FAILED'
   | 'PAYMENT_REFUND'
+  | 'RECEIPT_READY'
   | 'EARNINGS_UPDATE'
   | 'TAXI_BOOKING'
   | 'TAXI_CANCEL'
@@ -566,7 +572,7 @@ export async function notifyTripRequested(
   );
 }
 
-export async function notifyTripAccepted(
+export async function notifyTripSubmitted(
   tripId: string,
   passengerUid: string
 ): Promise<void> {
@@ -574,8 +580,53 @@ export async function notifyTripAccepted(
     passengerUid,
     'PASSENGER',
     {
-      title: '✅ Driver Assigned',
-      body: 'Your driver has accepted the trip and is on the way.',
+      title: 'Ride request submitted',
+      body: 'We received your request. Looking for a nearby Elite Go driver.',
+      data: { screen: 'PassengerHome', tripId },
+    },
+    {
+      tripId,
+      eventType: 'TRIP_SUBMITTED',
+      idempotencyKey: `TRIP_SUBMITTED-${tripId}`,
+    }
+  );
+}
+
+export async function notifyFindingDriver(
+  tripId: string,
+  passengerUid: string
+): Promise<void> {
+  await sendNotificationToUser(
+    passengerUid,
+    'PASSENGER',
+    {
+      title: 'Finding a driver',
+      body: 'Matching you with an available Elite Go driver near your pickup.',
+      data: { screen: 'PassengerHome', tripId },
+    },
+    {
+      tripId,
+      eventType: 'FINDING_DRIVER',
+      idempotencyKey: `FINDING_DRIVER-${tripId}`,
+    }
+  );
+}
+
+export async function notifyTripAccepted(
+  tripId: string,
+  passengerUid: string,
+  driverDisplayName?: string | null
+): Promise<void> {
+  const name = (driverDisplayName || '').trim();
+  const body = name
+    ? `Your ride has been accepted. Your driver is ${name}. View driver details.`
+    : 'Your ride has been accepted. Your driver is on the way. View driver details.';
+  await sendNotificationToUser(
+    passengerUid,
+    'PASSENGER',
+    {
+      title: 'Driver accepted',
+      body,
       data: { screen: 'PassengerHome', tripId },
     },
     {
@@ -594,14 +645,34 @@ export async function notifyDriverArrived(
     passengerUid,
     'PASSENGER',
     {
-      title: '📍 Driver Arrived',
-      body: 'Your driver is at the pickup location. Please confirm your PIN.',
+      title: 'Driver arrived',
+      body: 'Your driver has arrived. Please meet them at your pickup point and share your PIN.',
       data: { screen: 'PassengerHome', tripId },
     },
     {
       tripId,
       eventType: 'DRIVER_ARRIVED',
       idempotencyKey: `DRIVER_ARRIVED-${tripId}`,
+    }
+  );
+}
+
+export async function notifyDriverWaiting(
+  tripId: string,
+  passengerUid: string
+): Promise<void> {
+  await sendNotificationToUser(
+    passengerUid,
+    'PASSENGER',
+    {
+      title: 'Driver is waiting',
+      body: 'Your driver is waiting at pickup. Please come outside when ready.',
+      data: { screen: 'PassengerHome', tripId },
+    },
+    {
+      tripId,
+      eventType: 'DRIVER_WAITING',
+      idempotencyKey: `DRIVER_WAITING-${tripId}`,
     }
   );
 }
@@ -635,14 +706,28 @@ export async function notifyTripCompleted(
     passengerUid,
     'PASSENGER',
     {
-      title: '🏁 Trip Completed',
-      body: `Your trip is complete. Fare: R${finalFare.toFixed(2)}`,
+      title: 'Trip completed',
+      body: `Your trip is complete. Fare: R${finalFare.toFixed(2)}. Your receipt is ready.`,
       data: { screen: 'PassengerHome', tripId },
     },
     {
       tripId,
       eventType: 'TRIP_COMPLETED',
       idempotencyKey: `TRIP_COMPLETED-${tripId}`,
+    }
+  );
+  await sendNotificationToUser(
+    passengerUid,
+    'PASSENGER',
+    {
+      title: 'Receipt ready',
+      body: 'Open Elite Go to view your trip receipt.',
+      data: { screen: 'PassengerHome', tripId },
+    },
+    {
+      tripId,
+      eventType: 'RECEIPT_READY',
+      idempotencyKey: `RECEIPT_READY-${tripId}`,
     }
   );
 }
@@ -765,6 +850,49 @@ export async function notifyChatMessage(
       subjectId: conversationId,
       eventType: 'CHAT_MESSAGE',
       idempotencyKey: `CHAT_MESSAGE-${conversationId}-${messageId}`,
+    }
+  );
+}
+
+export async function notifyTripChatMessage(
+  recipientUid: string,
+  recipientRole: string,
+  tripId: string,
+  messageId: string
+): Promise<void> {
+  const screen = recipientRole === 'DRIVER' ? 'DriverHome' : 'PassengerHome';
+  await sendNotificationToUser(
+    recipientUid,
+    recipientRole,
+    {
+      title: 'New trip message',
+      body: 'You have a new message about your ride. Open chat to reply.',
+      data: { screen, tripId, openChat: '1' },
+    },
+    {
+      tripId,
+      eventType: 'CHAT_MESSAGE',
+      idempotencyKey: `CHAT_MESSAGE-trip-${tripId}-${messageId}`,
+    }
+  );
+}
+
+export async function notifyNoDriverAvailable(
+  tripId: string,
+  passengerUid: string
+): Promise<void> {
+  await sendNotificationToUser(
+    passengerUid,
+    'PASSENGER',
+    {
+      title: 'No driver available',
+      body: 'We could not find a driver nearby. Try again or adjust your pickup.',
+      data: { screen: 'PassengerHome', tripId },
+    },
+    {
+      tripId,
+      eventType: 'NO_DRIVER_AVAILABLE',
+      idempotencyKey: `NO_DRIVER_AVAILABLE-${tripId}`,
     }
   );
 }

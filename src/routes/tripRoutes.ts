@@ -21,7 +21,10 @@ import {
   consentSolo,
   setBackup,
   promoteBackup,
-  publishDriverLocation
+  publishDriverLocation,
+  postTripMessage,
+  markTripMessagesRead,
+  tripQuickMessages
 } from '../controllers/tripController';
 import { authenticate } from '../middleware/auth';
 import { requirePassenger, requireDriver } from '../middleware/roles';
@@ -95,6 +98,9 @@ router.post(
 router.post('/:tripId/accept', authenticate, requireDriver(), sensitiveOperationLimiter, acceptTrip);
 router.post('/:tripId/decline', authenticate, requireDriver(), sensitiveOperationLimiter, declineTrip);
 router.post('/:tripId/arrive', authenticate, requireDriver(), sensitiveOperationLimiter, markArrived);
+router.get('/:tripId/quick-messages', authenticate, tripQuickMessages);
+router.post('/:tripId/messages', authenticate, sensitiveOperationLimiter, postTripMessage);
+router.post('/:tripId/messages/read', authenticate, markTripMessagesRead);
 router.post(
   '/:tripId/driver-location',
   authenticate,

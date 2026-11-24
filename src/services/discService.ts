@@ -282,6 +282,35 @@ export async function revokeDisc(adminUid: string, discId: string, reason: strin
   });
 }
 
+/** Reinstate a suspended disc to ACTIVE if not expired/revoked. */
+export async function reinstateDisc(adminUid: string, discId: string, reason: string): Promise<void> {
+  const ref = db.collection('operatingDiscs').doc(discId);
+  const snap = await ref.get();
+  if (!snap.exists) throw new Error('Operating disc not found.');
+  const current = snap.data() as OperatingDisc;
+  if (current.status === 'REVOKED') throw new Error('A revoked disc cannot be reinstated.');
+  if (current.status !== 'SUSPENDED') {
+    throw new Error(`Only suspended discs can be reinstated (current: ${current.status}).`);
+  }
+  if (current.expiresAt && current.expiresAt < Date.now()) {
+    throw new Error('This disc has expired. Issue a renewal instead of reinstating.');
+  }
+  await ref.update({
+    status: 'ACTIVE',
+    suspendedAt: null,
+    suspendedReason: null,
+    reinstatedAt: Date.now(),
+    reinstatedReason: reason.slice(0, 500),
+  });
+  await db.collection('admin_audit_logs').add({
+    action: 'REINSTATE_OPERATING_DISC',
+    adminUid,
+    discId,
+    reason,
+    timestamp: FieldValue.serverTimestamp(),
+  });
+}
+
 // ─── Verify disc (public endpoint) ───────────────────────────────────────────
 
 export async function verifyDisc(discNumber: string): Promise<DiscVerificationResult> {

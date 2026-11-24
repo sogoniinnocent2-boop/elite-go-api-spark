@@ -185,9 +185,13 @@ export function holdSeats(input: {
   for (const number of unique) {
     const seat = byNumber.get(number);
     if (!seat) throw new TaxiError(404, 'SEAT_NOT_FOUND', `Seat ${number} is not on this vehicle.`);
+    // Same passenger may only refresh a hold for the *same* bookingId.
+    // A second booking from the same uid must not steal seats from the first hold
+    // (that caused HOLD_MISSING on confirm after a duplicate hold).
     const ownHold =
       seat.status === 'TEMPORARILY_HELD' &&
       seat.holdBy === input.uid &&
+      seat.holdBookingId === input.bookingId &&
       (seat.holdExpiresAt || 0) > input.now;
     if (seat.status !== 'AVAILABLE' && !ownHold) {
       throw new TaxiError(409, 'SEAT_UNAVAILABLE', `Seat ${number} is ${seat.status}.`);

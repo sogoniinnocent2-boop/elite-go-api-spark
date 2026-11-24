@@ -73,6 +73,37 @@ export async function listPassengerSosIncidents(_req: AuthenticatedRequest, res:
   }
 }
 
+/**
+ * GET /admin/safety-incidents — full Admin SDK list for Safety Centre.
+ * Client must not list safety_incidents via Firestore rules (L761 requires
+ * passengerUid owner or SAFETY_OFFICER/SUPER_ADMIN; missing passengerUid throws).
+ */
+export async function listAdminSafetyIncidents(req: AuthenticatedRequest, res: Response) {
+  try {
+    const passengerUid =
+      typeof req.query.passengerUid === 'string' ? req.query.passengerUid.trim() : '';
+    let query: FirebaseFirestore.Query = db.collection('safety_incidents').limit(200);
+    if (passengerUid) {
+      query = db.collection('safety_incidents').where('passengerUid', '==', passengerUid).limit(100);
+    }
+    const snap = await query.get();
+    const incidents = snap.docs
+      .map((d) => {
+        const row = { id: d.id, incidentId: d.id, ...d.data() } as Record<string, any>;
+        return {
+          ...row,
+          incidentType: row.incidentType || row.type || 'UNKNOWN',
+          passengerUid: row.passengerUid ?? null,
+          ...sosHonestyFields(),
+        };
+      })
+      .sort((a: any, b: any) => (b.createdAt || b.submittedAt || 0) - (a.createdAt || a.submittedAt || 0));
+    res.status(200).json({ incidents, count: incidents.length });
+  } catch (e: any) {
+    mapErr(e, res);
+  }
+}
+
 /** GET /admin/passenger-ratings — moderation list */
 export async function listPassengerRatings(_req: AuthenticatedRequest, res: Response) {
   try {

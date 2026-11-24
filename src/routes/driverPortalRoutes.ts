@@ -33,6 +33,7 @@ import {
   adminPostDocumentReview,
   adminPatchDriverDispatchEligibility,
   adminMarkReferralRewarded,
+  postTripCall,
 } from '../controllers/driverPortalController';
 import * as eliteSend from '../controllers/eliteSendController';
 import * as eliteRides from '../controllers/driverJourneyController';
@@ -67,6 +68,7 @@ router.put('/preferences', authenticate, asDriver, putPreferences);
 router.post('/heartbeat', authenticate, asDriver, postHeartbeat);
 router.get('/online-eligibility', authenticate, asDriver, getOnlineEligibility);
 router.get('/offers', authenticate, asDriver, getOffers);
+router.post('/calls/trip', authenticate, asDriver, postTripCall);
 router.get('/schedule-centre', authenticate, asDriver, getDriverScheduleCentre);
 router.get('/earnings-dashboard', authenticate, asDriver, getEarnings);
 router.get('/referral', authenticate, asDriver, getReferral);

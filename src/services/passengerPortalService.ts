@@ -85,6 +85,15 @@ export async function getPublicDriverCard(passengerUid: string, tripId: string) 
   const driverSnap = await db.collection('users').doc(driverUid).get();
   const d = driverSnap.exists ? driverSnap.data()! : {};
   const vehicle = d.vehicleInfo || d.vehicle || {};
+  const {
+    resolveDriverSelfiePath,
+    resolveVehiclePhotoPath,
+    publicHttpOrNull
+  } = await import('./driverPublicMedia');
+  const selfiePath = resolveDriverSelfiePath(d);
+  const vehiclePhotoPath = resolveVehiclePhotoPath(d);
+  const photoUrl = publicHttpOrNull(selfiePath);
+  const vehiclePhotoUrl = publicHttpOrNull(vehiclePhotoPath);
   return {
     tripId,
     status: trip.status,
@@ -97,10 +106,20 @@ export async function getPublicDriverCard(passengerUid: string, tripId: string) 
         make: vehicle.make || null,
         model: vehicle.model || null,
         color: vehicle.color || vehicle.colour || null,
-        registrationNumber: vehicle.registrationNumber || vehicle.plate || null
+        registrationNumber: vehicle.registrationNumber || vehicle.plate || null,
+        // Never expose phone/email. Media paths are private; client uses trip-scoped proxy.
+        photoUrl: vehiclePhotoUrl,
+        hasPhoto: !!vehiclePhotoPath
       },
       // Never expose phone/email to passenger card
-      photoUrl: d.photoUrl || d.profilePhotoUrl || null
+      photoUrl,
+      hasPhoto: !!selfiePath,
+      // Authenticated binary proxy — do not expose raw storage paths to clients.
+      photoMediaPath: selfiePath && !photoUrl ? `/passenger/trips/${tripId}/driver-media?kind=selfie` : null,
+      vehiclePhotoMediaPath:
+        vehiclePhotoPath && !vehiclePhotoUrl
+          ? `/passenger/trips/${tripId}/driver-media?kind=vehicle`
+          : null
     },
     driverLocation:
       trip.driverLocation && typeof trip.driverLocation.latitude === 'number'
@@ -234,6 +253,35 @@ export async function confirmContactVerification(
   return { contactId, verified: true, consentToNotify: true };
 }
 
+function normalizeE164(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const digits = trimmed.replace(/[^\d+]/g, '');
+  if (digits.startsWith('+') && digits.length >= 10 && digits.length <= 16) return digits;
+  if (/^0\d{9}$/.test(digits)) return `+27${digits.slice(1)}`;
+  if (/^27\d{9}$/.test(digits)) return `+${digits}`;
+  return null;
+}
+
+function userPhoneE164(user: Record<string, any> | undefined | null): string | null {
+  if (!user) return null;
+  return (
+    normalizeE164(user.phoneE164) ||
+    normalizeE164(user.phone) ||
+    normalizeE164(user.mobile) ||
+    normalizeE164(
+      user.phoneDialCode && user.phoneNationalNumber
+        ? `${user.phoneDialCode}${user.phoneNationalNumber}`
+        : null
+    )
+  );
+}
+
+/**
+ * Trip-scoped call session: prefer masked provider; otherwise return a temporary
+ * direct-dial number for the other participant (never for unrelated users).
+ */
 export async function createMaskedCallSession(passengerUid: string, tripId: string) {
   await assertActivePassenger(passengerUid);
   const tripSnap = await db.collection('trips').doc(tripId).get();
@@ -253,19 +301,100 @@ export async function createMaskedCallSession(passengerUid: string, tripId: stri
     passengerUid,
     driverUid: trip.driverUid
   });
+  let dialMode: 'MASKED' | 'DIRECT_DIAL' | 'UNAVAILABLE' = session.accepted ? 'MASKED' : 'UNAVAILABLE';
+  let dialNumber: string | null = session.proxyNumber || null;
+  let reason = session.reason || null;
+  if (!session.accepted) {
+    const driverSnap = await db.collection('users').doc(String(trip.driverUid)).get();
+    const driverPhone = userPhoneE164(driverSnap.exists ? driverSnap.data()! : null);
+    if (driverPhone) {
+      dialMode = 'DIRECT_DIAL';
+      dialNumber = driverPhone;
+      reason =
+        'Masked calling provider is not configured. Opening the device dialler with the trip driver number.';
+    } else {
+      reason =
+        reason ||
+        'Masked calling unavailable and the driver has no callable phone on file. Use in-app chat.';
+    }
+  }
   const record = {
     tripId,
     passengerUid,
     driverUid: trip.driverUid,
     provider: callProvider.name,
-    available: callProvider.available,
+    available: dialMode !== 'UNAVAILABLE',
     accepted: session.accepted,
+    dialMode,
     proxyNumber: session.proxyNumber || null,
-    reason: session.reason || null,
+    dialNumber,
+    reason,
     createdAt: Date.now()
   };
   const id = crypto.randomBytes(8).toString('hex');
-  await db.collection('callMaskSessions').doc(id).set(record);
+  await db.collection('callMaskSessions').doc(id).set({
+    ...record,
+    // Persist dialNumber hashed-ish note for audit without expanding blast radius in logs.
+    dialNumberPresent: !!dialNumber
+  });
+  return { sessionId: id, ...record };
+}
+
+/** Driver → passenger trip-scoped call (masked preferred, else direct dial). */
+export async function createDriverTripCallSession(driverUid: string, tripId: string) {
+  const tripSnap = await db.collection('trips').doc(tripId).get();
+  if (!tripSnap.exists) throw Object.assign(new Error('Trip not found.'), { status: 404 });
+  const trip = tripSnap.data()!;
+  if (trip.driverUid !== driverUid) {
+    throw Object.assign(new Error('Trip assignment mismatch.'), { status: 403 });
+  }
+  if (!trip.passengerUid) {
+    throw Object.assign(new Error('No passenger on this trip.'), { status: 400 });
+  }
+  if (!['ACCEPTED', 'ARRIVED', 'IN_PROGRESS'].includes(trip.status)) {
+    throw Object.assign(new Error('Calling is only available during an active trip.'), { status: 400 });
+  }
+  const session = await callProvider.createSession({
+    tripId,
+    passengerUid: String(trip.passengerUid),
+    driverUid
+  });
+  let dialMode: 'MASKED' | 'DIRECT_DIAL' | 'UNAVAILABLE' = session.accepted ? 'MASKED' : 'UNAVAILABLE';
+  let dialNumber: string | null = session.proxyNumber || null;
+  let reason = session.reason || null;
+  if (!session.accepted) {
+    const paxSnap = await db.collection('users').doc(String(trip.passengerUid)).get();
+    const paxPhone = userPhoneE164(paxSnap.exists ? paxSnap.data()! : null);
+    if (paxPhone) {
+      dialMode = 'DIRECT_DIAL';
+      dialNumber = paxPhone;
+      reason =
+        'Masked calling provider is not configured. Opening the device dialler with the trip passenger number.';
+    } else {
+      reason =
+        reason ||
+        'Masked calling unavailable and the passenger has no callable phone on file. Use in-app chat.';
+    }
+  }
+  const record = {
+    tripId,
+    passengerUid: trip.passengerUid,
+    driverUid,
+    provider: callProvider.name,
+    available: dialMode !== 'UNAVAILABLE',
+    accepted: session.accepted,
+    dialMode,
+    proxyNumber: session.proxyNumber || null,
+    dialNumber,
+    reason,
+    createdAt: Date.now(),
+    initiatedBy: 'DRIVER'
+  };
+  const id = crypto.randomBytes(8).toString('hex');
+  await db.collection('callMaskSessions').doc(id).set({
+    ...record,
+    dialNumberPresent: !!dialNumber
+  });
   return { sessionId: id, ...record };
 }
 

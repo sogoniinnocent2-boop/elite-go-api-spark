@@ -6,6 +6,7 @@ import { db as firestore } from '../config/firebase';
 import { createFirestoreTaxiDb } from '../taxi/firestoreDb';
 import { parseTicketPayload, TaxiError } from '../taxi/domain';
 import * as taxi from '../taxi/engine';
+import * as fleetAdmin from '../taxi/adminFleetDesk';
 import * as associations from '../taxi/associations';
 import * as passenger from '../taxi/passengerServices';
 import * as journey from '../taxi/journey';
@@ -69,14 +70,21 @@ router.post('/operators', authenticate, asyncRoute(async (req, res) => {
   const operator = await taxi.registerOperator(db, req.uid!, req.body || {});
   const userRef = firestore.collection('users').doc(req.uid!);
   const existingUser = await userRef.get();
-  const existingRole = existingUser.get('role');
-  if (!existingUser.exists || existingRole == null || existingRole === 'NONE') {
+  const existingRole = String(existingUser.get('role') || 'NONE');
+  const taxiRole = roleForTaxiAccountKind(operator.accountKind);
+  // Allow PASSENGER → taxi role after an explicit taxi application. Never demote DRIVER/ADMIN.
+  const maySetTaxiRole =
+    !existingUser.exists ||
+    existingRole === 'NONE' ||
+    existingRole === 'PASSENGER' ||
+    existingRole === taxiRole;
+  if (maySetTaxiRole) {
     await userRef.set(taxiUserProfile({
       uid: req.uid!,
       fullName: operator.fullName,
       email: operator.email,
       phone: operator.phone,
-      role: roleForTaxiAccountKind(operator.accountKind),
+      role: taxiRole,
       isTermsAccepted: true,
     }), { merge: true });
   }
@@ -812,6 +820,74 @@ router.get('/admin/operators', authenticate, requireRole(support), asyncRoute(as
   });
 }));
 
+/** Ops-wide fleet / vehicle / taxi-driver desk (does not invent status). */
+router.get('/admin/fleets', authenticate, requireRole(support), asyncRoute(async (req, res) => {
+  res.json(await fleetAdmin.adminListFleets(db, {
+    q: req.query.q ? String(req.query.q) : undefined,
+    applicationStatus: req.query.applicationStatus ? String(req.query.applicationStatus) : undefined,
+    status: req.query.status ? String(req.query.status) : undefined,
+  }));
+}));
+router.get('/admin/fleets/:ownerUid', authenticate, requireRole(support), asyncRoute(async (req, res) => {
+  res.json(await fleetAdmin.adminGetFleet(db, req.params.ownerUid));
+}));
+router.get('/admin/taxi-drivers', authenticate, requireRole(support), asyncRoute(async (req, res) => {
+  res.json(await fleetAdmin.adminListTaxiDrivers(db, {
+    q: req.query.q ? String(req.query.q) : undefined,
+    accountKind: req.query.accountKind ? String(req.query.accountKind) : undefined,
+    fleetId: req.query.fleetId ? String(req.query.fleetId) : undefined,
+    status: req.query.status ? String(req.query.status) : undefined,
+  }));
+}));
+router.get('/admin/taxi-drivers/:operatorId', authenticate, requireRole(support), asyncRoute(async (req, res) => {
+  res.json(await fleetAdmin.adminGetTaxiDriver(db, req.params.operatorId));
+}));
+router.get('/admin/vehicles', authenticate, requireRole(support), asyncRoute(async (req, res) => {
+  res.json(await fleetAdmin.adminListVehicles(db, {
+    fleetId: req.query.fleetId ? String(req.query.fleetId) : undefined,
+    ownerUid: req.query.ownerUid ? String(req.query.ownerUid) : undefined,
+    operatingStatus: req.query.operatingStatus ? String(req.query.operatingStatus) : undefined,
+    freshCertified: req.query.freshCertified ? String(req.query.freshCertified) : undefined,
+  }));
+}));
+router.get('/admin/vehicles/:vehicleId', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
+  res.json(await fleetAdmin.adminGetVehicle(db, req.params.vehicleId));
+}));
+router.post('/admin/vehicles/:vehicleId/documents/review', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
+  res.json(await fleetAdmin.adminReviewVehicleDocuments(db, req.uid!, req.params.vehicleId, req.body || {}));
+}));
+router.get('/admin/assignments', authenticate, requireRole(support), asyncRoute(async (req, res) => {
+  res.json(await fleetAdmin.adminListAssignments(db, {
+    fleetId: req.query.fleetId ? String(req.query.fleetId) : undefined,
+    ownerUid: req.query.ownerUid ? String(req.query.ownerUid) : undefined,
+    driverUid: req.query.driverUid ? String(req.query.driverUid) : undefined,
+    vehicleId: req.query.vehicleId ? String(req.query.vehicleId) : undefined,
+    status: req.query.status ? String(req.query.status) : undefined,
+  }));
+}));
+router.get('/admin/inspection-scans', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
+  res.json(await fleetAdmin.adminListInspectionScans(db, {
+    reviewStatus: req.query.reviewStatus ? String(req.query.reviewStatus) : undefined,
+    status: req.query.status ? String(req.query.status) : undefined,
+  }));
+}));
+router.get('/admin/inspections', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
+  res.json(await fleetAdmin.adminListInspections(db, {
+    vehicleId: req.query.vehicleId ? String(req.query.vehicleId) : undefined,
+  }));
+}));
+router.get('/admin/subscriptions', authenticate, requireRole(ops), asyncRoute(async (req, res) => {
+  res.json(await fleetAdmin.adminListSubscriptions(db, {
+    ownerUid: req.query.ownerUid ? String(req.query.ownerUid) : undefined,
+  }));
+}));
+router.get('/admin/fleet-ops-report', authenticate, requireRole(ops), asyncRoute(async (_req, res) => {
+  res.json(await fleetAdmin.adminFleetOpsReport(db));
+}));
+router.post('/admin/operators/:operatorId/reinstate', authenticate, requireRole(review), asyncRoute(async (req, res) => {
+  res.json(await fleetAdmin.adminReinstateOperator(db, req.uid!, req.params.operatorId, req.body || {}));
+}));
+
 router.get('/admin/bookings', authenticate, requireRole(support), asyncRoute(async (_req, res) => {
   const rows = await taxi.listForAdmin(db, 'taxi_bookings');
   res.json({
@@ -844,7 +920,16 @@ router.get('/admin/incidents', authenticate, requireRole(safety), asyncRoute(asy
   res.json({ incidents: (await taxi.listForAdmin(db, 'taxi_incidents')).map((row) => taxi.sosView(row)) });
 }));
 
-router.get('/admin/audit', authenticate, requireRole(ops), asyncRoute(async (_req, res) => {
+router.get('/admin/audit', authenticate, requireRole(ops), asyncRoute(async (req, res) => {
+  const hasFilter = Boolean(req.query.actorUid || req.query.fleetId || req.query.vehicleId);
+  if (hasFilter) {
+    res.json(await fleetAdmin.adminFilterAudit(db, {
+      actorUid: req.query.actorUid ? String(req.query.actorUid) : undefined,
+      fleetId: req.query.fleetId ? String(req.query.fleetId) : undefined,
+      vehicleId: req.query.vehicleId ? String(req.query.vehicleId) : undefined,
+    }));
+    return;
+  }
   res.json({ audit: await taxi.listForAdmin(db, 'taxi_audit_logs') });
 }));
 

@@ -12,6 +12,7 @@ import {
 import { authenticate } from '../middleware/auth';
 import { sensitiveOperationLimiter } from '../middleware/rateLimiter';
 import { registerDeviceTokenSchema, deregisterDeviceTokenSchema } from '../validation/schemas';
+import { shieldCreateAppealHandler } from '../controllers/eliteShieldController';
 
 const router = Router();
 
@@ -28,6 +29,7 @@ function validateBody(schema: any) {
 }
 
 router.post('/delete-request', authenticate, sensitiveOperationLimiter, requestAccountDeletion);
+router.post('/elite-shield/appeals', authenticate, sensitiveOperationLimiter, shieldCreateAppealHandler);
 
 // FCM device token management
 router.post(

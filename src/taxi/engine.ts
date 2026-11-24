@@ -1989,7 +1989,13 @@ export async function acceptHeldBooking(db: TaxiDb, operatorUid: string, booking
   const result = await db.transact(async (tx) => {
     const booking = await tx.get(COL.bookings, bookingId);
     if (!booking) throw new TaxiError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
-    if (booking.serviceType === 'LOCAL') {
+    // Local *request* flow (status REQUESTED, capacity seats) uses /local-requests/:id/accept.
+    // Local *seat-hold* flow (PENDING_APPROVAL + seatNumbers) uses this held-booking accept path.
+    if (
+      booking.serviceType === 'LOCAL' &&
+      booking.status === 'REQUESTED' &&
+      !(Array.isArray(booking.seatNumbers) && booking.seatNumbers.length)
+    ) {
       throw new TaxiError(400, 'USE_LOCAL_ACCEPT', 'Use the local-request accept endpoint for LOCAL bookings.');
     }
     const departure = await tx.get(COL.departures, booking.departureId);

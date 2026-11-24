@@ -123,10 +123,77 @@ export async function rejectDriverApplication(req: AuthenticatedRequest, res: Re
   res.status(200).json({ success: true, verificationStatus: 'REJECTED', driverUid: trimmedDriverUid });
 }
 
+export async function updateDriverAccountStatus(req: AuthenticatedRequest, res: Response): Promise<void> {
+  const adminUid = req.uid!;
+  const { driverUid } = req.params;
+  const { newStatus, reason } = req.body as { newStatus?: string; reason?: string };
+  const trimmedReason = typeof reason === 'string' ? reason.trim() : '';
+  const trimmedUid = driverUid ? driverUid.trim() : '';
+
+  if (!trimmedUid) {
+    res.status(400).json({ error: 'Valid driverUid is required.' });
+    return;
+  }
+  if (!newStatus || !['ACTIVE', 'SUSPENDED'].includes(newStatus)) {
+    res.status(400).json({ error: "Status must be 'ACTIVE' or 'SUSPENDED'." });
+    return;
+  }
+  if (!trimmedReason || trimmedReason.length < 3) {
+    res.status(400).json({ error: 'A reason of at least 3 characters is required.' });
+    return;
+  }
+  if (adminUid === trimmedUid) {
+    res.status(403).json({ error: 'Self-suspension or status modification is prohibited.' });
+    return;
+  }
+
+  const userRef = db.collection('users').doc(trimmedUid);
+  const userSnap = await userRef.get();
+  if (!userSnap.exists) {
+    res.status(404).json({ error: 'Target driver profile not found.' });
+    return;
+  }
+
+  const userData = userSnap.data()!;
+  const driverRoles = new Set(['DRIVER', 'ELITE_DRIVER', 'TAXI_DRIVER', 'FLEET_DRIVER']);
+  if (!driverRoles.has(String(userData.role || ''))) {
+    res.status(400).json({ error: 'Target user is not a driver account.' });
+    return;
+  }
+
+  const now = FieldValue.serverTimestamp();
+  await db.runTransaction(async (transaction) => {
+    transaction.update(userRef, {
+      status: newStatus,
+      accountStatus: newStatus,
+      suspensionReason: newStatus === 'SUSPENDED' ? trimmedReason : FieldValue.delete(),
+      suspendedAt: newStatus === 'SUSPENDED' ? now : FieldValue.delete(),
+      reactivatedAt: newStatus === 'ACTIVE' ? now : FieldValue.delete(),
+      updatedAt: now,
+      isOnline: newStatus === 'SUSPENDED' ? false : userData.isOnline === true,
+    });
+  });
+
+  await logAdminAction(adminUid, `UPDATE_DRIVER_ACCOUNT_${newStatus}`, 'users', trimmedUid, {
+    status: newStatus,
+    reason: trimmedReason,
+    previousStatus: userData.accountStatus || userData.status || null,
+  });
+
+  res.status(200).json({
+    success: true,
+    driverUid: trimmedUid,
+    status: newStatus,
+    accountStatus: newStatus,
+    reason: trimmedReason,
+  });
+}
+
 export async function updatePassengerStatus(req: AuthenticatedRequest, res: Response): Promise<void> {
   const adminUid = req.uid!;
   const { passengerUid } = req.params;
-  const { newStatus } = req.body;
+  const { newStatus, reason } = req.body;
+  const trimmedReason = typeof reason === 'string' ? reason.trim() : '';
 
   const trimmedUid = passengerUid ? passengerUid.trim() : '';
   if (!trimmedUid) {
@@ -161,13 +228,20 @@ export async function updatePassengerStatus(req: AuthenticatedRequest, res: Resp
   await db.runTransaction(async (transaction) => {
     transaction.update(userRef, {
       status: newStatus,
-      updatedAt: now
+      accountStatus: newStatus,
+      suspensionReason: newStatus === 'SUSPENDED' ? trimmedReason || null : FieldValue.delete(),
+      suspendedAt: newStatus === 'SUSPENDED' ? now : FieldValue.delete(),
+      reactivatedAt: newStatus === 'ACTIVE' ? now : FieldValue.delete(),
+      updatedAt: now,
     });
   });
 
-  await logAdminAction(adminUid, `UPDATE_PASSENGER_STATUS_${newStatus}`, 'users', trimmedUid, { status: newStatus });
+  await logAdminAction(adminUid, `UPDATE_PASSENGER_STATUS_${newStatus}`, 'users', trimmedUid, {
+    status: newStatus,
+    reason: trimmedReason || null,
+  });
 
-  res.status(200).json({ success: true, passengerUid: trimmedUid, status: newStatus });
+  res.status(200).json({ success: true, passengerUid: trimmedUid, status: newStatus, reason: trimmedReason || null });
 }
 
 export async function listAdminStaff(req: AuthenticatedRequest, res: Response): Promise<void> {
@@ -354,4 +428,309 @@ export async function cleanupAccounts(req: AuthenticatedRequest, res: Response):
     failureCount,
     dryRun: false
   });
+}
+
+const STAFF_ASSIGNABLE_ROLES = [
+  'OPERATIONS_ADMIN',
+  'SAFETY_OFFICER',
+  'SUPPORT_AGENT',
+  'MARKETING_ADMIN',
+  'FINANCE_ADMIN',
+  'FOUNDER_DELEGATE',
+] as const;
+
+const FOUNDER_ONLY_ROLES = new Set(['SUPER_ADMIN', 'FOUNDER', 'FINANCE_ADMIN']);
+
+const KNOWN_PERMISSIONS = [
+  'ops.trips',
+  'ops.drivers',
+  'ops.passengers',
+  'ops.safety',
+  'ops.shield',
+  'ops.comms',
+  'ops.taxi',
+  'finance.read',
+  'finance.write',
+  'staff.manage',
+] as const;
+
+async function assertFounderCaller(adminUid: string): Promise<{ role: string }> {
+  const snap = await db.collection('admin_users').doc(adminUid).get();
+  const role = String(snap.data()?.role || '');
+  if (role !== 'SUPER_ADMIN' && role !== 'FOUNDER') {
+    throw Object.assign(new Error('Only the founder desk can manage staff accounts and permissions.'), {
+      status: 403,
+    });
+  }
+  return { role };
+}
+
+/** Invite staff: create Auth user (temp password) + admin_users INVITED record. Founder-only. */
+export async function inviteStaff(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    await assertFounderCaller(req.uid!);
+  } catch (e: any) {
+    res.status(e.status || 403).json({ error: e.message });
+    return;
+  }
+
+  const email = String(req.body?.email || '')
+    .trim()
+    .toLowerCase();
+  const role = String(req.body?.role || '').trim();
+  const permissions = Array.isArray(req.body?.permissions)
+    ? (req.body.permissions as unknown[]).map((p) => String(p)).filter(Boolean)
+    : [];
+  const temporaryPassword = String(req.body?.temporaryPassword || '').trim();
+
+  if (!email || !email.includes('@')) {
+    res.status(400).json({ error: 'A valid staff email is required.' });
+    return;
+  }
+  if (!(STAFF_ASSIGNABLE_ROLES as readonly string[]).includes(role)) {
+    res.status(400).json({
+      error: `Role must be one of: ${STAFF_ASSIGNABLE_ROLES.join(', ')}. Founder/super roles cannot be invited this way.`,
+    });
+    return;
+  }
+  if (FOUNDER_ONLY_ROLES.has(role)) {
+    res.status(403).json({ error: 'Financial or founder roles cannot be granted via staff invite.' });
+    return;
+  }
+  if (permissions.includes('finance.read') || permissions.includes('finance.write')) {
+    res.status(403).json({ error: 'Financial permissions cannot be granted to staff invites.' });
+    return;
+  }
+  if (temporaryPassword.length < 8) {
+    res.status(400).json({ error: 'temporaryPassword must be at least 8 characters for first sign-in.' });
+    return;
+  }
+
+  let uid: string;
+  try {
+    const existing = await admin.auth().getUserByEmail(email).catch(() => null);
+    if (existing) {
+      uid = existing.uid;
+      await admin.auth().updateUser(uid, { password: temporaryPassword, disabled: false });
+    } else {
+      const created = await admin.auth().createUser({
+        email,
+        password: temporaryPassword,
+        emailVerified: false,
+        disabled: false,
+      });
+      uid = created.uid;
+    }
+    await admin.auth().setCustomUserClaims(uid, { admin: true, role });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to create Auth staff user.' });
+    return;
+  }
+
+  const now = Date.now();
+  await db.collection('admin_users').doc(uid).set(
+    {
+      uid,
+      email,
+      role,
+      status: 'INVITED',
+      isActive: false,
+      permissions: permissions.filter((p) => (KNOWN_PERMISSIONS as readonly string[]).includes(p)),
+      invitedByUid: req.uid,
+      invitedAt: now,
+      assignedAt: now,
+      updatedAt: now,
+    },
+    { merge: true }
+  );
+
+  await logAdminAction(req.uid!, 'STAFF_INVITED', 'admin_users', uid, { email, role, permissions });
+
+  res.status(201).json({
+    success: true,
+    uid,
+    email,
+    role,
+    status: 'INVITED',
+    note: 'Temporary password set for first sign-in. Account stays inactive until activation. Do not claim email delivery unless a mail provider is configured.',
+    emailDelivery: process.env.SMTP_HOST ? 'ATTEMPTED' : 'NOT_CONFIGURED',
+  });
+}
+
+/** Activate invited/suspended staff (founder-only). */
+export async function activateStaff(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    await assertFounderCaller(req.uid!);
+  } catch (e: any) {
+    res.status(e.status || 403).json({ error: e.message });
+    return;
+  }
+  const uid = String(req.params.uid || '').trim();
+  if (!uid) {
+    res.status(400).json({ error: 'uid required' });
+    return;
+  }
+  if (uid === req.uid) {
+    res.status(403).json({ error: 'Cannot self-activate via this endpoint.' });
+    return;
+  }
+  const ref = db.collection('admin_users').doc(uid);
+  const snap = await ref.get();
+  if (!snap.exists) {
+    res.status(404).json({ error: 'Staff record not found.' });
+    return;
+  }
+  const data = snap.data()!;
+  if (data.role === 'SUPER_ADMIN' || data.role === 'FOUNDER') {
+    res.status(403).json({ error: 'Founder accounts are not managed through staff activation.' });
+    return;
+  }
+  await ref.set(
+    {
+      status: 'ACTIVE',
+      isActive: true,
+      activatedAt: Date.now(),
+      activatedByUid: req.uid,
+      updatedAt: Date.now(),
+    },
+    { merge: true }
+  );
+  await admin.auth().updateUser(uid, { disabled: false }).catch(() => undefined);
+  await logAdminAction(req.uid!, 'STAFF_ACTIVATED', 'admin_users', uid, { previousStatus: data.status });
+  res.json({ success: true, uid, status: 'ACTIVE', isActive: true });
+}
+
+/** Suspend staff (founder-only). */
+export async function suspendStaff(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    await assertFounderCaller(req.uid!);
+  } catch (e: any) {
+    res.status(e.status || 403).json({ error: e.message });
+    return;
+  }
+  const uid = String(req.params.uid || '').trim();
+  const reason = String(req.body?.reason || '').trim();
+  if (!uid) {
+    res.status(400).json({ error: 'uid required' });
+    return;
+  }
+  if (uid === req.uid) {
+    res.status(403).json({ error: 'Self-suspension is prohibited.' });
+    return;
+  }
+  if (reason.length < 3) {
+    res.status(400).json({ error: 'A suspension reason is required.' });
+    return;
+  }
+  const ref = db.collection('admin_users').doc(uid);
+  const snap = await ref.get();
+  if (!snap.exists) {
+    res.status(404).json({ error: 'Staff record not found.' });
+    return;
+  }
+  const data = snap.data()!;
+  if (data.role === 'SUPER_ADMIN' || data.role === 'FOUNDER') {
+    res.status(403).json({ error: 'Founder accounts cannot be suspended here.' });
+    return;
+  }
+  await ref.set(
+    {
+      status: 'SUSPENDED',
+      isActive: false,
+      suspensionReason: reason,
+      suspendedAt: Date.now(),
+      suspendedByUid: req.uid,
+      updatedAt: Date.now(),
+    },
+    { merge: true }
+  );
+  await admin.auth().updateUser(uid, { disabled: true }).catch(() => undefined);
+  await logAdminAction(req.uid!, 'STAFF_SUSPENDED', 'admin_users', uid, { reason });
+  res.json({ success: true, uid, status: 'SUSPENDED', isActive: false });
+}
+
+/** Assign staff role (founder-only; blocks finance/founder escalation). */
+export async function assignStaffRole(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    await assertFounderCaller(req.uid!);
+  } catch (e: any) {
+    res.status(e.status || 403).json({ error: e.message });
+    return;
+  }
+  const uid = String(req.params.uid || '').trim();
+  const role = String(req.body?.role || '').trim();
+  if (!uid || !(STAFF_ASSIGNABLE_ROLES as readonly string[]).includes(role)) {
+    res.status(400).json({ error: 'Valid uid and assignable staff role required.' });
+    return;
+  }
+  if (FOUNDER_ONLY_ROLES.has(role)) {
+    res.status(403).json({ error: 'Cannot escalate to founder or finance roles via staff role assignment.' });
+    return;
+  }
+  const ref = db.collection('admin_users').doc(uid);
+  const snap = await ref.get();
+  if (!snap.exists) {
+    res.status(404).json({ error: 'Staff record not found.' });
+    return;
+  }
+  const data = snap.data()!;
+  if (data.role === 'SUPER_ADMIN' || data.role === 'FOUNDER') {
+    res.status(403).json({ error: 'Cannot reassign founder accounts.' });
+    return;
+  }
+  await ref.set({ role, updatedAt: Date.now(), roleAssignedByUid: req.uid }, { merge: true });
+  await admin.auth().setCustomUserClaims(uid, { admin: true, role }).catch(() => undefined);
+  await logAdminAction(req.uid!, 'STAFF_ROLE_ASSIGNED', 'admin_users', uid, {
+    role,
+    previousRole: data.role,
+  });
+  res.json({ success: true, uid, role });
+}
+
+/** Set / revoke granular permissions (founder-only). Finance perms always rejected for staff. */
+export async function setStaffPermissions(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    await assertFounderCaller(req.uid!);
+  } catch (e: any) {
+    res.status(e.status || 403).json({ error: e.message });
+    return;
+  }
+  const uid = String(req.params.uid || '').trim();
+  const permissions = Array.isArray(req.body?.permissions)
+    ? (req.body.permissions as unknown[]).map((p) => String(p))
+    : null;
+  if (!uid || !permissions) {
+    res.status(400).json({ error: 'uid and permissions[] required.' });
+    return;
+  }
+  if (permissions.some((p) => p === 'finance.read' || p === 'finance.write')) {
+    res.status(403).json({ error: 'Financial permissions remain founder-only and cannot be granted to staff.' });
+    return;
+  }
+  const cleaned = permissions.filter((p) => (KNOWN_PERMISSIONS as readonly string[]).includes(p));
+  const ref = db.collection('admin_users').doc(uid);
+  const snap = await ref.get();
+  if (!snap.exists) {
+    res.status(404).json({ error: 'Staff record not found.' });
+    return;
+  }
+  const data = snap.data()!;
+  if (data.role === 'SUPER_ADMIN' || data.role === 'FOUNDER') {
+    res.status(403).json({ error: 'Founder permissions are implicit and not edited here.' });
+    return;
+  }
+  await ref.set(
+    {
+      permissions: cleaned,
+      permissionsUpdatedAt: Date.now(),
+      permissionsUpdatedByUid: req.uid,
+      updatedAt: Date.now(),
+    },
+    { merge: true }
+  );
+  await logAdminAction(req.uid!, 'STAFF_PERMISSIONS_SET', 'admin_users', uid, {
+    permissions: cleaned,
+    previous: data.permissions || [],
+  });
+  res.json({ success: true, uid, permissions: cleaned });
 }

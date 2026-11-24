@@ -3,8 +3,14 @@ import { Router, Request, Response, NextFunction } from 'express';
 import {
   approveDriverApplication,
   rejectDriverApplication,
+  updateDriverAccountStatus,
   updatePassengerStatus,
   listAdminStaff,
+  inviteStaff,
+  activateStaff,
+  suspendStaff,
+  assignStaffRole,
+  setStaffPermissions,
   updateSupportCaseStatus,
   sendBroadcastNotification,
   cleanupAccounts
@@ -12,6 +18,7 @@ import {
 import {
   listPassengerSupportCases,
   listPassengerSosIncidents,
+  listAdminSafetyIncidents,
   listPassengerRatings,
   listPassengerPromotions,
   createPassengerPromotion,
@@ -22,6 +29,7 @@ import { authenticate } from '../middleware/auth';
 import { requireRole } from '../middleware/authorization';
 import {
   rejectDriverSchema,
+  updateDriverAccountStatusSchema,
   updatePassengerStatusSchema,
   updateSupportCaseStatusSchema,
   broadcastNotificationSchema
@@ -50,6 +58,15 @@ import {
   postJourneyGuardScan,
   promoteBackup,
 } from '../controllers/tripController';
+import {
+  shieldAppealsHandler,
+  shieldDecideFindingHandler,
+  shieldDocumentsHandler,
+  shieldFindingsHandler,
+  shieldOverviewHandler,
+  shieldRiskScanHandler,
+  shieldTrustPassportHandler,
+} from '../controllers/eliteShieldController';
 
 const router = Router();
 
@@ -68,6 +85,13 @@ function validateBody(schema: any) {
 router.post('/cleanup-accounts', authenticate, requireRole(['SUPER_ADMIN']), cleanupAccounts);
 router.post('/drivers/:driverUid/approve', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']), approveDriverApplication);
 router.post('/drivers/:driverUid/reject', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']), validateBody(rejectDriverSchema), rejectDriverApplication);
+router.patch(
+  '/drivers/:driverUid/account-status',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER']),
+  validateBody(updateDriverAccountStatusSchema),
+  updateDriverAccountStatus
+);
 
 router.get('/elite-scan/config', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER']), getEliteScanConfigHandler);
 router.post('/elite-scan/migrate-legacy', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']), migrateLegacyEliteScanHandler);
@@ -76,7 +100,12 @@ router.get('/elite-scan/:scanId', authenticate, requireRole(['SUPER_ADMIN', 'OPE
 router.post('/elite-scan/:scanId/decide', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER']), decideEliteScanHandler);
 router.get('/drivers/:driverUid/approval-gate', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']), checkDriverApprovalGateHandler);
 router.patch('/passengers/:passengerUid/status', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER']), validateBody(updatePassengerStatusSchema), updatePassengerStatus);
-router.get('/staff', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']), listAdminStaff);
+router.get('/staff', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'FOUNDER']), listAdminStaff);
+router.post('/staff/invite', authenticate, requireRole(['SUPER_ADMIN', 'FOUNDER']), inviteStaff);
+router.post('/staff/:uid/activate', authenticate, requireRole(['SUPER_ADMIN', 'FOUNDER']), activateStaff);
+router.post('/staff/:uid/suspend', authenticate, requireRole(['SUPER_ADMIN', 'FOUNDER']), suspendStaff);
+router.patch('/staff/:uid/role', authenticate, requireRole(['SUPER_ADMIN', 'FOUNDER']), assignStaffRole);
+router.patch('/staff/:uid/permissions', authenticate, requireRole(['SUPER_ADMIN', 'FOUNDER']), setStaffPermissions);
 router.patch('/support-cases/:caseId/status', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER', 'SUPPORT_AGENT']), validateBody(updateSupportCaseStatusSchema), updateSupportCaseStatus);
 router.post('/notifications/broadcast', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'MARKETING_ADMIN']), validateBody(broadcastNotificationSchema), sendBroadcastNotification);
 
@@ -98,9 +127,11 @@ router.get('/passenger-support-cases', ...passengerOpsAuth, listPassengerSupport
 /** SOS lists are ops/safety/support only. Marketing must not read incident records. */
 const passengerSosAuth = [
   authenticate,
-  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER', 'SUPPORT_AGENT']),
+  requireRole(['SUPER_ADMIN', 'FOUNDER', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER', 'SUPPORT_AGENT']),
 ];
 router.get('/passenger-sos-incidents', ...passengerSosAuth, listPassengerSosIncidents);
+/** Full safety_incidents desk — Admin SDK only (do not client-list under Firestore L761). */
+router.get('/safety-incidents', ...passengerSosAuth, listAdminSafetyIncidents);
 router.get('/passenger-ratings', ...passengerOpsAuth, listPassengerRatings);
 router.get('/passenger-promotions', ...passengerOpsAuth, listPassengerPromotions);
 router.post('/passenger-promotions', ...passengerPromoAuth, createPassengerPromotion);
@@ -241,5 +272,18 @@ router.post(
   requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']),
   promoteBackup
 );
+
+/** Elite Shield — Trust & Safety Command Centre (API-authoritative). */
+const shieldRoles = ['SUPER_ADMIN', 'FOUNDER', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER'] as const;
+const shieldAuth = [authenticate, requireRole([...shieldRoles])];
+const shieldFounderScan = [authenticate, requireRole(['SUPER_ADMIN', 'FOUNDER', 'OPERATIONS_ADMIN'])];
+
+router.get('/elite-shield/overview', ...shieldAuth, shieldOverviewHandler);
+router.get('/elite-shield/findings', ...shieldAuth, shieldFindingsHandler);
+router.post('/elite-shield/findings/:findingId/decide', ...shieldAuth, shieldDecideFindingHandler);
+router.post('/elite-shield/risk-scan', ...shieldFounderScan, shieldRiskScanHandler);
+router.get('/elite-shield/documents', ...shieldAuth, shieldDocumentsHandler);
+router.get('/elite-shield/appeals', ...shieldAuth, shieldAppealsHandler);
+router.get('/elite-shield/trust/:uid', ...shieldAuth, shieldTrustPassportHandler);
 
 export default router;

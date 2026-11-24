@@ -865,8 +865,21 @@ export async function confirmVerificationSlot(
   }
   try {
     const { getStorage } = await import('firebase-admin/storage');
-    const [exists] = await getStorage().bucket().file(path).exists();
-    if (!exists) throw new Error('Storage object does not exist.');
+    const storage = getStorage();
+    const primary = storage.bucket();
+    const [existsPrimary] = await primary.file(path).exists();
+    if (!existsPrimary) {
+      // Android SDK bucket is *.firebasestorage.app; older pilot seeds used *.appspot.com.
+      const projectId = process.env.FIREBASE_PROJECT_ID || 'szengo-3c533';
+      const altName = primary.name.endsWith('.appspot.com')
+        ? `${projectId}.firebasestorage.app`
+        : `${projectId}.appspot.com`;
+      const [existsAlt] =
+        altName === primary.name
+          ? [false]
+          : await storage.bucket(altName).file(path).exists();
+      if (!existsAlt) throw new Error('Storage object does not exist.');
+    }
   } catch (e: any) {
     if (String(e.message).includes('does not exist')) throw e;
   }

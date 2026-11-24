@@ -668,3 +668,20 @@ export async function adminListAnnouncements(req: Request, res: Response) {
   const snap = await db.collection('driverAnnouncements').orderBy('createdAt', 'desc').limit(100).get();
   res.json({ announcements: snap.docs.map((d) => d.data()) });
 }
+
+/** Trip-scoped call to passenger — masked preferred, else direct dial. */
+export async function postTripCall(req: Request, res: Response) {
+  const driverUid = uid(req);
+  if (!driverUid) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+  try {
+    const { createDriverTripCallSession } = await import('../services/passengerPortalService');
+    const result = await createDriverTripCallSession(driverUid, String(req.body?.tripId || ''));
+    res.status(200).json(result);
+  } catch (e: any) {
+    const status = typeof e?.status === 'number' ? e.status : 400;
+    res.status(status).json({ error: String(e?.message || 'Call unavailable') });
+  }
+}

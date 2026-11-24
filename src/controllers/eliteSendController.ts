@@ -23,26 +23,77 @@ function mapError(error: any, res: Response) {
   });
 }
 
+function resolvePlace(body: any, primary: string, alias: string) {
+  const raw = body?.[primary] || body?.[alias] || {};
+  const latitude = Number(raw.latitude ?? raw.lat);
+  const longitude = Number(raw.longitude ?? raw.lng);
+  return {
+    address: String(raw.address || raw.label || '').slice(0, 240),
+    latitude,
+    longitude,
+  };
+}
+
+function resolveServiceLineFromRequest(req: AuthenticatedRequest): 'ELITE_SEND' | 'ELITE_COURIER' {
+  const path = String(req.originalUrl || req.path || '');
+  if (path.includes('/elite-send')) return 'ELITE_SEND';
+  if (path.includes('/elite-courier')) return 'ELITE_COURIER';
+  return req.body?.serviceLine === 'ELITE_SEND' ? 'ELITE_SEND' : 'ELITE_COURIER';
+}
+
 export async function createEliteSend(req: AuthenticatedRequest, res: Response) {
   try {
+    const collection = resolvePlace(req.body, 'collection', 'pickup');
+    const delivery = resolvePlace(req.body, 'delivery', 'dropoff');
+    if (!Number.isFinite(collection.latitude) || !Number.isFinite(collection.longitude)) {
+      throw Object.assign(new Error('INVALID_ARGUMENT: collection/pickup latitude and longitude are required.'), {
+        status: 400,
+      });
+    }
+    if (!Number.isFinite(delivery.latitude) || !Number.isFinite(delivery.longitude)) {
+      throw Object.assign(new Error('INVALID_ARGUMENT: delivery/dropoff latitude and longitude are required.'), {
+        status: 400,
+      });
+    }
+    const sender = req.body.sender || {
+      name: String(req.body.senderName || req.user?.name || 'Sender').slice(0, 120),
+      phone: String(req.body.senderPhone || '').slice(0, 32),
+      collectionInstructions: String(req.body.collectionInstructions || '').slice(0, 400),
+    };
+    const recipient = req.body.recipient || {
+      name: String(req.body.recipientName || '').slice(0, 120),
+      phone: String(req.body.recipientPhone || '').slice(0, 32),
+      deliveryInstructions: String(req.body.deliveryInstructions || '').slice(0, 400),
+    };
+    const parcel =
+      req.body.parcel ||
+      ({
+        category: req.body.parcelCategory || req.body.category || 'SMALL',
+        description: req.body.parcelDescription || req.body.description || '',
+        weightKg: req.body.weightKg,
+        fragile: req.body.fragile === true,
+        photoRefs: req.body.photoRefs,
+      } as Record<string, unknown>);
+
     const result = await svc.createEliteSend({
       passengerUid: req.uid!,
-      serviceLine: req.body.serviceLine === 'ELITE_SEND' ? 'ELITE_SEND' : 'ELITE_COURIER',
+      serviceLine: resolveServiceLineFromRequest(req),
       collectionWindow: req.body.collectionWindow,
       deliveryWindow: req.body.deliveryWindow,
-      sender: req.body.sender,
-      recipient: req.body.recipient,
-      collection: req.body.collection,
-      delivery: req.body.delivery,
+      sender,
+      recipient,
+      collection,
+      delivery,
       parcel: {
-        ...(req.body.parcel || {}),
-        photoRefs: Array.isArray(req.body.parcel?.photoRefs)
-          ? req.body.parcel.photoRefs
+        ...(parcel as any),
+        photoRefs: Array.isArray((parcel as any)?.photoRefs)
+          ? (parcel as any).photoRefs
           : Array.isArray(req.body.photoRefs)
             ? req.body.photoRefs
             : [],
       },
-      prohibitedItemsAccepted: req.body.prohibitedItemsAccepted === true,
+      prohibitedItemsAccepted:
+        req.body.prohibitedItemsAccepted === true || req.body.declarationAccepted === true,
       idempotencyKey: req.body.idempotencyKey,
       paymentMethod: req.body.paymentMethod,
     });

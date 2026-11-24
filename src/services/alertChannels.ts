@@ -27,15 +27,20 @@ export function channelForEvent(eventType: string): AndroidChannelId {
   switch (eventType) {
     case 'TRIP_REQUESTED':
       return 'eg_ride_requests_v2';
+    case 'TRIP_SUBMITTED':
+    case 'FINDING_DRIVER':
     case 'TRIP_ACCEPTED':
     case 'DRIVER_APPROACHING':
+    case 'DRIVER_NEARBY':
     case 'DRIVER_ARRIVED':
+    case 'DRIVER_WAITING':
     case 'TRIP_STARTED':
     case 'TRIP_COMPLETED':
     case 'TRIP_CANCELLED_BY_DRIVER':
     case 'TRIP_CANCELLED_BY_PASSENGER':
     case 'TRIP_REQUEST_CANCELLED':
     case 'TRIP_OFFER_EXPIRED':
+    case 'NO_DRIVER_AVAILABLE':
     case 'PICKUP_CHANGED':
     case 'SCHEDULED_RIDE_REMINDER':
       return 'eg_ride_updates_v2';
@@ -46,6 +51,7 @@ export function channelForEvent(eventType: string): AndroidChannelId {
     case 'PAYMENT_SUCCESS':
     case 'PAYMENT_FAILED':
     case 'PAYMENT_REFUND':
+    case 'RECEIPT_READY':
     case 'EARNINGS_UPDATE':
       return 'eg_payments_v2';
     case 'TAXI_BOOKING':

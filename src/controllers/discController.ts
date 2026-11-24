@@ -11,6 +11,7 @@ import {
   getDriverDiscs,
   suspendDisc,
   revokeDisc,
+  reinstateDisc,
 } from '../services/discService';
 import { db } from '../config/firebase';
 
@@ -166,4 +167,20 @@ export async function adminRevokeDiscHandler(req: Request, res: Response): Promi
   if (!reason) { res.status(400).json({ error: 'reason is required.' }); return; }
   await revokeDisc(adminUid, discId, reason);
   res.json({ success: true });
+}
+
+// ── Admin: POST /api/v1/disc/admin/:discId/reinstate ──────────────────────────
+export async function adminReinstateDiscHandler(req: Request, res: Response): Promise<void> {
+  const adminUid = (req as any).user?.uid;
+  if (!adminUid || !(await assertAdmin(adminUid))) { res.status(403).json({ error: 'Forbidden.' }); return; }
+
+  const { discId } = req.params;
+  const { reason } = req.body;
+  if (!reason) { res.status(400).json({ error: 'reason is required.' }); return; }
+  try {
+    await reinstateDisc(adminUid, discId, reason);
+    res.json({ success: true });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Reinstate failed.' });
+  }
 }

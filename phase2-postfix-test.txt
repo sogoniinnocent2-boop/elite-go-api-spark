@@ -1,0 +1,922 @@
+
+> elite-go-api@1.0.0 test
+> jest --runInBand --detectOpenHandles
+
+PASS tests/offerSafetyRegression.test.ts (23.071 s)
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to 21 eligible nearby drivers
+
+      at src/services/notificationService.ts:405:19
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to 21 eligible nearby drivers
+
+      at src/services/notificationService.ts:405:19
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to 21 eligible nearby drivers
+
+      at src/services/notificationService.ts:405:19
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_ACCEPTED to p01-1794560519484-passenger (0 tokens)
+
+      at sendNotificationToUser (src/services/notificationService.ts:178:15)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to 21 eligible nearby drivers
+
+      at src/services/notificationService.ts:405:19
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_CANCELLED_BY_PASSENGER to p01-1794560519484-driver-a (0 tokens)
+
+      at sendNotificationToUser (src/services/notificationService.ts:178:15)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to 21 eligible nearby drivers
+
+      at src/services/notificationService.ts:405:19
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to 21 eligible nearby drivers
+
+      at src/services/notificationService.ts:405:19
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to 21 eligible nearby drivers
+
+      at src/services/notificationService.ts:405:19
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to 21 eligible nearby drivers
+
+      at src/services/notificationService.ts:405:19
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_ACCEPTED to p01-1794560519484-passenger (0 tokens)
+
+      at sendNotificationToUser (src/services/notificationService.ts:178:15)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_CANCELLED_BY_PASSENGER to p01-1794560519484-driver-a (0 tokens)
+
+      at sendNotificationToUser (src/services/notificationService.ts:178:15)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to 21 eligible nearby drivers
+
+      at src/services/notificationService.ts:405:19
+
+PASS tests/phase3DriverGate.test.ts (9.967 s)
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_ACCEPTED to p3gmwer0d3w-pax (0 tokens)
+
+      at sendNotificationToUser (src/services/notificationService.ts:178:15)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to 3 eligible nearby drivers
+
+      at src/services/notificationService.ts:405:19
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to 4 eligible nearby drivers
+
+      at src/services/notificationService.ts:405:19
+
+PASS tests/eliteRidesAtRiskLifecycle.test.ts (14.418 s)
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/stage6.test.ts (12.418 s)
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/scheduleFinancialOffers.test.ts (6.488 s)
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to 21 eligible nearby drivers
+
+      at src/services/notificationService.ts:405:19
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to 25 eligible nearby drivers
+
+      at src/services/notificationService.ts:405:19
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to 25 eligible nearby drivers
+
+      at src/services/notificationService.ts:405:19
+
+PASS tests/financeAccess.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/tripLifecycle.test.ts (5.605 s)
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_ACCEPTED to passenger-stage3 (0 tokens)
+
+      at sendNotificationToUser (src/services/notificationService.ts:178:15)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to 21 eligible nearby drivers
+
+      at src/services/notificationService.ts:405:19
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — DRIVER_ARRIVED to passenger-stage3 (0 tokens)
+
+      at sendNotificationToUser (src/services/notificationService.ts:178:15)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_STARTED to passenger-stage3 (0 tokens)
+
+      at sendNotificationToUser (src/services/notificationService.ts:178:15)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_COMPLETED to passenger-stage3 (0 tokens)
+
+      at sendNotificationToUser (src/services/notificationService.ts:178:15)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to 21 eligible nearby drivers
+
+      at src/services/notificationService.ts:405:19
+
+
+  ●  Cannot log after tests are done. Did you forget to wait for something async in your test?
+    Attempted to log "[NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to 21 eligible nearby drivers".
+
+      403 |
+      404 |         if (isEmulatorMode()) {
+    > 405 |           console.log(
+          |                   ^
+      406 |             `[NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to ${driverUids.length} eligible nearby drivers`
+      407 |           );
+      408 |           // Still log one representative entry
+
+      at console.log (node_modules/@jest/console/build/BufferedConsole.js:156:10)
+      at src/services/notificationService.ts:405:19
+
+
+ReferenceError: You are trying to `import` a file after the Jest environment has been torn down. From tests/tripLifecycle.test.ts.
+
+      at Firestore.createCallOptions (node_modules/@google-cloud/firestore/build/src/index.js:1233:22)
+      at Firestore.request (node_modules/@google-cloud/firestore/build/src/index.js:1373:34)
+      at WriteBatch._commit (node_modules/@google-cloud/firestore/build/src/write-batch.js:480:32)
+
+  ●  Cannot log after tests are done. Did you forget to wait for something async in your test?
+    Attempted to log "[NotificationService] Failed to write notification log: TypeError: require(...).RetryOptions is not a constructor
+        at Firestore.createCallOptions (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\index.js:1233:17)
+        at Firestore.request (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\index.js:1373:34)
+        at WriteBatch._commit (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\write-batch.js:480:32)
+        at processTicksAndRejections (node:internal/process/task_queues:104:5)
+    Caused by: Error: 
+        at _firestore._traceUtil.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\write-batch.js:438:27)
+        at C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\telemetry\enabled-trace-util.js:110:30
+        at NoopContextManager.with (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\context\NoopContextManager.ts:20:15)
+        at ContextAPI.with (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\api\context.ts:81:38)
+        at NoopTracer.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\trace\NoopTracer.ts:87:23)
+        at ProxyTracer.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\trace\ProxyTracer.ts:52:20)
+        at EnabledTraceUtil.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\telemetry\enabled-trace-util.js:102:28)
+        at WriteBatch.commit (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\write-batch.js:436:43)
+        at C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\reference\document-reference.js:350:31
+        at C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\telemetry\enabled-trace-util.js:110:30
+        at NoopContextManager.with (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\context\NoopContextManager.ts:20:15)
+        at ContextAPI.with (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\api\context.ts:81:38)
+        at NoopTracer.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\trace\NoopTracer.ts:87:23)
+        at ProxyTracer.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\trace\ProxyTracer.ts:52:20)
+        at EnabledTraceUtil.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\telemetry\enabled-trace-util.js:102:28)
+        at DocumentReference.set (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\reference\document-reference.js:342:43)
+        at writeNotificationLog (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\src\services\notificationService.ts:120:56)
+        at C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\src\services\notificationService.ts:413:17
+        at processTicksAndRejections (node:internal/process/task_queues:104:5)".
+
+      118 | ): Promise<void> {
+      119 |   try {
+    > 120 |     await db.collection('notificationLogs').doc(logId).set({
+          |                                                        ^
+      121 |       logId,
+      122 |       eventType,
+      123 |       tripId: tripId ?? null,
+
+      at Firestore.createCallOptions (node_modules/@google-cloud/firestore/build/src/index.js:1233:17)
+      at Firestore.request (node_modules/@google-cloud/firestore/build/src/index.js:1373:34)
+      at WriteBatch._commit (node_modules/@google-cloud/firestore/build/src/write-batch.js:480:32)
+      Caused by: Error: 
+      at _firestore._traceUtil.startActiveSpan (node_modules/@google-cloud/firestore/build/src/write-batch.js:438:27)
+      at node_modules/@google-cloud/firestore/build/src/telemetry/enabled-trace-util.js:110:30
+      at NoopContextManager.with (node_modules/@opentelemetry/api/src/context/NoopContextManager.ts:20:15)
+      at ContextAPI.with (node_modules/@opentelemetry/api/src/api/context.ts:81:38)
+      at NoopTracer.startActiveSpan (node_modules/@opentelemetry/api/src/trace/NoopTracer.ts:87:23)
+      at ProxyTracer.startActiveSpan (node_modules/@opentelemetry/api/src/trace/ProxyTracer.ts:52:20)
+      at EnabledTraceUtil.startActiveSpan (node_modules/@google-cloud/firestore/build/src/telemetry/enabled-trace-util.js:102:28)
+      at WriteBatch.commit (node_modules/@google-cloud/firestore/build/src/write-batch.js:436:43)
+      at node_modules/@google-cloud/firestore/build/src/reference/document-reference.js:350:31
+      at node_modules/@google-cloud/firestore/build/src/telemetry/enabled-trace-util.js:110:30
+      at NoopContextManager.with (node_modules/@opentelemetry/api/src/context/NoopContextManager.ts:20:15)
+      at ContextAPI.with (node_modules/@opentelemetry/api/src/api/context.ts:81:38)
+      at NoopTracer.startActiveSpan (node_modules/@opentelemetry/api/src/trace/NoopTracer.ts:87:23)
+      at ProxyTracer.startActiveSpan (node_modules/@opentelemetry/api/src/trace/ProxyTracer.ts:52:20)
+      at EnabledTraceUtil.startActiveSpan (node_modules/@google-cloud/firestore/build/src/telemetry/enabled-trace-util.js:102:28)
+      at DocumentReference.set (node_modules/@google-cloud/firestore/build/src/reference/document-reference.js:342:43)
+      at writeNotificationLog (src/services/notificationService.ts:120:56)
+      at src/services/notificationService.ts:413:17
+      at processTicksAndRejections (node:internal/process/task_queues:104:5)".
+      at console.warn (node_modules/@jest/console/build/BufferedConsole.js:191:10)
+      at writeNotificationLog (src/services/notificationService.ts:135:13)
+      at src/services/notificationService.ts:413:11
+
+
+  ●  Cannot log after tests are done. Did you forget to wait for something async in your test?
+    Attempted to log "[NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to 21 eligible nearby drivers".
+
+      403 |
+      404 |         if (isEmulatorMode()) {
+    > 405 |           console.log(
+          |                   ^
+      406 |             `[NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to ${driverUids.length} eligible nearby drivers`
+      407 |           );
+      408 |           // Still log one representative entry
+
+      at console.log (node_modules/@jest/console/build/BufferedConsole.js:156:10)
+      at src/services/notificationService.ts:405:19
+
+
+  ●  Cannot log after tests are done. Did you forget to wait for something async in your test?
+    Attempted to log "[NotificationService] Failed to write notification log: TypeError: require(...).RetryOptions is not a constructor
+        at Firestore.createCallOptions (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\index.js:1233:17)
+        at Firestore.request (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\index.js:1373:34)
+        at WriteBatch._commit (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\write-batch.js:480:32)
+        at processTicksAndRejections (node:internal/process/task_queues:104:5)
+    Caused by: Error: 
+        at _firestore._traceUtil.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\write-batch.js:438:27)
+        at C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\telemetry\enabled-trace-util.js:110:30
+        at NoopContextManager.with (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\context\NoopContextManager.ts:20:15)
+        at ContextAPI.with (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\api\context.ts:81:38)
+        at NoopTracer.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\trace\NoopTracer.ts:87:23)
+        at ProxyTracer.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\trace\ProxyTracer.ts:52:20)
+        at EnabledTraceUtil.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\telemetry\enabled-trace-util.js:102:28)
+        at WriteBatch.commit (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\write-batch.js:436:43)
+        at C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\reference\document-reference.js:350:31
+        at C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\telemetry\enabled-trace-util.js:110:30
+        at NoopContextManager.with (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\context\NoopContextManager.ts:20:15)
+        at ContextAPI.with (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\api\context.ts:81:38)
+        at NoopTracer.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\trace\NoopTracer.ts:87:23)
+        at ProxyTracer.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\trace\ProxyTracer.ts:52:20)
+        at EnabledTraceUtil.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\telemetry\enabled-trace-util.js:102:28)
+        at DocumentReference.set (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\reference\document-reference.js:342:43)
+        at writeNotificationLog (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\src\services\notificationService.ts:120:56)
+        at C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\src\services\notificationService.ts:413:17
+        at processTicksAndRejections (node:internal/process/task_queues:104:5)".
+
+      118 | ): Promise<void> {
+      119 |   try {
+    > 120 |     await db.collection('notificationLogs').doc(logId).set({
+          |                                                        ^
+      121 |       logId,
+      122 |       eventType,
+      123 |       tripId: tripId ?? null,
+
+      at Firestore.createCallOptions (node_modules/@google-cloud/firestore/build/src/index.js:1233:17)
+      at Firestore.request (node_modules/@google-cloud/firestore/build/src/index.js:1373:34)
+      at WriteBatch._commit (node_modules/@google-cloud/firestore/build/src/write-batch.js:480:32)
+      Caused by: Error: 
+      at _firestore._traceUtil.startActiveSpan (node_modules/@google-cloud/firestore/build/src/write-batch.js:438:27)
+      at node_modules/@google-cloud/firestore/build/src/telemetry/enabled-trace-util.js:110:30
+      at NoopContextManager.with (node_modules/@opentelemetry/api/src/context/NoopContextManager.ts:20:15)
+      at ContextAPI.with (node_modules/@opentelemetry/api/src/api/context.ts:81:38)
+      at NoopTracer.startActiveSpan (node_modules/@opentelemetry/api/src/trace/NoopTracer.ts:87:23)
+      at ProxyTracer.startActiveSpan (node_modules/@opentelemetry/api/src/trace/ProxyTracer.ts:52:20)
+      at EnabledTraceUtil.startActiveSpan (node_modules/@google-cloud/firestore/build/src/telemetry/enabled-trace-util.js:102:28)
+      at WriteBatch.commit (node_modules/@google-cloud/firestore/build/src/write-batch.js:436:43)
+      at node_modules/@google-cloud/firestore/build/src/reference/document-reference.js:350:31
+      at node_modules/@google-cloud/firestore/build/src/telemetry/enabled-trace-util.js:110:30
+      at NoopContextManager.with (node_modules/@opentelemetry/api/src/context/NoopContextManager.ts:20:15)
+      at ContextAPI.with (node_modules/@opentelemetry/api/src/api/context.ts:81:38)
+      at NoopTracer.startActiveSpan (node_modules/@opentelemetry/api/src/trace/NoopTracer.ts:87:23)
+      at ProxyTracer.startActiveSpan (node_modules/@opentelemetry/api/src/trace/ProxyTracer.ts:52:20)
+      at EnabledTraceUtil.startActiveSpan (node_modules/@google-cloud/firestore/build/src/telemetry/enabled-trace-util.js:102:28)
+      at DocumentReference.set (node_modules/@google-cloud/firestore/build/src/reference/document-reference.js:342:43)
+      at writeNotificationLog (src/services/notificationService.ts:120:56)
+      at src/services/notificationService.ts:413:17
+      at processTicksAndRejections (node:internal/process/task_queues:104:5)".
+      at console.warn (node_modules/@jest/console/build/BufferedConsole.js:191:10)
+      at writeNotificationLog (src/services/notificationService.ts:135:13)
+      at src/services/notificationService.ts:413:11
+
+(node:18788) MetadataLookupWarning: received unexpected error = network timeout at: http://169.254.169.254/computeMetadata/v1/instance code = UNKNOWN
+(Use `node --trace-warnings ...` to show where the warning was created)
+PASS tests/identityMigration.test.ts (9.679 s)
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/eliteRidesMarketplace.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/passengerPortal.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to 21 eligible nearby drivers
+
+      at src/services/notificationService.ts:405:19
+
+PASS tests/eliteCourierFinanceHardening.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/stage6-closure.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+    console.log
+      [EmailService:dev-console] QUEUED idempotency=email-test-1794560610848 to=d***@test.elitego subject="Test" attachments=1 bytes=13
+
+      at DevConsoleEmailProvider.send (src/services/emailService.ts:68:13)
+
+    console.log
+      [EmailService:dev-console] QUEUED idempotency=email-idem-s6c-2c8e9cb01d72 to=a***@test.elitego subject="S" attachments=0 bytes=0
+
+      at DevConsoleEmailProvider.send (src/services/emailService.ts:68:13)
+
+    console.log
+      [EmailService:dev-console] QUEUED idempotency=email-idem-s6c-2c8e9cb01d72 to=a***@test.elitego subject="S" attachments=0 bytes=0
+
+      at DevConsoleEmailProvider.send (src/services/emailService.ts:68:13)
+
+    console.log
+      [EmailService:dev-console] QUEUED idempotency=STMT-EMAIL-c0626e247af1bcf2fb4bf0ae to=d***@test.elitego subject="Elite Go Weekly Statement EG-W-20261026-6E67" attachments=1 bytes=3856
+
+      at DevConsoleEmailProvider.send (src/services/emailService.ts:68:13)
+
+PASS tests/scheduleLifecycleReservation.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_ACCEPTED to sched-res-1794560611477-p (0 tokens)
+
+      at sendNotificationToUser (src/services/notificationService.ts:178:15)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_ACCEPTED to sched-res-1794560611477-p (0 tokens)
+
+      at sendNotificationToUser (src/services/notificationService.ts:178:15)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_ACCEPTED to sched-res-1794560611477-p (0 tokens)
+
+      at sendNotificationToUser (src/services/notificationService.ts:178:15)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_CANCELLED_BY_DRIVER to sched-res-1794560611477-p (0 tokens)
+
+      at sendNotificationToUser (src/services/notificationService.ts:178:15)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_ACCEPTED to sched-res-1794560611477-p (0 tokens)
+
+      at sendNotificationToUser (src/services/notificationService.ts:178:15)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_ACCEPTED to sched-res-1794560611477-p (0 tokens)
+
+      at sendNotificationToUser (src/services/notificationService.ts:178:15)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to 25 eligible nearby drivers
+
+      at src/services/notificationService.ts:405:19
+
+PASS tests/eliteCourierLifecycle.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/sosHonesty.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/notifications.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_ACCEPTED to notif-test-user-1 (0 tokens)
+
+      at sendNotificationToUser (src/services/notificationService.ts:178:15)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_ACCEPTED to notif-test-user-1 (0 tokens)
+
+      at sendNotificationToUser (src/services/notificationService.ts:178:15)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_ACCEPTED to notif-test-user-1 (0 tokens)
+
+      at sendNotificationToUser (src/services/notificationService.ts:178:15)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_ACCEPTED to notif-test-user-1 (0 tokens)
+
+      at sendNotificationToUser (src/services/notificationService.ts:178:15)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_CANCELLED_BY_DRIVER to notif-test-user-1 (0 tokens)
+
+      at sendNotificationToUser (src/services/notificationService.ts:178:15)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_CANCELLED_BY_PASSENGER to notif-test-user-2 (1 tokens)
+
+      at sendNotificationToUser (src/services/notificationService.ts:178:15)
+
+    console.log
+      [NotificationService] EMULATOR_SKIP — TRIP_CANCELLED_BY_DRIVER to notif-test-user-1 (0 tokens)
+
+      at sendNotificationToUser (src/services/notificationService.ts:178:15)
+
+PASS tests/taxiSeatBookingMatrix.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/eliteRidesSafety.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/scheduledActivationAndCancel.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/api.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+
+  ●  Cannot log after tests are done. Did you forget to wait for something async in your test?
+    Attempted to log "[NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to 25 eligible nearby drivers".
+
+      403 |
+      404 |         if (isEmulatorMode()) {
+    > 405 |           console.log(
+          |                   ^
+      406 |             `[NotificationService] EMULATOR_SKIP — TRIP_REQUESTED to ${driverUids.length} eligible nearby drivers`
+      407 |           );
+      408 |           // Still log one representative entry
+
+      at console.log (node_modules/@jest/console/build/BufferedConsole.js:156:10)
+      at src/services/notificationService.ts:405:19
+
+
+ReferenceError: You are trying to `import` a file after the Jest environment has been torn down. From tests/scheduledActivationAndCancel.test.ts.
+
+      at Firestore.createCallOptions (node_modules/@google-cloud/firestore/build/src/index.js:1233:22)
+      at Firestore.request (node_modules/@google-cloud/firestore/build/src/index.js:1373:34)
+      at WriteBatch._commit (node_modules/@google-cloud/firestore/build/src/write-batch.js:480:32)
+
+  ●  Cannot log after tests are done. Did you forget to wait for something async in your test?
+    Attempted to log "[NotificationService] Failed to write notification log: TypeError: require(...).RetryOptions is not a constructor
+        at Firestore.createCallOptions (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\index.js:1233:17)
+        at Firestore.request (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\index.js:1373:34)
+        at WriteBatch._commit (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\write-batch.js:480:32)
+        at processTicksAndRejections (node:internal/process/task_queues:104:5)
+    Caused by: Error: 
+        at _firestore._traceUtil.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\write-batch.js:438:27)
+        at C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\telemetry\enabled-trace-util.js:110:30
+        at NoopContextManager.with (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\context\NoopContextManager.ts:20:15)
+        at ContextAPI.with (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\api\context.ts:81:38)
+        at NoopTracer.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\trace\NoopTracer.ts:87:23)
+        at ProxyTracer.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\trace\ProxyTracer.ts:52:20)
+        at EnabledTraceUtil.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\telemetry\enabled-trace-util.js:102:28)
+        at WriteBatch.commit (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\write-batch.js:436:43)
+        at C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\reference\document-reference.js:350:31
+        at C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\telemetry\enabled-trace-util.js:110:30
+        at NoopContextManager.with (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\context\NoopContextManager.ts:20:15)
+        at ContextAPI.with (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\api\context.ts:81:38)
+        at NoopTracer.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\trace\NoopTracer.ts:87:23)
+        at ProxyTracer.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\api\src\trace\ProxyTracer.ts:52:20)
+        at EnabledTraceUtil.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\telemetry\enabled-trace-util.js:102:28)
+        at DocumentReference.set (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src\reference\document-reference.js:342:43)
+        at writeNotificationLog (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\src\services\notificationService.ts:120:56)
+        at C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\src\services\notificationService.ts:413:17
+        at processTicksAndRejections (node:internal/process/task_queues:104:5)".
+
+      118 | ): Promise<void> {
+      119 |   try {
+    > 120 |     await db.collection('notificationLogs').doc(logId).set({
+          |                                                        ^
+      121 |       logId,
+      122 |       eventType,
+      123 |       tripId: tripId ?? null,
+
+      at Firestore.createCallOptions (node_modules/@google-cloud/firestore/build/src/index.js:1233:17)
+      at Firestore.request (node_modules/@google-cloud/firestore/build/src/index.js:1373:34)
+      at WriteBatch._commit (node_modules/@google-cloud/firestore/build/src/write-batch.js:480:32)
+      Caused by: Error: 
+      at _firestore._traceUtil.startActiveSpan (node_modules/@google-cloud/firestore/build/src/write-batch.js:438:27)
+      at node_modules/@google-cloud/firestore/build/src/telemetry/enabled-trace-util.js:110:30
+      at NoopContextManager.with (node_modules/@opentelemetry/api/src/context/NoopContextManager.ts:20:15)
+      at ContextAPI.with (node_modules/@opentelemetry/api/src/api/context.ts:81:38)
+      at NoopTracer.startActiveSpan (node_modules/@opentelemetry/api/src/trace/NoopTracer.ts:87:23)
+      at ProxyTracer.startActiveSpan (node_modules/@opentelemetry/api/src/trace/ProxyTracer.ts:52:20)
+      at EnabledTraceUtil.startActiveSpan (node_modules/@google-cloud/firestore/build/src/telemetry/enabled-trace-util.js:102:28)
+      at WriteBatch.commit (node_modules/@google-cloud/firestore/build/src/write-batch.js:436:43)
+      at node_modules/@google-cloud/firestore/build/src/reference/document-reference.js:350:31
+      at node_modules/@google-cloud/firestore/build/src/telemetry/enabled-trace-util.js:110:30
+      at NoopContextManager.with (node_modules/@opentelemetry/api/src/context/NoopContextManager.ts:20:15)
+      at ContextAPI.with (node_modules/@opentelemetry/api/src/api/context.ts:81:38)
+      at NoopTracer.startActiveSpan (node_modules/@opentelemetry/api/src/trace/NoopTracer.ts:87:23)
+      at ProxyTracer.startActiveSpan (node_modules/@opentelemetry/api/src/trace/ProxyTracer.ts:52:20)
+      at EnabledTraceUtil.startActiveSpan (node_modules/@google-cloud/firestore/build/src/telemetry/enabled-trace-util.js:102:28)
+      at DocumentReference.set (node_modules/@google-cloud/firestore/build/src/reference/document-reference.js:342:43)
+      at writeNotificationLog (src/services/notificationService.ts:120:56)
+      at src/services/notificationService.ts:413:17
+      at processTicksAndRejections (node:internal/process/task_queues:104:5)".
+      at console.warn (node_modules/@jest/console/build/BufferedConsole.js:191:10)
+      at writeNotificationLog (src/services/notificationService.ts:135:13)
+      at src/services/notificationService.ts:413:11
+
+PASS tests/identity.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/driverExperience.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/driverExcellence.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/driverSecurityHardening.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/taxiLongDistance.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/driverPortal.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/bookingConversation.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/driverExpansion.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/eliteCourierEvidence.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/operatingDisc.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/driverPortalIntegrity.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/taxiFleet.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/taxiDispatchPhase4.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/taxiVehiclePhase2.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/sharedRideAndEliteSend.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/taxiElite.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/taxiRegistration.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/taxiConcurrency.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/taxiMembershipPaymentPhase3.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/taxiDeliveryProviders.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/taxiInspectionScan.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/taxiPassengerServices.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/taxiOutstandingGaps.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/taxiCancellationOfferPhaseC.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/productGaps.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/buildOfferTtlConsistency.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/taxiAssociation.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/taxiSeatApproval.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/offerTtlLifecycle.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/taxiSchoolWorkComplete.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/productionReadinessProviders.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/taxiFleetInviteConnection.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/taxiTimeBounds.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/companyFinancials.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/waitingPolicy.test.ts
+PASS tests/adminAuthz.test.ts
+  ● Console
+
+    console.log
+      [Elite Go API] Firebase Admin initialized for projectId=szengo-3c533
+
+      at Object.<anonymous> (src/config/firebase.ts:37:11)
+
+PASS tests/scheduleReservation.test.ts
+PASS tests/dispatchRadius.test.ts
+PASS tests/courierBatch.test.ts
+
+Test Suites: 59 passed, 59 total
+Tests:       564 passed, 564 total
+Snapshots:   0 total
+Time:        123.758 s, estimated 187 s
+Ran all test suites.

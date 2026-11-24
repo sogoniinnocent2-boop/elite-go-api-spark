@@ -3,6 +3,8 @@ import { FieldValue } from 'firebase-admin/firestore';
 import { db } from '../config/firebase';
 import {
   notifyTripRequested,
+  notifyTripSubmitted,
+  notifyFindingDriver,
   notifyTripAccepted,
   notifyDriverArrived,
   notifyDriverApproaching,
@@ -550,8 +552,10 @@ export async function createTripRequest(input: CreateTripInput) {
     }
   }
 
-  // Notify online drivers only for immediate requests — best-effort, non-blocking
+  // Passenger lifecycle + nearby driver offers — best-effort, non-blocking
   if (!isScheduled) {
+    notifyTripSubmitted(tripRef.id, input.passengerUid).catch(() => {});
+    notifyFindingDriver(tripRef.id, input.passengerUid).catch(() => {});
     notifyTripRequested(tripRef.id, input.passengerUid, input.pickupLocation.address, {
       rideCategory: lockedCategory ?? null,
       pickupLatitude: input.pickupLocation.latitude,
@@ -813,7 +817,15 @@ export async function acceptTripRequest(tripId: string, driverUid: string) {
       liveDispatch: true,
     };
   }).then(async (result) => {
-    notifyTripAccepted(tripId, result.passengerUid as string).catch(() => {});
+    let driverName: string | null = null;
+    try {
+      const dSnap = await db.collection('users').doc(driverUid).get();
+      const d = dSnap.exists ? dSnap.data()! : {};
+      driverName = (d.fullName || d.displayName || null) as string | null;
+    } catch {
+      driverName = null;
+    }
+    notifyTripAccepted(tripId, result.passengerUid as string, driverName).catch(() => {});
     upsertOfferEvent({
       driverUid,
       tripId,

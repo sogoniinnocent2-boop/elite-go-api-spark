@@ -18,6 +18,7 @@ import {
   listAdminWithdrawals,
   reviewAdminWithdrawal,
 } from '../controllers/financialController';
+import { getPaymentProviderReadiness } from '../controllers/paymentWebhookController';
 
 const router = Router();
 const asDriver = requireDriver();
@@ -30,6 +31,8 @@ router.get('/statements', authenticate, asDriver, getStatements);
 router.get('/statements/:id/pdf', authenticate, asDriver, getStatementPDF);
 router.post('/statements/:id/email', authenticate, asDriver, emailStatement);
 
+/** Founder-only Card/PayShap readiness — sandbox vs live honesty, no secrets. */
+router.get('/admin/payment-providers', authenticate, financeAdmin, getPaymentProviderReadiness);
 router.get('/admin/summary', authenticate, financeAdmin, getAdminFinancialSummary);
 router.get('/admin/commission-rules', authenticate, financeAdmin, getCommissionRules);
 router.post('/admin/commission-rules', authenticate, financeAdmin, createCommissionRule);

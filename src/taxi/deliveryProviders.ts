@@ -249,18 +249,109 @@ export async function deliverWorkInvite(input: {
   };
 }
 
+export function whatsappEnvPresent(): boolean {
+  return (
+    !!process.env.WA_PHONE_NUMBER_ID &&
+    !!process.env.WA_ACCESS_TOKEN &&
+    !!process.env.WA_WEBHOOK_VERIFY_TOKEN
+  );
+}
+
+export interface WhatsAppMessage {
+  to: string;
+  body: string;
+  idempotencyKey: string;
+}
+
+export interface WhatsAppProvider {
+  readonly name: string;
+  send(message: WhatsAppMessage): Promise<DeliveryResult>;
+}
+
+export class UnavailableWhatsAppProvider implements WhatsAppProvider {
+  readonly name = 'whatsapp-unavailable';
+
+  async send(_message: WhatsAppMessage): Promise<DeliveryResult> {
+    return {
+      status: 'UNAVAILABLE',
+      provider: this.name,
+      providerConfirmation: null,
+      evidence: 'WA_ENV_MISSING',
+      errorMessage:
+        'WhatsApp Cloud API not configured (WA_PHONE_NUMBER_ID / WA_ACCESS_TOKEN / WA_WEBHOOK_VERIFY_TOKEN). Do not fake WhatsApp delivery.',
+    };
+  }
+}
+
+/** Credentials detected but paid Meta send remains blocked until explicitly activated. */
+export class DryRunWhatsAppProvider implements WhatsAppProvider {
+  readonly name = 'whatsapp-dry-run';
+
+  async send(message: WhatsAppMessage): Promise<DeliveryResult> {
+    return {
+      status: 'QUEUED',
+      provider: this.name,
+      providerConfirmation: null,
+      evidence: `DRY_RUN_NO_NETWORK to=${maskPhone(message.to)} key=${message.idempotencyKey.slice(0, 12)}`,
+      errorMessage: null,
+    };
+  }
+}
+
+export function resolveWhatsAppProvider(): WhatsAppProvider {
+  if (!whatsappEnvPresent()) return new UnavailableWhatsAppProvider();
+  return new DryRunWhatsAppProvider();
+}
+
 export function inviteDeliveryProviderSummary() {
   const sms = twilioEnvPresent() ? 'DRY_RUN_CONFIGURED' : 'UNAVAILABLE';
   const email = smtpEnvPresent() ? 'DRY_RUN_CONFIGURED' : 'UNAVAILABLE';
+  const whatsapp = whatsappEnvPresent() ? 'DRY_RUN_CONFIGURED' : 'UNAVAILABLE';
   return {
     channels: {
       sms,
       email,
+      whatsapp,
       push: 'UNAVAILABLE' as const,
       pilotCode: 'AVAILABLE' as const,
     },
     note:
-      'Work invite delivery uses provider-independent adapters. Missing TWILIO_*/SMTP_* → UNAVAILABLE. ' +
+      'Work invite delivery uses provider-independent adapters. Missing TWILIO_*/SMTP_*/WA_* → UNAVAILABLE. ' +
       'Credentials present still use dry-run (no paid send). Never claims DELIVERED without providerConfirmation.',
+  };
+}
+
+/** Honest channel readiness for admin / health — never invents DELIVERED. */
+export function communicationProviderReadiness() {
+  const sms = resolveSmsProvider();
+  const email = resolveEmailProvider();
+  const whatsapp = resolveWhatsAppProvider();
+  return {
+    sms: {
+      status: twilioEnvPresent() ? ('DRY_RUN_CONFIGURED' as const) : ('UNAVAILABLE' as const),
+      provider: sms.name,
+      env: ['TWILIO_ACCOUNT_SID', 'TWILIO_AUTH_TOKEN', 'TWILIO_FROM_NUMBER'],
+      retries: 'Idempotency key required; adapter does not retry paid traffic until LIVE_SEND enabled.',
+      deliveryTracking: 'QUEUED ≠ delivered. DELIVERED requires providerConfirmation.',
+    },
+    email: {
+      status: smtpEnvPresent() ? ('DRY_RUN_CONFIGURED' as const) : ('UNAVAILABLE' as const),
+      provider: email.name,
+      env: ['SMTP_HOST|EMAIL_SMTP_HOST', 'SMTP_USER|EMAIL_SMTP_USER', 'SMTP_PASS|EMAIL_SMTP_PASS'],
+      retries: 'Idempotency key required; dry-run only until LIVE_SEND enabled.',
+      deliveryTracking: 'QUEUED ≠ delivered. DELIVERED requires providerConfirmation.',
+    },
+    whatsapp: {
+      status: whatsappEnvPresent() ? ('DRY_RUN_CONFIGURED' as const) : ('UNAVAILABLE' as const),
+      provider: whatsapp.name,
+      env: ['WA_PHONE_NUMBER_ID', 'WA_ACCESS_TOKEN', 'WA_WEBHOOK_VERIFY_TOKEN', 'WA_APP_SECRET (webhook sig)'],
+      retries: 'Idempotency key required; Meta Cloud API send BLOCKED until LIVE_SEND + template approval.',
+      deliveryTracking: 'Status webhooks must update delivery records; never invent DELIVERED.',
+    },
+    credentials: 'Never hardcode. Load from environment / secret manager only.',
+    liveSendEnabled: false as const,
+    note:
+      'Adapters are production-shaped (Unavailable | DryRun). Paid network send is intentionally off. ' +
+      'Configure env vars, then flip a reviewed LIVE_SEND code gate — not a runtime request flag.',
   };
 }

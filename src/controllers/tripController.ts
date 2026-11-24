@@ -643,6 +643,49 @@ export async function getTripWaiting(req: AuthenticatedRequest, res: Response): 
   }
 }
 
+/** Persist a trip chat message + notify the other participant. */
+export async function postTripMessage(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const { postTripMessage: postMsg } = await import('../services/tripMessagingService');
+    const result = await postMsg({
+      tripId: String(req.params.tripId || ''),
+      senderUid: req.uid!,
+      text: String(req.body?.text || '')
+    });
+    res.status(201).json(result);
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+export async function markTripMessagesRead(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const { markTripMessagesRead: markRead } = await import('../services/tripMessagingService');
+    const result = await markRead({
+      tripId: String(req.params.tripId || ''),
+      readerUid: req.uid!
+    });
+    res.status(200).json(result);
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+export async function tripQuickMessages(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const {
+      PASSENGER_QUICK_MESSAGES,
+      DRIVER_QUICK_MESSAGES
+    } = await import('../services/tripMessagingService');
+    const role = String(req.query.role || '').toUpperCase();
+    const messages =
+      role === 'DRIVER' ? DRIVER_QUICK_MESSAGES : PASSENGER_QUICK_MESSAGES;
+    res.status(200).json({ messages });
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
 /** Authoritative live GPS for assigned driver during ACCEPTED / ARRIVED / IN_PROGRESS. */
 export async function publishDriverLocation(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {

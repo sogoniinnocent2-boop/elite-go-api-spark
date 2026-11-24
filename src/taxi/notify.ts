@@ -6,7 +6,13 @@
  */
 import { createHash, randomBytes } from 'crypto';
 import { TaxiDb } from './db';
-import { inviteDeliveryProviderSummary, smtpEnvPresent, twilioEnvPresent } from './deliveryProviders';
+import {
+  communicationProviderReadiness,
+  inviteDeliveryProviderSummary,
+  smtpEnvPresent,
+  twilioEnvPresent,
+  whatsappEnvPresent,
+} from './deliveryProviders';
 
 export type TaxiPushDelivery = 'SENT' | 'PARTIAL' | 'EMULATOR_SKIP' | 'UNAVAILABLE' | 'FAILED';
 
@@ -134,6 +140,7 @@ export async function taxiNotify(
 export function taxiNotificationProviders() {
   const twilio = twilioEnvPresent();
   const smtp = smtpEnvPresent();
+  const wa = whatsappEnvPresent();
   const pushConfigured = !!process.env.FIREBASE_PROJECT_ID || !!process.env.GOOGLE_APPLICATION_CREDENTIALS;
   const onEmulator = isEmulatorNotifyRuntime();
   const smsNote = twilio
@@ -142,6 +149,9 @@ export function taxiNotificationProviders() {
   const emailNote = smtp
     ? 'SMTP env present — dry-run adapter only; paid email send BLOCKED.'
     : 'Email UNAVAILABLE: SMTP env not configured.';
+  const waNote = wa
+    ? 'WhatsApp Cloud API env present — dry-run adapter only; paid Meta send BLOCKED until LIVE_SEND + template approval.'
+    : 'WhatsApp UNAVAILABLE: WA_PHONE_NUMBER_ID / WA_ACCESS_TOKEN / WA_WEBHOOK_VERIFY_TOKEN not configured.';
   const pushNote = onEmulator
     ? 'Real device push requires a non-emulator API (no FIRESTORE_EMULATOR_HOST / FIREBASE_AUTH_EMULATOR_HOST / USE_EMULATOR). Emulator path records EMULATOR_SKIP only. EMULATOR_SKIP is not delivery.'
     : pushConfigured
@@ -152,10 +162,12 @@ export function taxiNotificationProviders() {
     sms: twilio ? ('DRY_RUN_CONFIGURED' as const) : ('UNAVAILABLE' as const),
     push: onEmulator ? ('EMULATOR_SKIP' as const) : pushConfigured ? ('CREDENTIALS_PRESENT' as const) : ('UNAVAILABLE' as const),
     email: smtp ? ('DRY_RUN_CONFIGURED' as const) : ('UNAVAILABLE' as const),
+    whatsapp: wa ? ('DRY_RUN_CONFIGURED' as const) : ('UNAVAILABLE' as const),
     /** Never true from this summary. SENT requires an FCM message id on a send attempt. */
     deliveryClaimed: false as const,
     inviteDelivery,
-    note: `${smsNote} ${emailNote} ${pushNote}`,
+    communication: communicationProviderReadiness(),
+    note: `${smsNote} ${emailNote} ${waNote} ${pushNote}`,
     pushHonesty: pushNote,
   };
 }

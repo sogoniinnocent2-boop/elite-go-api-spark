@@ -35,6 +35,7 @@ router.post(
   c.fareQuote
 );
 router.get('/trips/:tripId/driver-card', ...authPassenger, c.driverCard);
+router.get('/trips/:tripId/driver-media', ...authPassenger, c.driverMedia);
 router.get('/trips/:tripId/pin', ...authPassenger, c.pinCentre);
 router.get('/cancel-reasons', ...authPassenger, c.cancelReasons);
 router.post('/emergency-contacts/:contactId/verify/start', ...authPassenger, sensitiveOperationLimiter, c.verifyContactStart);

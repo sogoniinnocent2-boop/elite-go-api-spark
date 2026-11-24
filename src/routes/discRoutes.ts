@@ -11,6 +11,7 @@ import {
   adminListDiscsHandler,
   adminSuspendDiscHandler,
   adminRevokeDiscHandler,
+  adminReinstateDiscHandler,
 } from '../controllers/discController';
 
 const router = Router();
@@ -27,5 +28,6 @@ router.get('/my/active/pdf', authenticate, asDriver, getDiscPDF);
 router.get('/admin', authenticate, discAdmin, adminListDiscsHandler);
 router.post('/admin/:discId/suspend', authenticate, discAdmin, adminSuspendDiscHandler);
 router.post('/admin/:discId/revoke', authenticate, discAdmin, adminRevokeDiscHandler);
+router.post('/admin/:discId/reinstate', authenticate, discAdmin, adminReinstateDiscHandler);
 
 export default router;

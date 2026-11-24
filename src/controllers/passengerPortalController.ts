@@ -245,3 +245,18 @@ export async function profilePhoto(req: AuthenticatedRequest, res: Response) {
     mapErr(e, res);
   }
 }
+
+/** Authenticated binary stream of assigned driver selfie / vehicle photo. */
+export async function driverMedia(req: AuthenticatedRequest, res: Response) {
+  try {
+    const kindRaw = String(req.query.kind || 'selfie').toLowerCase();
+    const kind = kindRaw === 'vehicle' ? 'vehicle' : 'selfie';
+    const { loadDriverMediaBytes } = await import('../services/driverPublicMedia');
+    const media = await loadDriverMediaBytes(req.uid!, String(req.params.tripId || ''), kind);
+    res.setHeader('Content-Type', media.contentType);
+    res.setHeader('Cache-Control', 'private, max-age=120');
+    res.status(200).send(media.bytes);
+  } catch (e: any) {
+    mapErr(e, res);
+  }
+}
