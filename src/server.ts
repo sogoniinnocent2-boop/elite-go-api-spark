@@ -53,7 +53,11 @@ if (usingEmulator) {
 // Initialize Firebase Admin only after emulator env / project ID are set.
 import('./config/firebase')
   .then(() => import('./app'))
-  .then(({ default: app }) => {
+  .then(async ({ default: app }) => {
+    // Wave 9: fail closed on environment mismatches before accepting traffic.
+    const { assertEliteEnvironmentOrThrow } = await import('./platform/eliteEnvironment');
+    assertEliteEnvironmentOrThrow();
+
     app.listen(Number(PORT), HOST, () => {
       console.log(`Elite Go Backend API running on http://${HOST}:${PORT}`);
 

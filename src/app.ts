@@ -19,12 +19,39 @@ import mapsRoutes from './routes/mapsRoutes';
 import { identityRouter, adminIdentityRouter } from './routes/identityRoutes';
 import { publicResolverLimiter } from './middleware/rateLimiter';
 import { trackEliteCourier } from './controllers/eliteSendController';
+import {
+  handleCardPaymentWebhook,
+  handlePayshapPaymentWebhook,
+} from './controllers/paymentWebhookController';
 import { buildHealthPayload } from './platform/healthSnapshot';
+import { buildCorsOptions } from './platform/corsPolicy';
 
 const app: Application = express();
 
 app.use(helmet());
-app.use(cors());
+// Explicit allowlist — no wildcard with credentials (Wave 9).
+app.use(cors(buildCorsOptions()));
+// Honest rejection for denied browser origins (cors package otherwise surfaces as 500).
+app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
+  if (err && typeof err.message === 'string' && err.message.startsWith('CORS origin denied:')) {
+    res.status(403).json({ error: 'CORS origin denied.', detail: err.message });
+    return;
+  }
+  next(err);
+});
+
+// Payment webhooks need raw body for HMAC — mount before JSON parser.
+app.post(
+  '/api/v1/payments/webhooks/card',
+  express.raw({ type: 'application/json' }),
+  handleCardPaymentWebhook
+);
+app.post(
+  '/api/v1/payments/webhooks/payshap',
+  express.raw({ type: 'application/json' }),
+  handlePayshapPaymentWebhook
+);
+
 app.use(express.json());
 
 // Health check endpoint — includes environment markers for pilot operators.

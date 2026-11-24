@@ -1,0 +1,135 @@
+/**
+ * Elite Go API environment identity and startup safety gates.
+ * Never silently fall back across emulator / staging / production.
+ */
+import {
+  EXPECTED_LOCAL_EMULATOR_PROJECT_ID,
+  PRODUCTION_FIREBASE_PROJECT_ID,
+} from '../config/projectIds';
+import { LIVE_CHARGING_ENABLED } from './liveGates';
+
+export type EliteEnvName = 'EMULATOR_PILOT' | 'DEVELOPMENT' | 'STAGING' | 'PRODUCTION';
+
+export function usingEmulatorHosts(): boolean {
+  return (
+    process.env.USE_EMULATOR === 'true' ||
+    !!process.env.FIRESTORE_EMULATOR_HOST ||
+    !!process.env.FIREBASE_AUTH_EMULATOR_HOST ||
+    !!process.env.FIREBASE_STORAGE_EMULATOR_HOST
+  );
+}
+
+/** Explicit ELITE_ENV wins; otherwise infer from emulator hosts. */
+export function resolveEliteEnv(): EliteEnvName {
+  const raw = String(process.env.ELITE_ENV || process.env.EG_ENV || '')
+    .trim()
+    .toUpperCase();
+  if (raw === 'STAGING' || raw === 'PRODUCTION' || raw === 'DEVELOPMENT' || raw === 'EMULATOR_PILOT') {
+    return raw as EliteEnvName;
+  }
+  if (usingEmulatorHosts()) return 'EMULATOR_PILOT';
+  return 'DEVELOPMENT';
+}
+
+export type EnvValidationResult = {
+  ok: boolean;
+  env: EliteEnvName;
+  projectId: string | null;
+  errors: string[];
+  warnings: string[];
+};
+
+/**
+ * Fail-closed validation for dangerous mismatches.
+ * Call at process boot before serving traffic.
+ */
+export function validateEliteEnvironment(envVars: NodeJS.ProcessEnv = process.env): EnvValidationResult {
+  const env = resolveEliteEnv();
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const projectId = envVars.FIREBASE_PROJECT_ID || null;
+  const stagingProjectId = envVars.STAGING_FIREBASE_PROJECT_ID || null;
+  const emulator = usingEmulatorHosts();
+
+  if (LIVE_CHARGING_ENABLED) {
+    errors.push('LIVE_CHARGING_ENABLED is true in code — refuse boot until reviewed.');
+  }
+
+  if (env === 'EMULATOR_PILOT') {
+    if (!emulator) {
+      errors.push('ELITE_ENV=EMULATOR_PILOT but no Firebase emulator host env vars are set.');
+    }
+    if (projectId && projectId !== EXPECTED_LOCAL_EMULATOR_PROJECT_ID) {
+      errors.push(
+        `Emulator pilot requires FIREBASE_PROJECT_ID='${EXPECTED_LOCAL_EMULATOR_PROJECT_ID}' (got '${projectId}').`
+      );
+    }
+  }
+
+  if (env === 'STAGING') {
+    if (emulator) {
+      errors.push('STAGING must not set FIRESTORE/AUTH/STORAGE emulator hosts.');
+    }
+    if (!stagingProjectId) {
+      errors.push(
+        'STAGING requires STAGING_FIREBASE_PROJECT_ID (Founder-provisioned staging Firebase project). Do not invent IDs.'
+      );
+    } else if (!projectId || projectId !== stagingProjectId) {
+      errors.push(
+        `STAGING FIREBASE_PROJECT_ID must equal STAGING_FIREBASE_PROJECT_ID ('${stagingProjectId}').`
+      );
+    }
+    if (stagingProjectId && stagingProjectId === PRODUCTION_FIREBASE_PROJECT_ID) {
+      errors.push(
+        'STAGING_FIREBASE_PROJECT_ID must not equal the production Firebase project. Provision a dedicated staging project.'
+      );
+    }
+    if (!String(envVars.CORS_ALLOWED_ORIGINS || '').trim()) {
+      errors.push('STAGING requires CORS_ALLOWED_ORIGINS (comma-separated staging Admin origins).');
+    }
+  }
+
+  if (env === 'PRODUCTION') {
+    if (emulator) {
+      errors.push('PRODUCTION must not set Firebase emulator host env vars.');
+    }
+    if (!projectId || projectId !== PRODUCTION_FIREBASE_PROJECT_ID) {
+      errors.push(
+        `PRODUCTION requires FIREBASE_PROJECT_ID='${PRODUCTION_FIREBASE_PROJECT_ID}' (got '${projectId}').`
+      );
+    }
+    if (!String(envVars.CORS_ALLOWED_ORIGINS || '').trim()) {
+      errors.push('PRODUCTION requires CORS_ALLOWED_ORIGINS (production Admin origin only).');
+    }
+    if (String(envVars.USE_EMULATOR || '').toLowerCase() === 'true') {
+      errors.push('PRODUCTION forbids USE_EMULATOR=true.');
+    }
+  }
+
+  if (env === 'DEVELOPMENT' && emulator) {
+    warnings.push('DEVELOPMENT with emulator hosts — prefer ELITE_ENV=EMULATOR_PILOT for clarity.');
+  }
+
+  // Prevent obvious secret material in CORS list
+  const cors = String(envVars.CORS_ALLOWED_ORIGINS || '');
+  if (/sk_live|BEGIN PRIVATE|private_key/i.test(cors)) {
+    errors.push('CORS_ALLOWED_ORIGINS appears to contain secret material — refused.');
+  }
+
+  return { ok: errors.length === 0, env, projectId, errors, warnings };
+}
+
+export function assertEliteEnvironmentOrThrow(): EnvValidationResult {
+  const result = validateEliteEnvironment();
+  for (const w of result.warnings) {
+    console.warn(`[Elite Go API] ENV WARNING: ${w}`);
+  }
+  if (!result.ok) {
+    const msg = result.errors.map((e) => ` - ${e}`).join('\n');
+    throw new Error(`[Elite Go API] Environment validation failed (${result.env}):\n${msg}`);
+  }
+  console.log(
+    `[Elite Go API] Environment OK env=${result.env} projectId=${result.projectId || '(default)'} liveCharging=${LIVE_CHARGING_ENABLED}`
+  );
+  return result;
+}
