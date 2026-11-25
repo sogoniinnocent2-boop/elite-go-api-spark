@@ -76,6 +76,9 @@ describe('school and work contracts', () => {
       dropoffArea: 'Boitekong Primary',
     });
     expect(await passenger.myLearners(db, 'parent-2')).toHaveLength(0);
+    await expect(passenger.createSchoolRequest(db, 'parent-1', { plan: 'WEEKLY' })).rejects.toMatchObject({
+      code: 'MISSING_FIELD',
+    });
     const request = await passenger.createSchoolRequest(db, 'parent-1', {
       learnerId: learner.learnerId,
       plan: 'MONTHLY',

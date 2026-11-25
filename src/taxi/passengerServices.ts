@@ -403,7 +403,11 @@ export async function schoolOffers(db: TaxiDb, schoolName: string) {
 
 export async function createSchoolRequest(db: TaxiDb, parentUid: string, body: Record<string, any>) {
   await assertPassengerNotSuspended(db, parentUid);
-  const learner = await db.get(COL.learners, body.learnerId);
+  const learnerId = String(body.learnerId || '').trim();
+  if (!learnerId) {
+    throw new TaxiError(400, 'MISSING_FIELD', 'Create a learner profile first, then include learnerId.');
+  }
+  const learner = await db.get(COL.learners, learnerId);
   if (!learner || learner.parentUid !== parentUid) throw new TaxiError(403, 'NOT_YOUR_LEARNER', 'That learner profile is not on your account.');
   if (!['WEEKLY', 'MONTHLY'].includes(body.plan)) throw new TaxiError(400, 'BAD_PLAN', 'Choose a weekly or monthly plan.');
   const direction = String(body.direction || 'BOTH').toUpperCase();
