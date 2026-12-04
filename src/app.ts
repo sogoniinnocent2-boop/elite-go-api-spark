@@ -22,11 +22,23 @@ import { trackEliteCourier } from './controllers/eliteSendController';
 import {
   handleCardPaymentWebhook,
   handlePayshapPaymentWebhook,
+  handlePaystackPaymentWebhook,
 } from './controllers/paymentWebhookController';
+import {
+  getPaystackStatus,
+  initializePaystackPayment,
+  verifyPaystackPayment,
+} from './controllers/paystackController';
+import { authenticate } from './middleware/auth';
 import { buildHealthPayload } from './platform/healthSnapshot';
 import { buildCorsOptions } from './platform/corsPolicy';
 
 const app: Application = express();
+
+// Cloudflare Quick Tunnel (and any single reverse proxy) sets X-Forwarded-For.
+// express-rate-limit throws ERR_ERL_UNEXPECTED_X_FORWARDED_FOR when trust proxy is false.
+// Use hop count 1 — not `true` — so clients cannot spoof the full chain.
+app.set('trust proxy', 1);
 
 app.use(helmet());
 // Explicit allowlist — no wildcard with credentials (Wave 9).
@@ -51,6 +63,13 @@ app.post(
   express.raw({ type: 'application/json' }),
   handlePayshapPaymentWebhook
 );
+app.post(
+  '/api/v1/payments/webhooks/paystack',
+  express.raw({ type: 'application/json' }),
+  (req, res, next) => {
+    void handlePaystackPaymentWebhook(req, res).catch(next);
+  }
+);
 
 app.use(express.json());
 
@@ -68,6 +87,14 @@ app.use('/api/v1/identity', identityRouter);
 app.use('/api/v1/admin/identity', adminIdentityRouter);
 app.use('/api/v1/admin', adminRoutes);
 app.use('/api/v1/financial', financialRoutes);
+// Paystack TEST MODE — secret stays on server; Android only opens authorizationUrl.
+app.get('/api/v1/payments/paystack/status', authenticate, getPaystackStatus);
+app.post('/api/v1/payments/paystack/initialize', authenticate, (req, res, next) => {
+  void initializePaystackPayment(req as any, res).catch(next);
+});
+app.post('/api/v1/payments/paystack/verify', authenticate, (req, res, next) => {
+  void verifyPaystackPayment(req as any, res).catch(next);
+});
 app.use('/api/v1/disc', discRoutes);
 app.use('/api/v1/driver', driverPortalRoutes);
 app.use('/api/v1/driver', driverExperienceRoutes);

@@ -1,6 +1,7 @@
 /**
- * Card / PayShap webhook ingress.
- * Rejects unsigned events. Does not apply live settlement while LIVE_CHARGING_ENABLED=false.
+ * Card / PayShap / Paystack webhook ingress.
+ * Rejects unsigned events. Paystack TEST successes update paystack_transactions only;
+ * collectedLive stays false while LIVE_CHARGING_ENABLED=false.
  */
 import { Request, Response } from 'express';
 import {
@@ -8,6 +9,8 @@ import {
   verifyPaymentWebhookSignature,
 } from '../platform/paymentProviderReadiness';
 import { LIVE_CHARGING_ENABLED } from '../platform/liveGates';
+import { verifyPaystackSignature, resolvePaystackMode } from '../platform/paystackProvider';
+import { applyPaystackVerification } from '../services/paystackTransactions';
 
 function rawBody(req: Request): Buffer {
   if (Buffer.isBuffer(req.body)) return req.body;
@@ -38,7 +41,6 @@ function handleWebhook(rail: 'CARD' | 'PAYSHAP') {
       return;
     }
 
-    // Parse payload after signature check only.
     let payload: Record<string, unknown> = {};
     try {
       payload = JSON.parse(rawBody(req).toString('utf8'));
@@ -60,13 +62,12 @@ function handleWebhook(rail: 'CARD' | 'PAYSHAP') {
         providerStatus,
         reason: verified.reason,
         note:
-          'Signature path verified (or sandbox acknowledgement). Live ledger updates are not applied while LIVE_CHARGING_ENABLED=false. Use sandbox confirm endpoints for pilot charges.',
+          'Signature path verified. Live ledger updates are not applied while LIVE_CHARGING_ENABLED=false.',
         readiness: paymentProviderReadiness().rails[rail],
       });
       return;
     }
 
-    // Live gate on — still require explicit status handling implementation per PSP contract.
     res.status(202).json({
       accepted: true,
       applied: false,
@@ -83,6 +84,79 @@ function handleWebhook(rail: 'CARD' | 'PAYSHAP') {
 
 export const handleCardPaymentWebhook = handleWebhook('CARD');
 export const handlePayshapPaymentWebhook = handleWebhook('PAYSHAP');
+
+/**
+ * POST /api/v1/payments/webhooks/paystack
+ * Paystack sends x-paystack-signature (HMAC SHA512).
+ */
+export async function handlePaystackPaymentWebhook(req: Request, res: Response): Promise<void> {
+  const raw = rawBody(req);
+  const signature = req.headers['x-paystack-signature'] as string | undefined;
+  const verified = verifyPaystackSignature(raw, signature);
+
+  if (!verified.ok) {
+    res.status(401).json({
+      accepted: false,
+      provider: 'PAYSTACK',
+      reason: verified.reason,
+      note: 'Webhook rejected. Unsigned or invalid Paystack events are never applied.',
+    });
+    return;
+  }
+
+  let payload: any = {};
+  try {
+    payload = JSON.parse(raw.toString('utf8'));
+  } catch {
+    res.status(400).json({ accepted: false, reason: 'INVALID_JSON' });
+    return;
+  }
+
+  const event = String(payload.event || '');
+  const data = payload.data || {};
+  const reference = String(data.reference || '').trim();
+  const eventId = String(payload.id || `${event}:${reference}:${data.id || ''}`).slice(0, 128);
+  const providerStatus = String(data.status || '').toLowerCase();
+  const amountCents = Number(data.amount || 0);
+  const paid = event === 'charge.success' || providerStatus === 'success';
+
+  if (!reference) {
+    res.status(400).json({ accepted: false, reason: 'MISSING_REFERENCE' });
+    return;
+  }
+
+  const mode = resolvePaystackMode();
+  const effectiveMode = mode === 'LIVE' ? 'LIVE' : 'TEST';
+
+  // Apply test/live verification record; collectedLive remains false unless LIVE + gate.
+  const applied = await applyPaystackVerification({
+    reference,
+    providerStatus: providerStatus || event,
+    amountCents,
+    paid,
+    gatewayResponse: data.gateway_response ? String(data.gateway_response) : event,
+    source: 'WEBHOOK',
+    eventId,
+    mode: effectiveMode,
+  });
+
+  res.status(200).json({
+    accepted: true,
+    provider: 'PAYSTACK',
+    event,
+    reference,
+    applied: applied.applied,
+    replayed: applied.replayed,
+    ledgerStatus: applied.status,
+    liveChargingEnabled: LIVE_CHARGING_ENABLED,
+    collectedLive: false,
+    reason: applied.reason || verified.reason,
+    note:
+      effectiveMode === 'TEST' || !LIVE_CHARGING_ENABLED
+        ? 'Paystack event recorded. TEST/sandbox success is not live settlement.'
+        : 'Paystack live event recorded under LIVE gate.',
+  });
+}
 
 export function getPaymentProviderReadiness(_req: Request, res: Response) {
   res.status(200).json(paymentProviderReadiness());

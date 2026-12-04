@@ -5,6 +5,7 @@
  */
 import { createHmac, timingSafeEqual } from 'crypto';
 import { LIVE_CHARGING_ENABLED } from './liveGates';
+import { paystackReadinessSummary } from './paystackProvider';
 
 export type PaymentRail = 'CARD' | 'PAYSHAP';
 export type PaymentMode = 'SANDBOX_ONLY' | 'LIVE_BLOCKED' | 'LIVE_ENABLED';
@@ -139,6 +140,7 @@ export function paymentProviderReadiness() {
         refunds: 'Not live — do not invent PayShap refunds',
         audit: 'paymentSandbox / paymentSandboxNote required on electronic trip docs',
       },
+      PAYSTACK: paystackReadinessSummary(),
     },
     failedPaymentHandling:
       'Sandbox confirm failures return honest codes (INVALID_CHECKOUT_SECRET, EXPIRED, FAILED). Live paths must not silently succeed.',

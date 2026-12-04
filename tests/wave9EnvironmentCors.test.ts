@@ -101,7 +101,19 @@ describe('Wave 9 CORS allowlist', () => {
       CORS_ALLOWED_ORIGINS: undefined,
     };
     expect(isOriginAllowed('http://127.0.0.1:5173')).toBe(true);
+    expect(isOriginAllowed('http://localhost:3000')).toBe(true);
+    expect(isOriginAllowed('http://127.0.0.1:3000')).toBe(true);
     expect(isOriginAllowed('https://evil.example')).toBe(false);
+  });
+
+  it('does not merge Vite Admin defaults into STAGING allowlist', () => {
+    process.env = {
+      ...prev,
+      ELITE_ENV: 'STAGING',
+      CORS_ALLOWED_ORIGINS: 'https://staging-admin.example',
+      FIRESTORE_EMULATOR_HOST: undefined,
+    };
+    expect(isOriginAllowed('http://localhost:3000', process.env)).toBe(false);
   });
 
   it('staging allowlist is exact env list only', () => {

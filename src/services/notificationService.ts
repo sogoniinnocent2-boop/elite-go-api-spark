@@ -565,6 +565,15 @@ export async function notifyTripRequested(
                 : [],
           tokenCount: candidates.length,
         });
+        await db.collection('trips').doc(tripId).set(
+          {
+            notifiedDriverUids: candidates.map((c) => c.uid),
+            notifiedAt: Date.now(),
+            offerExpiresAt,
+            updatedAt: Date.now(),
+          },
+          { merge: true }
+        );
       } catch (err: any) {
         console.warn('[NotificationService] notifyTripRequested error:', err.message);
       }
@@ -615,12 +624,17 @@ export async function notifyFindingDriver(
 export async function notifyTripAccepted(
   tripId: string,
   passengerUid: string,
-  driverDisplayName?: string | null
+  driverDisplayName?: string | null,
+  options?: { scheduledReservation?: boolean }
 ): Promise<void> {
   const name = (driverDisplayName || '').trim();
-  const body = name
-    ? `Your ride has been accepted. Your driver is ${name}. View driver details.`
-    : 'Your ride has been accepted. Your driver is on the way. View driver details.';
+  const body = options?.scheduledReservation
+    ? name
+      ? `Your scheduled ride has been accepted by ${name}. Driver and vehicle details are now available.`
+      : 'Your scheduled ride has been accepted. Driver and vehicle details are now available.'
+    : name
+      ? `Your ride has been accepted. Your driver is ${name}. View driver details.`
+      : 'Your ride has been accepted. Your driver is on the way. View driver details.';
   await sendNotificationToUser(
     passengerUid,
     'PASSENGER',
@@ -807,6 +821,32 @@ export async function notifyTripOfferExpired(
       tripId,
       eventType: 'TRIP_OFFER_EXPIRED',
       idempotencyKey: `TRIP_OFFER_EXPIRED-${tripId}-${driverUid}`,
+    }
+  );
+}
+
+export async function notifyTripRequestClosedForDriver(
+  tripId: string,
+  driverUid: string,
+  reason: 'accepted' | 'cancelled' | 'expired' = 'accepted'
+): Promise<void> {
+  const bodyByReason: Record<'accepted' | 'cancelled' | 'expired', string> = {
+    accepted: 'This request is no longer available.',
+    cancelled: 'This request was cancelled.',
+    expired: 'This request expired.',
+  };
+  await sendNotificationToUser(
+    driverUid,
+    'DRIVER',
+    {
+      title: 'Request closed',
+      body: bodyByReason[reason],
+      data: { screen: 'DriverHome', tripId, stopRideAlert: '1' },
+    },
+    {
+      tripId,
+      eventType: 'TRIP_REQUEST_CANCELLED',
+      idempotencyKey: `TRIP_REQUEST_CANCELLED-${tripId}-${driverUid}-${reason}`,
     }
   );
 }

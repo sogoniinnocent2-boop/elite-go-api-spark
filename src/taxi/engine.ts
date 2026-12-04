@@ -3240,21 +3240,58 @@ export async function inviteFleetDriver(db: TaxiDb, ownerUid: string, body: Reco
   const { fleet } = await requireVerifiedFleet(db, ownerUid);
   if (!body.phone && !body.email) throw new TaxiError(400, 'MISSING_FIELD', 'A mobile number or email is required to invite a driver.');
   const phone = body.phone ? saMobile(body.phone) : '';
-  const requestKey = String(body.clientRequestId || `${phone}:${clip(body.email, 120)}`).slice(0, 80);
-  const existing = (await db.list(COL.invitations)).map((row) => row.data).find((row) => row.ownerUid === ownerUid && row.clientRequestId === requestKey && row.status === 'INVITED');
-  if (existing) {
-    return {
-      invitationId: existing.invitationId,
-      fleetId: existing.fleetId,
-      status: existing.status,
-      driverUid: existing.driverUid || null,
-      replayed: true,
-      note: 'Invitation already open. The claim token is only returned when the invitation is first created.',
-    };
+  const inviteEmail = clip(body.email, 120).toLowerCase();
+  const requestKey = String(body.clientRequestId || `${phone}:${inviteEmail}`).slice(0, 80);
+  const invitations = (await db.list(COL.invitations)).map((row) => row.data);
+
+  // Expire stale open invites so legitimate re-invite after expiry is allowed.
+  for (const row of invitations) {
+    if (
+      row.ownerUid === ownerUid &&
+      row.status === 'INVITED' &&
+      typeof row.expiresAt === 'number' &&
+      row.expiresAt < now()
+    ) {
+      row.status = 'EXPIRED';
+      await db.set(COL.invitations, row.invitationId, row);
+    }
   }
+
+  const replayOpenInvite = (existing: Record<string, any>) => ({
+    invitationId: existing.invitationId,
+    fleetId: existing.fleetId,
+    ownerUid: existing.ownerUid,
+    phone: existing.phone || '',
+    email: existing.email || '',
+    driverUid: existing.driverUid || null,
+    servicesRequested: existing.servicesRequested || [],
+    status: existing.status,
+    expiresAt: existing.expiresAt || null,
+    claimToken: undefined as string | undefined,
+    qrPayload: undefined as string | undefined,
+    replayed: true,
+    note: 'Invitation already open for this driver identity. The claim token is only returned when the invitation is first created.',
+  });
+
+  const existingByClient = invitations.find(
+    (row) => row.ownerUid === ownerUid && row.clientRequestId === requestKey && row.status === 'INVITED'
+  );
+  if (existingByClient) return replayOpenInvite(existingByClient);
+
+  // Identity idempotency: same fleet + email/phone cannot hold two active INVITED rows
+  // even when clientRequestId differs (accidental double-tap / duplicate submit).
+  const existingByIdentity = invitations.find((row) => {
+    if (row.ownerUid !== ownerUid || row.status !== 'INVITED') return false;
+    if (typeof row.expiresAt === 'number' && row.expiresAt < now()) return false;
+    const emailMatch =
+      !!inviteEmail && !!row.email && String(row.email).toLowerCase() === inviteEmail;
+    const phoneMatch = !!phone && !!row.phone && row.phone === phone;
+    return emailMatch || phoneMatch;
+  });
+  if (existingByIdentity) return replayOpenInvite(existingByIdentity);
+
   const services = normalizeRequestedServices(body);
   const operators = (await db.list(COL.operators)).map((row) => row.data);
-  const inviteEmail = clip(body.email, 120).toLowerCase();
   const match = operators.find(
     (row) =>
       (row.accountKind === 'INDEPENDENT_DRIVER' || row.accountKind === 'FLEET_DRIVER') &&
@@ -3733,19 +3770,38 @@ export async function submitVehicleDocuments(db: TaxiDb, uid: string, vehicleId:
   if (!vehicle || vehicle.ownerUid !== uid) throw new TaxiError(403, 'NOT_YOUR_VEHICLE', 'You can only update documents for your own vehicle.');
   const key = String(body.clientRequestId || `${vehicleId}:documents`).slice(0, 80);
   if (vehicle.documentRequestId === key) return { ...vehicle, replayed: true };
+  const allowedKinds = ['licenceDisc', 'roadworthy', 'ownership', 'operatingAuthority'] as const;
+  const pathsIn = body.documentStoragePaths && typeof body.documentStoragePaths === 'object' ? body.documentStoragePaths : {};
+  const priorPaths = vehicle.documentStoragePaths && typeof vehicle.documentStoragePaths === 'object' ? vehicle.documentStoragePaths : {};
+  const nextPaths: Record<string, string> = { ...priorPaths };
+  for (const kind of allowedKinds) {
+    const p = String(pathsIn[kind] || '').trim();
+    if (!p) continue;
+    const expectedPrefix = `fleet_vehicles/${uid}/${vehicleId}/`;
+    if (!p.startsWith(expectedPrefix)) {
+      throw new TaxiError(400, 'BAD_STORAGE_PATH', `Document path for ${kind} must be under ${expectedPrefix}`);
+    }
+    nextPaths[kind] = p.slice(0, 240);
+  }
   vehicle.documents = {
-    licenceDisc: body.licenceDisc ? 'SUBMITTED' : vehicle.documents?.licenceDisc || 'NOT_STARTED',
-    roadworthy: body.roadworthy ? 'SUBMITTED' : vehicle.documents?.roadworthy || 'NOT_STARTED',
-    ownership: body.ownership ? 'SUBMITTED' : vehicle.documents?.ownership || 'NOT_STARTED',
-    operatingAuthority: body.operatingAuthority ? 'SUBMITTED' : vehicle.documents?.operatingAuthority || 'NOT_STARTED',
+    licenceDisc: body.licenceDisc || nextPaths.licenceDisc ? 'SUBMITTED' : vehicle.documents?.licenceDisc || 'NOT_STARTED',
+    roadworthy: body.roadworthy || nextPaths.roadworthy ? 'SUBMITTED' : vehicle.documents?.roadworthy || 'NOT_STARTED',
+    ownership: body.ownership || nextPaths.ownership ? 'SUBMITTED' : vehicle.documents?.ownership || 'NOT_STARTED',
+    operatingAuthority: body.operatingAuthority || nextPaths.operatingAuthority ? 'SUBMITTED' : vehicle.documents?.operatingAuthority || 'NOT_STARTED',
   };
+  vehicle.documentStoragePaths = nextPaths;
   vehicle.documentRequestId = key;
-  vehicle.freshCertified = vehicle.freshCertified === true && vehicle.operatingStatus === 'FRESH_CERTIFIED';
+  // Uploading documents never grants Fresh Certification.
+  vehicle.freshCertified = vehicle.operatingStatus === 'FRESH_CERTIFIED' ? vehicle.freshCertified === true : false;
   if (vehicle.operatingStatus !== 'FRESH_CERTIFIED') vehicle.operatingStatus = 'INSPECTION_REQUIRED';
   vehicle.updatedAt = now();
   await db.set(COL.vehicles, vehicleId, vehicle);
-  await audit(db, uid, 'VEHICLE_DOCUMENTS_SUBMITTED', { vehicleId });
-  return { ...vehicle, replayed: false, note: 'Documents submitted. This is not a Fresh Taxi certificate.' };
+  await audit(db, uid, 'VEHICLE_DOCUMENTS_SUBMITTED', { vehicleId, uploadedKinds: Object.keys(nextPaths) });
+  return {
+    ...vehicle,
+    replayed: false,
+    note: 'Documents submitted. This is not a Fresh Taxi certificate.',
+  };
 }
 
 export async function saveChecklist(db: TaxiDb, uid: string, body: Record<string, any>) {

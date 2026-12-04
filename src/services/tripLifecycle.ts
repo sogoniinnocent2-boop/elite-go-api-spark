@@ -12,6 +12,7 @@ import {
   notifyTripCompleted,
   notifyTripCancelled,
   notifyTripOfferExpired,
+  notifyTripRequestClosedForDriver,
   notifyScheduledRideReminder,
 } from './notificationService';
 import {
@@ -825,13 +826,31 @@ export async function acceptTripRequest(tripId: string, driverUid: string) {
     } catch {
       driverName = null;
     }
-    notifyTripAccepted(tripId, result.passengerUid as string, driverName).catch(() => {});
+    notifyTripAccepted(
+      tripId,
+      result.passengerUid as string,
+      driverName,
+      { scheduledReservation: !result.liveDispatch }
+    ).catch(() => {});
     upsertOfferEvent({
       driverUid,
       tripId,
       outcome: result.liveDispatch ? 'ACCEPTED' : 'RESERVED',
       fairOpportunity: true,
     }).catch(() => {});
+    // Best-effort: immediately close stale offer alerts for other previously notified drivers.
+    try {
+      const t = (await db.collection('trips').doc(tripId).get()).data();
+      const notified = Array.isArray(t?.notifiedDriverUids) ? (t?.notifiedDriverUids as string[]) : [];
+      const targets = notified.filter((uid) => uid && uid !== driverUid);
+      await Promise.all(
+        targets.map((uid) =>
+          notifyTripRequestClosedForDriver(tripId, String(uid), 'accepted').catch(() => {})
+        )
+      );
+    } catch {
+      /* never block accept */
+    }
     return result;
   });
 }
@@ -1281,6 +1300,14 @@ export async function cancelTripTrusted(
       // Re-open matching for unassigned schedule booking.
       const t = (await db.collection('trips').doc(tripId).get()).data();
       if (t) {
+        const notified = Array.isArray(t.notifiedDriverUids) ? t.notifiedDriverUids : [];
+        await Promise.all(
+          notified
+            .filter((uid: unknown) => typeof uid === 'string')
+            .map((uid: string) =>
+              notifyTripRequestClosedForDriver(tripId, uid, 'cancelled').catch(() => {})
+            )
+        );
         notifyTripRequested(tripId, String(t.passengerUid ?? ''), String(t.pickupLocation?.address ?? ''), {
           rideCategory: typeof t.rideCategory === 'string' ? t.rideCategory : null,
           pickupLatitude: Number(t.pickupLocation?.latitude),
@@ -1288,6 +1315,17 @@ export async function cancelTripTrusted(
         }).catch(() => {});
       }
     } else {
+      try {
+        const t = (await db.collection('trips').doc(tripId).get()).data();
+        const notified = Array.isArray(t?.notifiedDriverUids) ? (t?.notifiedDriverUids as string[]) : [];
+        await Promise.all(
+          notified.map((uid) =>
+            notifyTripRequestClosedForDriver(tripId, String(uid), 'cancelled').catch(() => {})
+          )
+        );
+      } catch {
+        /* never block cancel */
+      }
       notifyTripCancelled(
         tripId,
         result.cancelledBy as 'PASSENGER' | 'DRIVER',

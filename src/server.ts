@@ -18,8 +18,11 @@ if (process.env.USE_EMULATOR === 'false') {
 const PORT = process.env.PORT || 3001;
 const HOST = '0.0.0.0';
 
+// Explicit USE_EMULATOR=false wins so LAN/cloud founder runs are not forced onto the pilot emulator suite.
 const usingEmulator =
-  process.env.USE_EMULATOR === 'true' || process.env.NODE_ENV === 'development';
+  process.env.USE_EMULATOR === 'false'
+    ? false
+    : process.env.USE_EMULATOR === 'true' || process.env.NODE_ENV === 'development';
 
 if (usingEmulator && process.env.NODE_ENV === 'production') {
   console.error('[ERROR] NODE_ENV=production with emulator mode enabled. Refusing to start.');

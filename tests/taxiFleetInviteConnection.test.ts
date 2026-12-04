@@ -175,6 +175,96 @@ describe('fleet invitation connection (phase 1)', () => {
     expect(desk.counts.driverApplications).toBe(0);
   });
 
+  it('idempotency: duplicate email submit with different clientRequestId replays same INVITED row', async () => {
+    const db = createMemoryDb();
+    await seedVerifiedFleet(db);
+    await seedIndependentDriver(db, 'driver-a', '0733333333', 'driver-a@example.com', '8001015009087');
+
+    const first = await taxi.inviteFleetDriver(db, 'fleet-a', {
+      email: 'driver-a@example.com',
+      servicesRequested: ['LOCAL'],
+      clientRequestId: 'invite-dup-a',
+    });
+    expect(first.replayed).toBe(false);
+    expect(String(first.claimToken || '').length).toBeGreaterThan(20);
+
+    const second = await taxi.inviteFleetDriver(db, 'fleet-a', {
+      email: 'driver-a@example.com',
+      servicesRequested: ['LOCAL'],
+      clientRequestId: 'invite-dup-b',
+    });
+    expect(second.replayed).toBe(true);
+    expect(second.invitationId).toBe(first.invitationId);
+    expect(second.claimToken).toBeUndefined();
+
+    const desk = await taxi.fleetDashboard(db, 'fleet-a');
+    expect(desk.counts.pendingInvitations).toBe(1);
+    expect(desk.invitations.filter((row: any) => row.status === 'INVITED')).toHaveLength(1);
+  });
+
+  it('idempotency: same clientRequestId replay does not mint a second token', async () => {
+    const db = createMemoryDb();
+    await seedVerifiedFleet(db);
+    const first = await taxi.inviteFleetDriver(db, 'fleet-a', {
+      email: 'dup-client@example.com',
+      servicesRequested: ['LOCAL'],
+      clientRequestId: 'invite-same-client',
+    });
+    const second = await taxi.inviteFleetDriver(db, 'fleet-a', {
+      email: 'dup-client@example.com',
+      servicesRequested: ['LOCAL'],
+      clientRequestId: 'invite-same-client',
+    });
+    expect(second.replayed).toBe(true);
+    expect(second.invitationId).toBe(first.invitationId);
+    expect(second.claimToken).toBeUndefined();
+  });
+
+  it('idempotency: re-invite allowed after expiry; expired row is marked EXPIRED', async () => {
+    const db = createMemoryDb();
+    await seedVerifiedFleet(db);
+    const first = await taxi.inviteFleetDriver(db, 'fleet-a', {
+      email: 'reinvite@example.com',
+      servicesRequested: ['LOCAL'],
+      clientRequestId: 'invite-expire-1',
+    });
+    const row = await db.get('taxi_driver_invitations', first.invitationId);
+    await db.set('taxi_driver_invitations', first.invitationId, { ...row, expiresAt: Date.now() - 1000 });
+
+    const second = await taxi.inviteFleetDriver(db, 'fleet-a', {
+      email: 'reinvite@example.com',
+      servicesRequested: ['LOCAL'],
+      clientRequestId: 'invite-expire-2',
+    });
+    expect(second.replayed).toBe(false);
+    expect(second.invitationId).not.toBe(first.invitationId);
+    expect(String(second.claimToken || '').length).toBeGreaterThan(20);
+
+    const expired = await db.get('taxi_driver_invitations', first.invitationId);
+    expect(expired?.status).toBe('EXPIRED');
+  });
+
+  it('idempotency: re-invite allowed after cancellation', async () => {
+    const db = createMemoryDb();
+    await seedVerifiedFleet(db);
+    const first = await taxi.inviteFleetDriver(db, 'fleet-a', {
+      email: 'cancel-reinvite@example.com',
+      servicesRequested: ['LOCAL'],
+      clientRequestId: 'invite-cancel-1',
+    });
+    const row = await db.get('taxi_driver_invitations', first.invitationId);
+    await db.set('taxi_driver_invitations', first.invitationId, { ...row, status: 'CANCELLED' });
+
+    const second = await taxi.inviteFleetDriver(db, 'fleet-a', {
+      email: 'cancel-reinvite@example.com',
+      servicesRequested: ['LOCAL'],
+      clientRequestId: 'invite-cancel-2',
+    });
+    expect(second.replayed).toBe(false);
+    expect(second.invitationId).not.toBe(first.invitationId);
+    expect(second.status).toBe('INVITED');
+  });
+
   it('M/N/O: online succeeds only when eligible; membership and fleet-owner gates fire', async () => {
     const db = createMemoryDb();
     await seedVerifiedFleet(db);
