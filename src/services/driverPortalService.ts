@@ -185,7 +185,16 @@ export async function updateDriverHeartbeatLocation(
   driverUid: string,
   lat: number,
   lng: number,
-  options?: { locationUpdatedAt?: number; accuracyMeters?: number; now?: number }
+  options?: {
+    locationUpdatedAt?: number;
+    accuracyMeters?: number;
+    headingDegrees?: number;
+    speedMps?: number;
+    now?: number;
+    /** Pilot / corridor matching pin — stored separately from lastKnownLocation (real GPS). */
+    matchingLatitude?: number | null;
+    matchingLongitude?: number | null;
+  }
 ): Promise<void> {
   if (!isValidLatLng(lat, lng)) throw new Error('Invalid coordinates.');
   const now = options?.now ?? Date.now();
@@ -203,24 +212,47 @@ export async function updateDriverHeartbeatLocation(
   ) {
     throw new Error('GPS accuracy too low for matching.');
   }
-  await db.collection('users').doc(driverUid).set(
-    {
-      lastKnownLocation: {
-        latitude: lat,
-        longitude: lng,
-        // Server accept time — matching / stale detection must not depend on device clock.
-        updatedAt: now,
-        clientUpdatedAt,
-        accuracyMeters:
-          typeof options?.accuracyMeters === 'number' && Number.isFinite(options.accuracyMeters)
-            ? options.accuracyMeters
-            : null,
-        receivedAt: now,
-      },
-      lastHeartbeat: now,
+  const heading =
+    typeof options?.headingDegrees === 'number' && Number.isFinite(options.headingDegrees)
+      ? ((options.headingDegrees % 360) + 360) % 360
+      : null;
+  const speedMps =
+    typeof options?.speedMps === 'number' && Number.isFinite(options.speedMps) && options.speedMps >= 0
+      ? Math.min(options.speedMps, 70)
+      : null;
+  const payload: Record<string, unknown> = {
+    lastKnownLocation: {
+      latitude: lat,
+      longitude: lng,
+      // Server accept time — matching / stale detection must not depend on device clock.
+      updatedAt: now,
+      clientUpdatedAt,
+      accuracyMeters:
+        typeof options?.accuracyMeters === 'number' && Number.isFinite(options.accuracyMeters)
+          ? options.accuracyMeters
+          : null,
+      headingDegrees: heading,
+      speedMps,
+      receivedAt: now,
     },
-    { merge: true }
-  );
+    lastHeartbeat: now,
+  };
+
+  const matchLat = options?.matchingLatitude;
+  const matchLng = options?.matchingLongitude;
+  if (matchLat === null && matchLng === null) {
+    payload.matchingLocation = FieldValue.delete();
+  } else if (typeof matchLat === 'number' && typeof matchLng === 'number' && isValidLatLng(matchLat, matchLng)) {
+    payload.matchingLocation = {
+      latitude: matchLat,
+      longitude: matchLng,
+      updatedAt: now,
+      clientUpdatedAt,
+      receivedAt: now,
+    };
+  }
+
+  await db.collection('users').doc(driverUid).set(payload, { merge: true });
 
   // One-shot "driver approaching" when within ~800m of pickup on an ACCEPTED trip.
   void maybeNotifyApproaching(driverUid, lat, lng).catch(() => {});
@@ -256,19 +288,25 @@ async function maybeNotifyApproaching(driverUid: string, lat: number, lng: numbe
   await notifyDriverApproaching(doc.id, passengerUid);
 }
 
-export function resolveMatchingGps(
-  lastKnownLocation: { latitude?: number; longitude?: number; updatedAt?: number } | undefined,
-  now = Date.now()
+export type DriverLocationFix = {
+  latitude?: number;
+  longitude?: number;
+  updatedAt?: number;
+};
+
+function resolveFreshGpsFromFix(
+  fix: DriverLocationFix | undefined,
+  now: number
 ): { ok: true; latitude: number; longitude: number } | { ok: false; matchingNote: string } {
-  if (lastKnownLocation?.latitude == null || lastKnownLocation?.longitude == null) {
+  if (fix?.latitude == null || fix?.longitude == null) {
     return {
       ok: false,
       matchingNote:
         'Waiting for a recent GPS fix before matching. Pickup radius is measured from your location.',
     };
   }
-  const lat = Number(lastKnownLocation.latitude);
-  const lng = Number(lastKnownLocation.longitude);
+  const lat = Number(fix.latitude);
+  const lng = Number(fix.longitude);
   if (!isValidLatLng(lat, lng)) {
     return {
       ok: false,
@@ -276,7 +314,7 @@ export function resolveMatchingGps(
         'Waiting for a recent GPS fix before matching. Pickup radius is measured from your location.',
     };
   }
-  if (!isFreshLocationUpdatedAt(lastKnownLocation.updatedAt, now)) {
+  if (!isFreshLocationUpdatedAt(fix.updatedAt, now)) {
     return {
       ok: false,
       matchingNote:
@@ -284,6 +322,29 @@ export function resolveMatchingGps(
     };
   }
   return { ok: true, latitude: lat, longitude: lng };
+}
+
+/**
+ * Offer matching GPS — prefers fresh `matchingLocation` (pilot hub) when present, else real `lastKnownLocation`.
+ * Nearby driver maps must not use this; they read `lastKnownLocation` only.
+ */
+export function resolveMatchingGps(
+  lastKnownLocation: DriverLocationFix | undefined,
+  matchingLocationOrNow?: DriverLocationFix | number,
+  maybeNow?: number
+): { ok: true; latitude: number; longitude: number } | { ok: false; matchingNote: string } {
+  let matchingLocation: DriverLocationFix | undefined;
+  let now: number;
+  if (typeof matchingLocationOrNow === 'number') {
+    matchingLocation = undefined;
+    now = matchingLocationOrNow;
+  } else {
+    matchingLocation = matchingLocationOrNow;
+    now = maybeNow ?? Date.now();
+  }
+  const fromMatching = resolveFreshGpsFromFix(matchingLocation, now);
+  if (fromMatching.ok) return fromMatching;
+  return resolveFreshGpsFromFix(lastKnownLocation, now);
 }
 
 // ─── Matching offers ──────────────────────────────────────────────────────────
@@ -376,9 +437,11 @@ export async function getMatchedOffers(driverUid: string): Promise<{
   }
 
   const prefs = await getDriverPreferences(driverUid);
-  // Matching uses lastKnownLocation only — never seeded currentLat/currentLng.
+  const nowForGps = Date.now();
   const gps = resolveMatchingGps(
-    user.lastKnownLocation as { latitude?: number; longitude?: number; updatedAt?: number } | undefined
+    user.lastKnownLocation as DriverLocationFix | undefined,
+    user.matchingLocation as DriverLocationFix | undefined,
+    nowForGps
   );
   if (!gps.ok) {
     return {
@@ -1062,50 +1125,57 @@ export async function createDriverSupportCase(driverUid: string, input: {
   subject: string;
   description: string;
   tripId?: string | null;
-  type?: 'SUPPORT' | 'LOST_ITEM' | 'TRIP_ISSUE';
+  type?: 'SUPPORT' | 'LOST_ITEM' | 'TRIP_ISSUE' | 'SAFETY_REPORT';
   priority?: string;
   attachmentStoragePaths?: string[];
+  sourceContext?: string;
+  idempotencyKey?: string | null;
 }) {
-  const id = crypto.randomBytes(10).toString('hex');
-  const referenceNumber = `SUP-${id.slice(0, 8).toUpperCase()}`;
-  const category = (SUPPORT_CATEGORIES as readonly string[]).includes(String(input.category || '').toUpperCase())
-    ? String(input.category).toUpperCase()
-    : 'OTHER';
-  const priority = (SUPPORT_PRIORITIES as readonly string[]).includes(String(input.priority || '').toUpperCase())
-    ? String(input.priority).toUpperCase()
-    : 'NORMAL';
+  const { createSafetyLinkedSupportCase } = await import('../safety/safetyReportService');
+  const { isSafetyReportCategoryId } = await import('../safety/safetyReportCategories');
+  const rawCategory = String(input.category || '').toUpperCase();
+  const requireSafety =
+    input.type === 'SAFETY_REPORT' || isSafetyReportCategoryId(rawCategory) || rawCategory === 'SAFETY';
+
+  const created = await createSafetyLinkedSupportCase({
+    reporterUid: driverUid,
+    reporterRole: 'DRIVER',
+    category: input.category || (requireSafety ? 'OTHER_SAFETY' : 'OTHER'),
+    subject: input.subject,
+    description: input.description,
+    tripId: input.tripId,
+    sourceContext: input.sourceContext || 'DRIVER_SUPPORT',
+    idempotencyKey: input.idempotencyKey || null,
+    requireSafetyCategory: requireSafety && input.type === 'SAFETY_REPORT',
+    type: input.type ?? (requireSafety ? 'SAFETY_REPORT' : 'SUPPORT'),
+  });
+
   const paths = (input.attachmentStoragePaths ?? [])
     .map((p) => String(p))
     .filter((p) => p.startsWith(`support_attachments/${driverUid}/`))
     .slice(0, 5);
-  const now = Date.now();
-  const doc = {
-    caseId: id,
-    referenceNumber,
-    driverUid,
-    passengerUid: null,
-    category,
-    priority,
-    type: input.type ?? 'SUPPORT',
-    subject: input.subject.slice(0, 160),
-    description: input.description.slice(0, 4000),
-    tripId: input.tripId ?? null,
-    attachmentStoragePaths: paths,
-    status: 'RECEIVED',
-    assignedAdminUid: null,
-    escalated: false,
-    thread: [] as any[],
-    receivedAt: now,
-    firstOpenedAt: null as number | null,
-    resolvedAt: null as number | null,
-    staffingNote: 'Response times depend on staffed support hours — not advertised as 24/7.',
-    channel: 'DRIVER_SUPPORT',
-    // Safety reports and identity docs stay in separate workflows
-    createdAt: now,
-    updatedAt: now,
-  };
-  await db.collection('support_cases').doc(id).set(doc);
-  return doc;
+  if (paths.length) {
+    await db.collection('support_cases').doc(String(created.caseId)).set(
+      { attachmentStoragePaths: paths, updatedAt: Date.now() },
+      { merge: true }
+    );
+    (created as any).attachmentStoragePaths = paths;
+  }
+
+  // Preserve driver desk status vocabulary when not a safety report.
+  if (!created.isSafetyReport && created.status === 'OPEN') {
+    const priority = (SUPPORT_PRIORITIES as readonly string[]).includes(String(input.priority || '').toUpperCase())
+      ? String(input.priority).toUpperCase()
+      : 'NORMAL';
+    await db.collection('support_cases').doc(String(created.caseId)).set(
+      { status: 'RECEIVED', priority, updatedAt: Date.now() },
+      { merge: true }
+    );
+    (created as any).status = 'RECEIVED';
+    (created as any).priority = priority;
+  }
+
+  return created;
 }
 
 export async function listDriverSupportCases(driverUid: string) {

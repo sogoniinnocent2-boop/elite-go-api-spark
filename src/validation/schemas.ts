@@ -117,6 +117,68 @@ export const cancelTripSchema = z.object({
   reasonNote: z.string().max(300).optional()
 });
 
+const tripEditLocationSchema = z.object({
+  address: z.string().min(1).max(300),
+  latitude: z.number().min(-90).max(90),
+  longitude: z.number().min(-180).max(180),
+  pickupNotes: z.string().max(200).optional(),
+});
+
+export const tripEditRequestSchema = z.object({
+  pickupLocation: tripEditLocationSchema.optional(),
+  destination: z.object({
+    address: z.string().min(1).max(300),
+    latitude: z.number().min(-90).max(90),
+    longitude: z.number().min(-180).max(180),
+  }).optional(),
+  scheduledFor: z.number().int().positive().optional(),
+  passengerCount: z.number().int().min(1).max(7).optional(),
+  rideCategory: z.enum(['standard', 'faster', 'priority', 'female_only', 'xl', 'comfort', 'van', 'premium']).optional(),
+  reason: z.string().max(240).optional(),
+}).refine((b) =>
+  !!b.pickupLocation || !!b.destination || typeof b.scheduledFor === 'number' || typeof b.passengerCount === 'number' || !!b.rideCategory,
+  { message: 'At least one editable field is required.' }
+);
+
+export const tripEditDecisionSchema = z.object({
+  decision: z.enum(['APPROVE', 'REJECT']),
+  note: z.string().max(240).optional(),
+});
+
+export const tripFareProposalSchema = z.object({
+  proposedFareZar: z.number().positive().max(50000),
+});
+
+export const tripFareIncreaseSchema = z.object({
+  increasedOfferZar: z.number().positive().max(50000),
+  idempotencyKey: z.string().min(8).max(128).optional(),
+  offerVersion: z.number().int().positive().optional(),
+});
+
+const eliteSendLocationEditSchema = z.object({
+  address: z.string().min(1).max(300),
+  latitude: z.number().min(-90).max(90),
+  longitude: z.number().min(-180).max(180),
+  notes: z.string().max(200).optional(),
+});
+
+export const eliteSendEditRequestSchema = z.object({
+  collection: eliteSendLocationEditSchema.optional(),
+  delivery: eliteSendLocationEditSchema.optional(),
+  parcelNotes: z.string().max(400).optional(),
+  recipientName: z.string().max(120).optional(),
+  recipientPhone: z.string().max(32).optional(),
+  reason: z.string().max(240).optional(),
+}).refine(
+  (b) =>
+    !!b.collection ||
+    !!b.delivery ||
+    typeof b.parcelNotes === 'string' ||
+    typeof b.recipientName === 'string' ||
+    typeof b.recipientPhone === 'string',
+  { message: 'At least one editable field is required.' }
+);
+
 export const fareQuoteSchema = z.object({
   pickup: z.object({
     latitude: z.number().min(-90).max(90),

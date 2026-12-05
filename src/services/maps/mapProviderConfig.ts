@@ -56,17 +56,49 @@ export function buildMapProvidersDocument() {
   const tile = tileUrlTemplate();
   const geocodeOk = mode !== 'DISABLED';
   const routeOk = mode !== 'DISABLED';
+  const geoapifyConfigured = !!process.env.GEOAPIFY_API_KEY;
+  const hereConfigured = !!process.env.HERE_API_KEY;
   return {
-    version: 1,
+    version: 2,
     mode,
-    phase: 'PHASE_0_PROXY',
+    phase: geoapifyConfigured || hereConfigured ? 'PHASE_1_PROVIDER_READY' : 'PHASE_0_PROXY',
     paidProvidersActivated: false,
     monthlyCostCeilingZar: 1500,
     monthlyCostCeilingNote: 'Founder ceiling for future spend — not authorisation to purchase.',
+    costForecastZar: {
+      mau1000: { tiles: 'low/pilot', geocode: 'low/pilot', note: 'Estimate only — no billing enabled.' },
+      mau10000: { tiles: 'requires hosted provider', geocode: 'requires hosted provider' },
+      mau100000: { tiles: 'commercial contract required', geocode: 'commercial contract required' },
+    },
     renderer: {
       current: 'osmdroid',
+      evaluated: ['osmdroid', 'maplibre-native'],
       mapLibreApproved: false,
-      note: 'MapLibre migration deferred until separate approval.'
+      mapLibreStatus: 'EVALUATED_NOT_MIGRATED',
+      note:
+        'OSMDroid preserved. MapLibre Native evaluated as preferred next renderer — migration requires founder approval after device comparison.',
+    },
+    providers: {
+      tiles: {
+        active: process.env.MAPS_TILE_PROVIDER || 'esri_via_api_proxy',
+        candidates: ['esri_via_api_proxy', 'geoapify', 'self_hosted'],
+        geoapifyKeyConfigured: geoapifyConfigured,
+      },
+      geocode: {
+        active: process.env.MAPS_GEOCODE_PROVIDER || 'nominatim_via_api_proxy',
+        candidates: ['nominatim_via_api_proxy', 'geoapify', 'here'],
+        geoapifyKeyConfigured: geoapifyConfigured,
+        hereKeyConfigured: hereConfigured,
+      },
+      routing: {
+        active: process.env.MAPS_ROUTE_PROVIDER || 'osrm_via_api_proxy',
+        candidates: ['osrm_via_api_proxy', 'geoapify', 'here'],
+      },
+      places: {
+        active: 'category_search_via_geocode',
+        endpoint: '/api/v1/maps/places/categories',
+        searchEndpoint: '/api/v1/maps/places/search',
+      },
     },
     tiles: {
       enabled: !!tile,
@@ -80,7 +112,7 @@ export function buildMapProvidersDocument() {
           ? 'PILOT_PUBLIC tiles via /api/v1/maps/tiles (Esri upstream on API host) — not for production scale.'
           : tile
             ? 'Configured tile template.'
-            : 'Tiles disabled until Phase 1 hosted provider approval.'
+            : 'Tiles disabled until Phase 1 hosted provider approval.',
     },
     geocode: {
       enabled: geocodeOk,
@@ -88,27 +120,44 @@ export function buildMapProvidersDocument() {
       endpoints: {
         search: '/api/v1/maps/geocode/search',
         reverse: '/api/v1/maps/geocode/reverse',
-        lookup: '/api/v1/maps/geocode/lookup'
+        lookup: '/api/v1/maps/geocode/lookup',
       },
       countryCodesDefault: 'za',
+      structuredComponents: true,
       note: geocodeOk
-        ? 'Clients must call Elite Go API — not public Nominatim directly in release.'
-        : 'Geocode upstream not configured (Phase 1 deferred).'
+        ? 'Clients must call Elite Go API — not public Nominatim directly in release. HERE/Geoapify keys optional and not activated without founder approval.'
+        : 'Geocode upstream not configured (Phase 1 deferred).',
+    },
+    places: {
+      enabled: geocodeOk,
+      viaApi: true,
+      categoriesEndpoint: '/api/v1/maps/places/categories',
+      searchEndpoint: '/api/v1/maps/places/search',
+      inventsOpeningHours: false,
+      inventsEntrances: false,
+      note: 'Category shortcuts only. Missing house numbers and entrances are reported honestly.',
     },
     route: {
       enabled: routeOk,
       viaApi: true,
       endpoint: '/api/v1/maps/route/driving',
       requireVerifiedRoadForFare: true,
+      trafficAware: false,
       note: routeOk
-        ? 'Straight-line fallback is never a verified road route for fares.'
-        : 'Routing upstream not configured (Phase 1 deferred).'
+        ? 'Straight-line fallback is never a verified road route for fares. Traffic awareness not claimed without a live traffic source.'
+        : 'Routing upstream not configured (Phase 1 deferred).',
+    },
+    pickupPoints: {
+      manualPinAdjustment: true,
+      entranceNotesSupported: true,
+      savedPickupPoints: true,
+      note: 'Passengers may adjust pin and add entrance/gate notes. Mall centre is never assumed as the entrance.',
     },
     taxi: {
       mapsAllowed: false,
-      note: 'Taxi booking screens must remain map-free.'
+      note: 'Taxi booking screens must remain map-free.',
     },
     switchWithoutAppUpdate: true,
-    etag: `maps-v1-${mode}-${tile ? 'tile' : 'notile'}`
+    etag: `maps-v2-${mode}-${tile ? 'tile' : 'notile'}-${geoapifyConfigured ? 'g1' : 'g0'}-${hereConfigured ? 'h1' : 'h0'}`,
   };
 }

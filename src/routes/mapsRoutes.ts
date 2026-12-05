@@ -12,6 +12,8 @@ const auth = [authenticate];
 router.get('/tiles/:z/:x/:y', mapsTileLimiter, c.getBasemapTile);
 
 router.get('/providers', ...auth, c.getMapProviders);
+router.get('/places/categories', ...auth, c.listPlaceCategories);
+router.post('/places/search', ...auth, sensitiveOperationLimiter, c.placesSearch);
 router.post('/geocode/search', ...auth, sensitiveOperationLimiter, c.geocodeSearch);
 router.post('/geocode/reverse', ...auth, sensitiveOperationLimiter, c.geocodeReverse);
 router.post('/geocode/lookup', ...auth, sensitiveOperationLimiter, c.geocodeLookup);

@@ -58,7 +58,28 @@ export type NotificationEventType =
   | 'INSPECTION_UPDATE'
   | 'SERVICE_FAILURE'
   | 'BROADCAST_ANNOUNCEMENT'
-  | 'FOUNDER_REPLY';
+  | 'FOUNDER_REPLY'
+  | 'FARE_OFFER_INCREASED'
+  | 'FARE_PROPOSAL_PENDING'
+  // Elite Send / Courier — kept distinct from ride TRIP_* (no product merge)
+  | 'ELITE_SEND_CREATED'
+  | 'ELITE_SEND_ASSIGNED'
+  | 'ELITE_SEND_DRIVER_ARRIVING'
+  | 'ELITE_SEND_COLLECTED'
+  | 'ELITE_SEND_IN_TRANSIT'
+  | 'ELITE_SEND_ARRIVED_DEST'
+  | 'ELITE_SEND_DELIVERED'
+  | 'ELITE_SEND_FAILED'
+  | 'ELITE_SEND_CANCELLED'
+  | 'ELITE_COURIER_CREATED'
+  | 'ELITE_COURIER_ASSIGNED'
+  | 'ELITE_COURIER_DRIVER_ARRIVING'
+  | 'ELITE_COURIER_COLLECTED'
+  | 'ELITE_COURIER_IN_TRANSIT'
+  | 'ELITE_COURIER_ARRIVED_DEST'
+  | 'ELITE_COURIER_DELIVERED'
+  | 'ELITE_COURIER_FAILED'
+  | 'ELITE_COURIER_CANCELLED';
 
 export type NotificationStatus =
   | 'QUEUED'
@@ -468,16 +489,25 @@ export async function notifyTripRequested(
           .where('verificationStatus', '==', 'APPROVED')
           .get();
 
+        // Offer FCM must use the same GPS basis as getMatchedOffers: prefer fresh
+        // matchingLocation (pilot hub) when present, else real lastKnownLocation.
+        // Nearby passenger maps still use lastKnownLocation only — do not change that.
+        const { resolveMatchingGps } = await import('./driverPortalService');
         type DriverCandidate = { uid: string; distanceKm: number; data: FirebaseFirestore.DocumentData };
         const allCandidates: DriverCandidate[] = driversSnap.docs.map((doc) => {
           const data = doc.data() || {};
-          const loc = data.lastKnownLocation as
-            | { latitude?: number; longitude?: number }
-            | undefined;
+          const gps = resolveMatchingGps(
+            data.lastKnownLocation as
+              | { latitude?: number; longitude?: number; updatedAt?: number }
+              | undefined,
+            data.matchingLocation as
+              | { latitude?: number; longitude?: number; updatedAt?: number }
+              | undefined
+          );
           const plat = Number(options?.pickupLatitude);
           const plng = Number(options?.pickupLongitude);
-          const dlat = Number(loc?.latitude);
-          const dlng = Number(loc?.longitude);
+          const dlat = gps.ok ? gps.latitude : Number.NaN;
+          const dlng = gps.ok ? gps.longitude : Number.NaN;
           let distanceKm = Number.POSITIVE_INFINITY;
           if (
             Number.isFinite(plat) &&
@@ -485,7 +515,7 @@ export async function notifyTripRequested(
             Number.isFinite(dlat) &&
             Number.isFinite(dlng)
           ) {
-            // Inline haversine — avoid circular import with driverPortalService.
+            // Inline haversine — keep notify path free of hard circular imports at module load.
             const toRad = (deg: number) => (deg * Math.PI) / 180;
             const R = 6371;
             const dLat = toRad(dlat - plat);
@@ -868,6 +898,27 @@ export async function notifyScheduledRideReminder(
       tripId,
       eventType: 'SCHEDULED_RIDE_REMINDER',
       idempotencyKey: `SCHEDULED_RIDE_REMINDER-${tripId}`,
+    }
+  );
+}
+
+/** Passenger confirm at Schedule create — no FINDING_DRIVER / TRIP_REQUESTED until activation. */
+export async function notifyScheduledBookingConfirmed(
+  tripId: string,
+  passengerUid: string
+): Promise<void> {
+  await sendNotificationToUser(
+    passengerUid,
+    'PASSENGER',
+    {
+      title: 'Scheduled ride booked',
+      body: 'Your scheduled ride is reserved. We will remind you before pickup and match a driver when it is time.',
+      data: { screen: 'PassengerHome', tripId },
+    },
+    {
+      tripId,
+      eventType: 'TRIP_SUBMITTED',
+      idempotencyKey: `SCHEDULED_BOOKING_CONFIRMED-${tripId}`,
     }
   );
 }

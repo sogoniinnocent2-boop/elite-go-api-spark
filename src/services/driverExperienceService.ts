@@ -264,24 +264,56 @@ export async function getLatestInspection(driverUid: string) {
 
 export async function createSafetyIncident(
   driverUid: string,
-  body: { category: string; description: string; tripId?: string | null; severity?: string }
+  body: {
+    category: string;
+    description: string;
+    tripId?: string | null;
+    severity?: string;
+    sourceContext?: string;
+    idempotencyKey?: string | null;
+  }
 ) {
+  const { buildValidatedDriverSafetyIncident } = await import('../safety/safetyReportService');
+  const { createSafetyLinkedSupportCase } = await import('../safety/safetyReportService');
+  const validated = await buildValidatedDriverSafetyIncident(driverUid, body);
+
   const id = crypto.randomBytes(10).toString('hex');
+  const now = Date.now();
   const doc = {
     incidentId: id,
     driverUid,
-    category: (body.category || 'GENERAL').slice(0, 60),
-    description: (body.description || '').slice(0, 4000),
-    tripId: body.tripId ?? null,
-    severity: body.severity === 'HIGH' ? 'HIGH' : 'NORMAL',
+    ...validated,
+    sourceContext: body.sourceContext || 'DRIVER_SAFETY_CENTRE',
     status: 'OPEN',
-    emergencyDispatch: 'UNAVAILABLE',
-    dispatchNote:
-      'Elite Go does not contact emergency services from this form. If in danger call 10111 / 112 first.',
-    createdAt: Date.now(),
-    updatedAt: Date.now(),
+    createdAt: now,
+    updatedAt: now,
   };
   await db.collection('driverSafetyIncidents').doc(id).set(doc);
+
+  // Also open a support_cases row so admin desks share one workflow.
+  try {
+    const support = await createSafetyLinkedSupportCase({
+      reporterUid: driverUid,
+      reporterRole: 'DRIVER',
+      category: validated.category,
+      subject: `Safety report: ${validated.categoryLabel}`,
+      description: validated.description,
+      tripId: validated.tripId,
+      sourceContext: body.sourceContext || 'DRIVER_SAFETY_CENTRE',
+      idempotencyKey: body.idempotencyKey ? `drv-safety-${body.idempotencyKey}` : `drv-safety-inc-${id}`,
+      requireSafetyCategory: true,
+      type: 'SAFETY_REPORT',
+    });
+    (doc as any).supportCaseId = support.caseId;
+    (doc as any).referenceNumber = support.referenceNumber;
+    await db.collection('driverSafetyIncidents').doc(id).set(
+      { supportCaseId: support.caseId, referenceNumber: support.referenceNumber, updatedAt: Date.now() },
+      { merge: true }
+    );
+  } catch {
+    // Incident record remains even if support case write fails.
+  }
+
   return doc;
 }
 

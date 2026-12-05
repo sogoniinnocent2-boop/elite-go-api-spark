@@ -10,6 +10,7 @@ import {
   mapsUserAgent,
   isEmulatorPilotRuntime
 } from './mapProviderConfig';
+import { buildCategorySearchQuery, PLACE_CATEGORIES, resolvePlaceCategory } from './placesCategories';
 
 export class MapsProxyError extends Error {
   status: number;
@@ -469,6 +470,35 @@ export async function fetchBasemapTile(
   }
   tileCache.set(key, { expiresAt: Date.now() + TILE_TTL_MS, bytes, contentType });
   return { bytes, contentType, cached: false };
+}
+
+export async function placesCategorySearch(
+  uid: string,
+  categoryId: string,
+  nearText?: string,
+  countryCodes = 'za'
+) {
+  const category = resolvePlaceCategory(categoryId);
+  if (!category) {
+    throw new MapsProxyError(400, 'UNKNOWN_PLACE_CATEGORY', 'Unknown place category.');
+  }
+  const query = buildCategorySearchQuery(categoryId, nearText);
+  const result = await geocodeSearch(uid, query, countryCodes);
+  return {
+    ...result,
+    category,
+    inventsOpeningHours: false,
+    inventsEntrances: false,
+    note: 'Results are geocode matches only. Opening hours and entrances are not invented.',
+  };
+}
+
+export function listPlaceCategories() {
+  return {
+    categories: PLACE_CATEGORIES,
+    inventsOpeningHours: false,
+    inventsEntrances: false,
+  };
 }
 
 /** Test helpers */

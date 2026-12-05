@@ -91,9 +91,13 @@ export async function postSafetyIncident(req: Request, res: Response) {
   const driverUid = uid(req);
   if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
   try {
-    res.status(201).json({ incident: await createSafetyIncident(driverUid, req.body ?? {}) });
+    const body = { ...(req.body ?? {}) };
+    if (!body.idempotencyKey && req.header('Idempotency-Key')) {
+      body.idempotencyKey = req.header('Idempotency-Key');
+    }
+    res.status(201).json({ incident: await createSafetyIncident(driverUid, body) });
   } catch (e: any) {
-    res.status(400).json({ error: e.message });
+    res.status(e.status || 400).json({ error: e.message, code: e.code });
   }
 }
 

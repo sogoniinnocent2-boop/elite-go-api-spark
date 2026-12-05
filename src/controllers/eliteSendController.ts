@@ -129,6 +129,23 @@ export async function cancelMyEliteSend(req: AuthenticatedRequest, res: Response
   }
 }
 
+export async function editMyEliteSend(req: AuthenticatedRequest, res: Response) {
+  try {
+    res.status(200).json(
+      await svc.requestEliteSendEdit(req.params.id, req.uid!, {
+        collection: req.body?.collection,
+        delivery: req.body?.delivery,
+        parcelNotes: req.body?.parcelNotes,
+        recipientName: req.body?.recipientName,
+        recipientPhone: req.body?.recipientPhone,
+        reason: req.body?.reason,
+      })
+    );
+  } catch (e: any) {
+    mapError(e, res);
+  }
+}
+
 export async function requestReturnEliteSend(req: AuthenticatedRequest, res: Response) {
   try {
     res.status(200).json(await svc.requestReturn(req.params.id, req.uid!));

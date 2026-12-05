@@ -54,6 +54,7 @@ import {
 } from '../controllers/driverJourneyController';
 import {
   getAdminScheduleCommand,
+  getAdminBookingLifecycleQueues,
   getJourneyGuardAlerts,
   postJourneyGuardScan,
   promoteBackup,
@@ -253,6 +254,12 @@ router.get(
   authenticate,
   requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SUPPORT_ADMIN', 'SUPPORT_AGENT']),
   getAdminScheduleCommand
+);
+router.get(
+  '/booking-lifecycle-queues',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SUPPORT_ADMIN', 'SUPPORT_AGENT', 'SAFETY_OFFICER']),
+  getAdminBookingLifecycleQueues
 );
 router.get(
   '/journey-guard/alerts',

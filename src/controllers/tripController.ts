@@ -9,6 +9,10 @@ import {
   cancelTripTrusted,
   completeTripTrusted,
   changeTripPickup,
+  requestTripEdit,
+  resolveTripEditRequest,
+  proposeTripFare,
+  increaseTripFare,
   confirmCashTip,
   consentShareSolo,
   markPassengerReady,
@@ -409,6 +413,67 @@ export async function changePickup(req: AuthenticatedRequest, res: Response): Pr
   }
 }
 
+export async function editTrip(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const tripId = String(req.params.tripId || '').trim();
+    const result = await requestTripEdit(tripId, req.uid!, {
+      pickupLocation: req.body.pickupLocation,
+      destination: req.body.destination,
+      scheduledFor: req.body.scheduledFor,
+      passengerCount: req.body.passengerCount,
+      rideCategory: req.body.rideCategory,
+      reason: req.body.reason,
+    });
+    res.status(200).json(result);
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+export async function resolveTripEdit(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const tripId = String(req.params.tripId || '').trim();
+    const decision = String(req.body?.decision || '').toUpperCase();
+    if (decision !== 'APPROVE' && decision !== 'REJECT') {
+      res.status(400).json({ error: 'decision must be APPROVE or REJECT.' });
+      return;
+    }
+    const result = await resolveTripEditRequest(
+      tripId,
+      req.uid!,
+      decision as 'APPROVE' | 'REJECT',
+      req.body?.note
+    );
+    res.status(200).json(result);
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+export async function proposeFare(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const tripId = String(req.params.tripId || '').trim();
+    const result = await proposeTripFare(tripId, req.uid!, Number(req.body.proposedFareZar));
+    res.status(200).json(result);
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+export async function increaseFare(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const tripId = String(req.params.tripId || '').trim();
+    const result = await increaseTripFare(tripId, req.uid!, Number(req.body.increasedOfferZar), {
+      idempotencyKey: req.body?.idempotencyKey,
+      clientOfferVersion:
+        typeof req.body?.offerVersion === 'number' ? req.body.offerVersion : undefined,
+    });
+    res.status(200).json(result);
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
 export async function getTrip(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const tripId = String(req.params.tripId || '').trim();
@@ -507,6 +572,17 @@ export async function getDriverScheduleCentre(req: AuthenticatedRequest, res: Re
 export async function getAdminScheduleCommand(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     res.status(200).json(await adminScheduleOverview());
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+export async function getAdminBookingLifecycleQueues(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const { adminBookingLifecycleQueues } = await import('../services/bookingLifecycleAdminService');
+    const limitRaw = Number(req.query?.limit);
+    const limit = Number.isFinite(limitRaw) ? limitRaw : 200;
+    res.status(200).json(await adminBookingLifecycleQueues(limit));
   } catch (error: any) {
     mapApiError(error, res);
   }
@@ -680,7 +756,32 @@ export async function tripQuickMessages(req: AuthenticatedRequest, res: Response
     const role = String(req.query.role || '').toUpperCase();
     const messages =
       role === 'DRIVER' ? DRIVER_QUICK_MESSAGES : PASSENGER_QUICK_MESSAGES;
-    res.status(200).json({ messages });
+    res.status(200).json({ messages, role: role === 'DRIVER' ? 'DRIVER' : 'PASSENGER' });
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+export async function reportTripChatMessage(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const { reportTripMessage } = await import('../services/tripMessagingService');
+    const result = await reportTripMessage({
+      tripId: String(req.params.tripId || ''),
+      messageId: String(req.params.messageId || ''),
+      reporterUid: req.uid!,
+      reason: String(req.body?.reason || '')
+    });
+    res.status(201).json(result);
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+export async function tripChatAccess(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const { getTripChatAccess } = await import('../services/tripMessagingService');
+    const result = await getTripChatAccess(String(req.params.tripId || ''), req.uid!);
+    res.status(200).json(result);
   } catch (error: any) {
     mapApiError(error, res);
   }

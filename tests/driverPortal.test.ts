@@ -222,6 +222,16 @@ describe('Driver Portal — matching GPS readiness', () => {
     const km = haversineKm(gps.latitude, gps.longitude, pickup.lat, pickup.lng);
     expect(km).toBeLessThanOrEqual(10);
   });
+
+  it('offer matching prefers fresh matchingLocation over lastKnownLocation', () => {
+    const sandton = { latitude: SANDTON.lat, longitude: SANDTON.lng, updatedAt: now - 2_000 };
+    const phokengFix = { latitude: phokeng.lat, longitude: phokeng.lng, updatedAt: now - 2_000 };
+    const gps = resolveMatchingGps(phokengFix, sandton, now);
+    expect(gps.ok).toBe(true);
+    if (!gps.ok) return;
+    expect(gps.latitude).toBeCloseTo(SANDTON.lat, 4);
+    expect(gps.longitude).toBeCloseTo(SANDTON.lng, 4);
+  });
 });
 
 describe('Driver Portal — routes mounted under /api/v1/driver', () => {

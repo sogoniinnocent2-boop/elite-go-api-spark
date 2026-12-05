@@ -51,6 +51,27 @@ describe('Trip API endpoints (auth gates)', () => {
     expect(res.status).toBe(401);
   });
 
+  test('POST /api/v1/trips/:id/edit requires authentication', async () => {
+    const res = await request(app).post('/api/v1/trips/trip1/edit').send({
+      pickupLocation: { address: 'A', latitude: -26.1, longitude: 28.0 }
+    });
+    expect(res.status).toBe(401);
+  });
+
+  test('POST /api/v1/trips/:id/edit/resolve requires authentication', async () => {
+    const res = await request(app).post('/api/v1/trips/trip1/edit/resolve').send({
+      decision: 'APPROVE'
+    });
+    expect(res.status).toBe(401);
+  });
+
+  test('POST /api/v1/trips/:id/fare-proposal requires authentication', async () => {
+    const res = await request(app).post('/api/v1/trips/trip1/fare-proposal').send({
+      proposedFareZar: 80
+    });
+    expect(res.status).toBe(401);
+  });
+
   test('POST /api/v1/trips/verify-pin requires authentication', async () => {
     const res = await request(app).post('/api/v1/trips/verify-pin').send({ tripId: 't1', pin: '1234' });
     expect(res.status).toBe(401);
@@ -65,6 +86,7 @@ describe('Trip API endpoints (auth gates)', () => {
 describe('Trip API happy/unhappy paths with mock tokens', () => {
   const passenger = 'passenger-stage3';
   const driver = 'driver-stage3';
+  const otherDriver = 'driver-stage3-other';
 
   beforeAll(async () => {
     try {
@@ -108,6 +130,11 @@ describe('Trip API happy/unhappy paths with mock tokens', () => {
         isOnline: true,
         fullName: 'Stage3 Driver',
         email: 'd@example.com'
+      });
+      await seedCompliantEliteDriver(otherDriver, {
+        isOnline: true,
+        fullName: 'Stage3 Other Driver',
+        email: 'd2@example.com'
       });
       await db.collection('users').doc('driver-offline').set({
         role: 'DRIVER',
@@ -268,5 +295,168 @@ describe('Trip API happy/unhappy paths with mock tokens', () => {
     // Cleanup active trips created by this case so later suites stay isolated.
     await db.collection('trips').doc(afterCancel.body.tripId).update({ status: 'CANCELLED' });
     await db.collection('trips').doc(other.body.tripId).update({ status: 'CANCELLED' });
+  });
+
+  test('trip edit enforces owner-only and applies immediately before assignment', async () => {
+    if (!firestoreReady) return;
+    const create = await request(app)
+      .post('/api/v1/trips')
+      .set('Authorization', `Bearer mock-token-${passenger}`)
+      .send({
+        pickupLocation: { address: 'Rosebank Mall', latitude: -26.146, longitude: 28.043 },
+        destination: { address: 'Sandton City', latitude: -26.1076, longitude: 28.0567 },
+        fareEstimate: 120,
+        routeIsEstimated: true,
+        idempotencyKey: `edit-preassign-${Date.now()}`
+      });
+    expect([200, 201]).toContain(create.status);
+    const tripId = create.body.tripId;
+
+    await db.collection('users').doc('other-passenger').set({
+      role: 'PASSENGER',
+      fullName: 'Other Passenger'
+    }, { merge: true });
+
+    const unauthorized = await request(app)
+      .post(`/api/v1/trips/${tripId}/edit`)
+      .set('Authorization', 'Bearer mock-token-other-passenger')
+      .send({
+        pickupLocation: { address: 'Unauthorized Pickup', latitude: -26.14, longitude: 28.05 }
+      });
+    expect(unauthorized.status).toBe(403);
+
+    const ownerEdit = await request(app)
+      .post(`/api/v1/trips/${tripId}/edit`)
+      .set('Authorization', `Bearer mock-token-${passenger}`)
+      .send({
+        destination: { address: 'Melrose Arch', latitude: -26.1339, longitude: 28.0686 },
+        reason: 'Need a different drop-off'
+      });
+    expect(ownerEdit.status).toBe(200);
+    expect(ownerEdit.body.editStatus).toBe('APPLIED');
+    expect(ownerEdit.body.requiresDriverApproval).toBe(false);
+
+    const tripSnap = await db.collection('trips').doc(tripId).get();
+    const tripData = tripSnap.data() || {};
+    expect(tripData.destination?.address).toBe('Melrose Arch');
+    expect(tripData.pendingEdit || null).toBeNull();
+
+    await db.collection('trips').doc(tripId).update({ status: 'CANCELLED' });
+  });
+
+  test('trip edit requires assigned driver approval for material changes and resolves idempotently', async () => {
+    if (!firestoreReady) return;
+    const create = await request(app)
+      .post('/api/v1/trips')
+      .set('Authorization', `Bearer mock-token-${passenger}`)
+      .send({
+        pickupLocation: { address: 'Sandton', latitude: -26.1076, longitude: 28.0567 },
+        destination: { address: 'Fourways', latitude: -26.0178, longitude: 28.0058 },
+        fareEstimate: 210,
+        routeIsEstimated: true,
+        idempotencyKey: `edit-assigned-${Date.now()}`
+      });
+    expect([200, 201]).toContain(create.status);
+    const tripId = create.body.tripId;
+
+    const accept = await request(app)
+      .post(`/api/v1/trips/${tripId}/accept`)
+      .set('Authorization', `Bearer mock-token-${driver}`)
+      .send({});
+    expect(accept.status).toBe(200);
+
+    const edit = await request(app)
+      .post(`/api/v1/trips/${tripId}/edit`)
+      .set('Authorization', `Bearer mock-token-${passenger}`)
+      .send({
+        destination: { address: 'Midrand', latitude: -25.9992, longitude: 28.1263 },
+        passengerCount: 2,
+        reason: 'Picking up one more rider'
+      });
+    expect(edit.status).toBe(200);
+    expect(edit.body.editStatus).toBe('PENDING_DRIVER_APPROVAL');
+    expect(edit.body.requiresDriverApproval).toBe(true);
+    expect(edit.body.editId).toBeTruthy();
+
+    const wrongDriverResolve = await request(app)
+      .post(`/api/v1/trips/${tripId}/edit/resolve`)
+      .set('Authorization', `Bearer mock-token-${otherDriver}`)
+      .send({ decision: 'APPROVE' });
+    expect(wrongDriverResolve.status).toBe(403);
+
+    const resolveApprove = await request(app)
+      .post(`/api/v1/trips/${tripId}/edit/resolve`)
+      .set('Authorization', `Bearer mock-token-${driver}`)
+      .send({ decision: 'APPROVE', note: 'Safe to proceed' });
+    expect(resolveApprove.status).toBe(200);
+    expect(resolveApprove.body.editStatus).toBe('APPROVED');
+
+    const resolveDuplicate = await request(app)
+      .post(`/api/v1/trips/${tripId}/edit/resolve`)
+      .set('Authorization', `Bearer mock-token-${driver}`)
+      .send({ decision: 'REJECT', note: 'Too late' });
+    expect(resolveDuplicate.status).toBe(200);
+    expect(resolveDuplicate.body.alreadyResolved).toBe(true);
+    expect(resolveDuplicate.body.editStatus).toBe('APPROVED');
+
+    const tripSnap = await db.collection('trips').doc(tripId).get();
+    const tripData = tripSnap.data() || {};
+    expect(tripData.destination?.address).toBe('Midrand');
+    expect(tripData.passengerCount).toBe(2);
+    expect(tripData.pendingEdit?.status).toBe('APPROVED');
+
+    await db.collection('trips').doc(tripId).update({ status: 'CANCELLED' });
+  });
+
+  test('trip edit blocks conflicting pending edits and disallowed accepted-stage fields', async () => {
+    if (!firestoreReady) return;
+    const create = await request(app)
+      .post('/api/v1/trips')
+      .set('Authorization', `Bearer mock-token-${passenger}`)
+      .send({
+        pickupLocation: { address: 'Bryanston', latitude: -26.055, longitude: 28.028 },
+        destination: { address: 'Sandton', latitude: -26.1076, longitude: 28.0567 },
+        fareEstimate: 130,
+        routeIsEstimated: true,
+        idempotencyKey: `edit-conflict-${Date.now()}`
+      });
+    expect([200, 201]).toContain(create.status);
+    const tripId = create.body.tripId;
+
+    const accept = await request(app)
+      .post(`/api/v1/trips/${tripId}/accept`)
+      .set('Authorization', `Bearer mock-token-${driver}`)
+      .send({});
+    expect(accept.status).toBe(200);
+
+    const blockedFieldEdit = await request(app)
+      .post(`/api/v1/trips/${tripId}/edit`)
+      .set('Authorization', `Bearer mock-token-${passenger}`)
+      .send({
+        scheduledFor: Date.now() + 2 * 60 * 60 * 1000,
+        reason: 'Attempt to move scheduled time post-accept'
+      });
+    expect(blockedFieldEdit.status).toBe(400);
+
+    const firstPending = await request(app)
+      .post(`/api/v1/trips/${tripId}/edit`)
+      .set('Authorization', `Bearer mock-token-${passenger}`)
+      .send({
+        destination: { address: 'Rosebank', latitude: -26.145, longitude: 28.042 },
+        reason: 'Need new destination'
+      });
+    expect(firstPending.status).toBe(200);
+    expect(firstPending.body.editStatus).toBe('PENDING_DRIVER_APPROVAL');
+
+    const secondPending = await request(app)
+      .post(`/api/v1/trips/${tripId}/edit`)
+      .set('Authorization', `Bearer mock-token-${passenger}`)
+      .send({
+        destination: { address: 'Midrand', latitude: -25.9992, longitude: 28.1263 },
+        reason: 'Conflicting change while first still pending'
+      });
+    expect(secondPending.status).toBe(400);
+
+    await db.collection('trips').doc(tripId).update({ status: 'CANCELLED' });
   });
 });

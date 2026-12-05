@@ -43,6 +43,25 @@ export function channelForEvent(eventType: string): AndroidChannelId {
     case 'NO_DRIVER_AVAILABLE':
     case 'PICKUP_CHANGED':
     case 'SCHEDULED_RIDE_REMINDER':
+    // Parcel lifecycle uses ride_updates channel for importance; types stay product-specific.
+    case 'ELITE_SEND_CREATED':
+    case 'ELITE_SEND_ASSIGNED':
+    case 'ELITE_SEND_DRIVER_ARRIVING':
+    case 'ELITE_SEND_COLLECTED':
+    case 'ELITE_SEND_IN_TRANSIT':
+    case 'ELITE_SEND_ARRIVED_DEST':
+    case 'ELITE_SEND_DELIVERED':
+    case 'ELITE_SEND_FAILED':
+    case 'ELITE_SEND_CANCELLED':
+    case 'ELITE_COURIER_CREATED':
+    case 'ELITE_COURIER_ASSIGNED':
+    case 'ELITE_COURIER_DRIVER_ARRIVING':
+    case 'ELITE_COURIER_COLLECTED':
+    case 'ELITE_COURIER_IN_TRANSIT':
+    case 'ELITE_COURIER_ARRIVED_DEST':
+    case 'ELITE_COURIER_DELIVERED':
+    case 'ELITE_COURIER_FAILED':
+    case 'ELITE_COURIER_CANCELLED':
       return 'eg_ride_updates_v2';
     case 'CHAT_MESSAGE':
       return 'eg_messages_v2';
@@ -106,6 +125,9 @@ export function screenHintForEvent(eventType: string, role: string): string {
   if (eventType.startsWith('PAYMENT_') || eventType === 'EARNINGS_UPDATE') return 'Wallet';
   if (eventType === 'CHAT_MESSAGE') return 'TripChat';
   if (eventType === 'TRIP_REQUESTED') return 'DriverHome';
+  if (eventType.startsWith('ELITE_SEND_') || eventType.startsWith('ELITE_COURIER_')) {
+    return role === 'DRIVER' ? 'DriverHome' : 'PassengerHome';
+  }
   if (role === 'DRIVER') return 'DriverHome';
   return 'PassengerHome';
 }

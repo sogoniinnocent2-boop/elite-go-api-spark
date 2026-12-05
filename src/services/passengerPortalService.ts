@@ -573,14 +573,29 @@ export async function submitTripRating(passengerUid: string, body: {
     comment: body.comment ? String(body.comment).slice(0, 500) : null,
     createdAt: Date.now()
   };
-  await db.collection('tripRatings').doc(ratingId).set(record);
+  await db.collection('tripRatings').doc(ratingId).set({
+    ...record,
+    raterRole: 'PASSENGER'
+  });
   // Mirror onto trip so Activity history can hide the Rate CTA without a second join.
   await tripSnap.ref.update({
     passengerRating: record.rating,
     ratedAt: record.createdAt,
     updatedAt: record.createdAt
   });
-  return record;
+  // Keep driver compliments panel in sync (listCompliments reads driverCompliments).
+  if (trip.driverUid && Array.isArray(record.compliments) && record.compliments.length > 0) {
+    await db.collection('driverCompliments').doc(ratingId).set({
+      complimentId: ratingId,
+      tripId: body.tripId,
+      driverUid: trip.driverUid,
+      passengerUid,
+      compliments: record.compliments,
+      rating: record.rating,
+      createdAt: record.createdAt
+    });
+  }
+  return { ...record, raterRole: 'PASSENGER' };
 }
 
 export async function getJourneyInsights(passengerUid: string) {
@@ -657,22 +672,21 @@ export async function createSupportCase(passengerUid: string, body: {
   category: string;
   message: string;
   tripId?: string;
+  sourceContext?: string;
+  idempotencyKey?: string;
 }) {
   await assertActivePassenger(passengerUid);
-  const id = crypto.randomBytes(10).toString('hex');
-  const record = {
-    caseId: id,
-    passengerUid,
-    subject: String(body.subject || '').slice(0, 120),
-    category: String(body.category || 'GENERAL').slice(0, 40),
-    message: String(body.message || '').slice(0, 2000),
-    tripId: body.tripId || null,
-    status: 'OPEN',
-    createdAt: Date.now(),
-    updatedAt: Date.now()
-  };
-  await db.collection('support_cases').doc(id).set(record);
-  return record;
+  const { createSafetyLinkedSupportCase } = await import('../safety/safetyReportService');
+  return createSafetyLinkedSupportCase({
+    reporterUid: passengerUid,
+    reporterRole: 'PASSENGER',
+    category: body.category,
+    subject: body.subject,
+    description: body.message,
+    tripId: body.tripId,
+    sourceContext: body.sourceContext || 'PASSENGER_SUPPORT',
+    idempotencyKey: body.idempotencyKey || null,
+  });
 }
 
 export async function listSupportCases(passengerUid: string) {

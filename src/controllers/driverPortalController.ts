@@ -86,13 +86,32 @@ export async function putPreferences(req: Request, res: Response) {
 export async function postHeartbeat(req: Request, res: Response) {
   const driverUid = uid(req);
   if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
-  const { latitude, longitude, isOnline, locationUpdatedAt, accuracyMeters } = req.body ?? {};
+  const {
+    latitude,
+    longitude,
+    isOnline,
+    locationUpdatedAt,
+    accuracyMeters,
+    headingDegrees,
+    speedMps,
+    matchingLatitude,
+    matchingLongitude,
+  } = req.body ?? {};
   try {
     if (typeof latitude === 'number' && typeof longitude === 'number') {
+      const matchingOpts: { matchingLatitude?: number | null; matchingLongitude?: number | null } =
+        matchingLatitude === null && matchingLongitude === null
+          ? { matchingLatitude: null, matchingLongitude: null }
+          : typeof matchingLatitude === 'number' && typeof matchingLongitude === 'number'
+            ? { matchingLatitude, matchingLongitude }
+            : {};
       await updateDriverHeartbeatLocation(driverUid, latitude, longitude, {
         locationUpdatedAt:
           typeof locationUpdatedAt === 'number' ? locationUpdatedAt : undefined,
         accuracyMeters: typeof accuracyMeters === 'number' ? accuracyMeters : undefined,
+        headingDegrees: typeof headingDegrees === 'number' ? headingDegrees : undefined,
+        speedMps: typeof speedMps === 'number' ? speedMps : undefined,
+        ...matchingOpts,
       });
     }
     if (typeof isOnline === 'boolean') {
@@ -330,10 +349,25 @@ export async function postSupportCase(req: Request, res: Response) {
   const driverUid = uid(req);
   if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
   try {
-    const created = await createDriverSupportCase(driverUid, req.body ?? {});
+    const body = { ...(req.body ?? {}) };
+    if (!body.idempotencyKey && req.header('Idempotency-Key')) {
+      body.idempotencyKey = req.header('Idempotency-Key');
+    }
+    const created = await createDriverSupportCase(driverUid, body);
     res.status(201).json({ case: created });
   } catch (e: any) {
-    res.status(400).json({ error: e.message });
+    res.status(e.status || 400).json({ error: e.message, code: e.code });
+  }
+}
+
+export async function getSafetyReportCategories(req: Request, res: Response) {
+  const driverUid = uid(req);
+  if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
+  try {
+    const { listSafetyReportCategoriesPayload } = await import('../safety/safetyReportCategories');
+    res.json(listSafetyReportCategoriesPayload());
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
   }
 }
 
@@ -670,6 +704,23 @@ export async function adminListAnnouncements(req: Request, res: Response) {
 }
 
 /** Trip-scoped call to passenger — masked preferred, else direct dial. */
+export async function postDriverPassengerRating(req: Request, res: Response) {
+  try {
+    const driverUid = (req as any).uid as string;
+    const { submitDriverPassengerRating } = await import('../services/driverPassengerRatingService');
+    const result = await submitDriverPassengerRating(driverUid, {
+      tripId: String(req.body?.tripId || ''),
+      rating: Number(req.body?.rating),
+      feedback: Array.isArray(req.body?.feedback) ? req.body.feedback : undefined,
+      comment: req.body?.comment != null ? String(req.body.comment) : undefined
+    });
+    res.status(201).json(result);
+  } catch (e: any) {
+    const status = typeof e?.status === 'number' ? e.status : 400;
+    res.status(status).json({ error: e?.message || 'Failed to submit rating.' });
+  }
+}
+
 export async function postTripCall(req: Request, res: Response) {
   const driverUid = uid(req);
   if (!driverUid) {

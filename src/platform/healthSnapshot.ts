@@ -1,7 +1,7 @@
 import { LIVE_CHARGING_ENABLED } from './liveGates';
 import { paymentProviderReadiness } from './paymentProviderReadiness';
 import { taxiNotificationProviders } from '../taxi/notify';
-import { mapsUpstreamMode } from '../services/maps/mapProviderConfig';
+import { buildMapProvidersDocument, mapsUpstreamMode } from '../services/maps/mapProviderConfig';
 import { resolveEliteEnv, usingEmulatorHosts } from './eliteEnvironment';
 import { resolveCorsAllowlist } from './corsPolicy';
 
@@ -39,11 +39,16 @@ export function buildHealthPayload(now = new Date()) {
       deliveryClaimed: providers.deliveryClaimed,
       note: providers.note,
     },
-    maps: {
-      mode: mapsUpstreamMode(),
-      phase: 'PHASE_0_PROXY',
-      paidProvidersActivated: false,
-      note: 'Geocode/route via /api/v1/maps. Phase 1 hosted providers deferred.',
-    },
+    maps: (() => {
+      const doc = buildMapProvidersDocument();
+      return {
+        mode: mapsUpstreamMode(),
+        phase: doc.phase,
+        paidProvidersActivated: doc.paidProvidersActivated,
+        mapLibreStatus: doc.renderer.mapLibreStatus,
+        placesEnabled: !!doc.places?.enabled,
+        note: doc.geocode.note,
+      };
+    })(),
   };
 }

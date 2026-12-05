@@ -16,6 +16,10 @@ import {
   tipTrip,
   confirmTip,
   changePickup,
+  editTrip,
+  resolveTripEdit,
+  proposeFare,
+  increaseFare,
   getTrip,
   tripReceipt,
   consentSolo,
@@ -24,7 +28,9 @@ import {
   publishDriverLocation,
   postTripMessage,
   markTripMessagesRead,
-  tripQuickMessages
+  tripQuickMessages,
+  reportTripChatMessage,
+  tripChatAccess
 } from '../controllers/tripController';
 import { authenticate } from '../middleware/auth';
 import { requirePassenger, requireDriver } from '../middleware/roles';
@@ -39,7 +45,11 @@ import {
   createTripSchema,
   cancelTripSchema,
   tipTripSchema,
-  changePickupSchema
+  changePickupSchema,
+  tripEditRequestSchema,
+  tripEditDecisionSchema,
+  tripFareProposalSchema,
+  tripFareIncreaseSchema,
 } from '../validation/schemas';
 
 const router = Router();
@@ -95,12 +105,51 @@ router.post(
   validateBody(changePickupSchema),
   changePickup
 );
+router.post(
+  '/:tripId/edit',
+  authenticate,
+  requirePassenger(),
+  sensitiveOperationLimiter,
+  validateBody(tripEditRequestSchema),
+  editTrip
+);
+router.post(
+  '/:tripId/edit/resolve',
+  authenticate,
+  requireDriver(),
+  sensitiveOperationLimiter,
+  validateBody(tripEditDecisionSchema),
+  resolveTripEdit
+);
+router.post(
+  '/:tripId/fare-proposal',
+  authenticate,
+  requirePassenger(),
+  sensitiveOperationLimiter,
+  validateBody(tripFareProposalSchema),
+  proposeFare
+);
+router.post(
+  '/:tripId/fare-increase',
+  authenticate,
+  requirePassenger(),
+  sensitiveOperationLimiter,
+  validateBody(tripFareIncreaseSchema),
+  increaseFare
+);
 router.post('/:tripId/accept', authenticate, requireDriver(), sensitiveOperationLimiter, acceptTrip);
 router.post('/:tripId/decline', authenticate, requireDriver(), sensitiveOperationLimiter, declineTrip);
 router.post('/:tripId/arrive', authenticate, requireDriver(), sensitiveOperationLimiter, markArrived);
 router.get('/:tripId/quick-messages', authenticate, tripQuickMessages);
+router.get('/:tripId/chat-access', authenticate, tripChatAccess);
 router.post('/:tripId/messages', authenticate, sensitiveOperationLimiter, postTripMessage);
 router.post('/:tripId/messages/read', authenticate, markTripMessagesRead);
+router.post(
+  '/:tripId/messages/:messageId/report',
+  authenticate,
+  sensitiveOperationLimiter,
+  reportTripChatMessage
+);
 router.post(
   '/:tripId/driver-location',
   authenticate,

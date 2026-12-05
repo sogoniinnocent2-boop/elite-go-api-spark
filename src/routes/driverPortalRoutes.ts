@@ -20,6 +20,7 @@ import {
   postAnnouncementRead,
   postSupportCase,
   getSupportCases,
+  getSafetyReportCategories,
   getTripHistory,
   getVehicleDocuments,
   postConfirmDocument,
@@ -34,6 +35,7 @@ import {
   adminPatchDriverDispatchEligibility,
   adminMarkReferralRewarded,
   postTripCall,
+  postDriverPassengerRating,
 } from '../controllers/driverPortalController';
 import * as eliteSend from '../controllers/eliteSendController';
 import * as eliteRides from '../controllers/driverJourneyController';
@@ -83,7 +85,9 @@ router.get('/announcements', authenticate, asDriver, getAnnouncements);
 router.post('/announcements/:announcementId/read', authenticate, asDriver, postAnnouncementRead);
 router.get('/support-cases', authenticate, asDriver, getSupportCases);
 router.post('/support-cases', authenticate, asDriver, postSupportCase);
+router.get('/safety-report-categories', authenticate, asDriver, getSafetyReportCategories);
 router.get('/trip-history', authenticate, asDriver, getTripHistory);
+router.post('/ratings', authenticate, asDriver, postDriverPassengerRating);
 router.get('/vehicle-documents', authenticate, asDriver, getVehicleDocuments);
 router.post('/vehicle-documents/confirm', authenticate, asDriver, postConfirmDocument);
 router.get('/vehicle-change-requests', authenticate, asDriver, vehicleChange.getVehicleChangeRequests);

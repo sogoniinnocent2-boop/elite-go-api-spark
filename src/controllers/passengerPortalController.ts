@@ -24,6 +24,29 @@ export async function providers(req: AuthenticatedRequest, res: Response) {
   res.status(200).json(portal.getProviderStatus());
 }
 
+/**
+ * Privacy-preserving nearby eligible drivers for Ride Now map markers.
+ * Authenticated passengers only; never returns driver PII or Firebase uids.
+ */
+export async function nearbyDrivers(req: AuthenticatedRequest, res: Response) {
+  try {
+    const { listNearbyEligibleDrivers } = await import('../services/nearbyDriversService');
+    const lat = Number(req.query.lat ?? req.query.latitude);
+    const lng = Number(req.query.lng ?? req.query.longitude);
+    const radiusKm = req.query.radiusKm != null ? Number(req.query.radiusKm) : undefined;
+    const category = req.query.category != null ? String(req.query.category) : null;
+    const result = await listNearbyEligibleDrivers({
+      latitude: lat,
+      longitude: lng,
+      radiusKm,
+      category,
+    });
+    res.status(200).json(result);
+  } catch (e: any) {
+    mapErr(e, res);
+  }
+}
+
 export async function fareQuote(req: AuthenticatedRequest, res: Response) {
   try {
     const quote = await portal.quoteFare(req.uid!, {
@@ -185,9 +208,22 @@ export async function createSupport(req: AuthenticatedRequest, res: Response) {
       subject: String(req.body.subject || ''),
       category: String(req.body.category || 'GENERAL'),
       message: String(req.body.message || ''),
-      tripId: req.body.tripId
+      tripId: req.body.tripId,
+      sourceContext: req.body.sourceContext ? String(req.body.sourceContext) : 'PASSENGER_SUPPORT',
+      idempotencyKey: req.body.idempotencyKey
+        ? String(req.body.idempotencyKey)
+        : req.header('Idempotency-Key') || undefined,
     });
     res.status(201).json(result);
+  } catch (e: any) {
+    mapErr(e, res);
+  }
+}
+
+export async function listSafetyCategories(_req: AuthenticatedRequest, res: Response) {
+  try {
+    const { listSafetyReportCategoriesPayload } = await import('../safety/safetyReportCategories');
+    res.status(200).json(listSafetyReportCategoriesPayload());
   } catch (e: any) {
     mapErr(e, res);
   }

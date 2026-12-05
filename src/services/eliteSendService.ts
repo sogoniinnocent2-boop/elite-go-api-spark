@@ -168,27 +168,77 @@ export function assertParcelAllowed(description: string, declaredProhibitedAccep
   }
 }
 
+/**
+ * Parcel lifecycle alert: inbox + FCM via notificationService.
+ * Never claims SENT here — notificationService logs honest status (EMULATOR_SKIP / NO_TOKENS / etc).
+ * Do not put PINs or full addresses in title/body.
+ */
 async function pushNotification(
   uid: string,
   title: string,
   body: string,
-  type: string,
-  meta?: Record<string, unknown>
+  type:
+    | 'ELITE_SEND_CREATED'
+    | 'ELITE_SEND_ASSIGNED'
+    | 'ELITE_SEND_DRIVER_ARRIVING'
+    | 'ELITE_SEND_COLLECTED'
+    | 'ELITE_SEND_IN_TRANSIT'
+    | 'ELITE_SEND_ARRIVED_DEST'
+    | 'ELITE_SEND_DELIVERED'
+    | 'ELITE_SEND_FAILED'
+    | 'ELITE_SEND_CANCELLED'
+    | 'ELITE_COURIER_CREATED'
+    | 'ELITE_COURIER_ASSIGNED'
+    | 'ELITE_COURIER_DRIVER_ARRIVING'
+    | 'ELITE_COURIER_COLLECTED'
+    | 'ELITE_COURIER_IN_TRANSIT'
+    | 'ELITE_COURIER_ARRIVED_DEST'
+    | 'ELITE_COURIER_DELIVERED'
+    | 'ELITE_COURIER_FAILED'
+    | 'ELITE_COURIER_CANCELLED',
+  meta?: Record<string, unknown>,
+  recipientRole: 'PASSENGER' | 'DRIVER' = 'PASSENGER'
 ) {
-  await db
-    .collection('user_notifications')
-    .doc(uid)
-    .collection('items')
-    .add({
-      title,
-      body,
-      type,
-      read: false,
-      createdAt: Date.now(),
-      ...(meta ? { meta } : {}),
-      deliveryChannel: 'IN_APP',
-      note: 'In-app only — SMS/push not claimed without provider confirmation.',
-    });
+  const deliveryId = meta?.deliveryId != null ? String(meta.deliveryId) : undefined;
+  try {
+    const { sendNotificationToUser } = await import('./notificationService');
+    await sendNotificationToUser(
+      uid,
+      recipientRole,
+      {
+        title,
+        body,
+        data: {
+          screen: recipientRole === 'DRIVER' ? 'DriverHome' : 'PassengerHome',
+          ...(deliveryId ? { deliveryId } : {}),
+          ...(meta?.serviceLine ? { serviceLine: String(meta.serviceLine) } : {}),
+        },
+      },
+      {
+        eventType: type,
+        subjectId: deliveryId ?? type,
+        idempotencyKey: deliveryId
+          ? `${type}-${deliveryId}-${recipientRole}`
+          : `${type}-${uid}-${recipientRole}`,
+      }
+    );
+  } catch {
+    // Fallback inbox only — never invent FCM success.
+    await db
+      .collection('user_notifications')
+      .doc(uid)
+      .collection('items')
+      .add({
+        title,
+        body,
+        type,
+        read: false,
+        createdAt: Date.now(),
+        ...(meta ? { meta } : {}),
+        deliveryChannel: 'IN_APP',
+        note: 'Inbox fallback — push path failed; delivery not claimed.',
+      });
+  }
 }
 
 function publicDelivery(id: string, data: FirebaseFirestore.DocumentData, opts?: { includePins?: boolean }) {
@@ -501,7 +551,7 @@ export async function createEliteSend(input: CreateEliteSendInput) {
   await pushNotification(
     input.passengerUid,
     `${productLabel} requested`,
-    `Booking ${record.bookingReference} is searching for a driver. Collection PIN: ${collectionPin}`,
+    `Booking ${record.bookingReference} is searching for a driver. Open Elite Go for your collection PIN.`,
     serviceLine === 'ELITE_SEND' ? 'ELITE_SEND_CREATED' : 'ELITE_COURIER_CREATED',
     { deliveryId: ref.id, serviceLine }
   );
@@ -566,34 +616,39 @@ export async function getEliteSendForActor(
 }
 
 export async function cancelEliteSend(deliveryId: string, passengerUid: string, reason?: string) {
+  const { evaluateCancelPolicy, resolveBookingProduct } = await import('./bookingProductPolicy');
   const ref = db.collection('elite_send_deliveries').doc(deliveryId);
   await db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     if (!snap.exists) throw Object.assign(new Error('NOT_FOUND'), { status: 404 });
     const data = snap.data()!;
-    if (data.passengerUid !== passengerUid) {
-      throw Object.assign(new Error('PERMISSION_DENIED'), { status: 403 });
+    const line = resolveServiceLine(data.serviceLine);
+    const product = resolveBookingProduct({ serviceLine: line });
+    const decision = evaluateCancelPolicy({
+      product,
+      status: String(data.status || ''),
+      actorRole: 'PASSENGER',
+      actorUid: passengerUid,
+      ownerUid: data.passengerUid,
+      driverUid: data.driverUid ?? null,
+      paymentStatus: data.paymentStatus ?? null,
+    });
+    if (!decision.allowed) {
+      const statusCode = decision.code === 'CANCEL_OWNERSHIP' ? 403 : 409;
+      const prefix = decision.code === 'CANCEL_OWNERSHIP' ? 'PERMISSION_DENIED' : 'FAILED_PRECONDITION';
+      throw Object.assign(new Error(`${prefix}: ${decision.message}`), {
+        status: statusCode,
+        code: decision.code,
+      });
     }
     const status = data.status as EliteSendStatus;
-    // After collection, use return-to-sender — do not silent-cancel in-transit parcels.
-    if (['COLLECTED', 'IN_TRANSIT', 'ARRIVED_AT_DESTINATION', 'DELIVERED', 'RETURNED'].includes(status)) {
-      throw Object.assign(
-        new Error(
-          'FAILED_PRECONDITION: Cannot cancel after collection. Request return-to-sender or report an incident.'
-        ),
-        { status: 409, code: 'CANCEL_AFTER_COLLECTION' }
-      );
-    }
-    if (!['REQUESTED', 'SEARCHING_FOR_DRIVER', 'DRIVER_ASSIGNED', 'DRIVER_ARRIVING'].includes(status)) {
-      throw Object.assign(new Error('FAILED_PRECONDITION: Cannot cancel at this stage.'), { status: 409 });
-    }
     const events = appendEvent(data.events || [], 'CANCELLED', passengerUid, reason);
-    const line = resolveServiceLine(data.serviceLine);
     const pay = String(data.paymentStatus || '');
     const paymentPatch =
-      line === 'ELITE_COURIER' && pay === 'SANDBOX_AUTHORIZED'
+      decision.feePolicy?.refundRepresentation === 'SANDBOX_VOID_ELIGIBLE'
         ? voidAuthorisedPaymentPatch(reason || 'PASSENGER_CANCELLED')
-        : line === 'ELITE_COURIER' && pay === 'SANDBOX_CAPTURED'
+        : decision.feePolicy?.refundRepresentation === 'SANDBOX_REFUND_ELIGIBLE' ||
+            (line === 'ELITE_COURIER' && pay === 'SANDBOX_CAPTURED')
           ? {
               refundStatus: 'ELIGIBLE' as CourierRefundStatus,
               refundEligibilityNote:
@@ -606,12 +661,189 @@ export async function cancelEliteSend(deliveryId: string, passengerUid: string, 
       events,
       cancelReason: String(reason || '').slice(0, 300),
       cancelStage: status,
+      cancelPolicyCode: decision.feePolicy ? 'PARCEL_CANCEL_V1_NO_AUTO_FEE' : null,
+      cancelDisclosure: decision.feePolicy?.disclosure ?? null,
       collectionPinPlain: null,
       deliveryPinPlain: null,
       ...paymentPatch,
     });
   });
+  const after = await db.collection('elite_send_deliveries').doc(deliveryId).get();
+  const cancelled = after.data();
+  if (cancelled) {
+    const line = resolveServiceLine(cancelled.serviceLine);
+    const productLabel = line === 'ELITE_SEND' ? 'Elite Send' : 'Elite Courier';
+    const cancelType = line === 'ELITE_SEND' ? 'ELITE_SEND_CANCELLED' : 'ELITE_COURIER_CANCELLED';
+    const bookingReference = String(cancelled.bookingReference || '');
+    // Passenger ack (self-cancel confirmation via push when backgrounded).
+    await pushNotification(
+      passengerUid,
+      `${productLabel} cancelled`,
+      `${bookingReference} was cancelled.`,
+      cancelType,
+      { deliveryId, serviceLine: line }
+    );
+    if (cancelled.driverUid) {
+      await pushNotification(
+        String(cancelled.driverUid),
+        `${productLabel} cancelled`,
+        `Passenger cancelled ${bookingReference}.`,
+        cancelType,
+        { deliveryId, serviceLine: line },
+        'DRIVER'
+      );
+    }
+  }
   return getEliteSendForActor(deliveryId, passengerUid, 'PASSENGER');
+}
+
+export type EliteSendEditInput = {
+  collection?: { address: string; latitude: number; longitude: number; notes?: string };
+  delivery?: { address: string; latitude: number; longitude: number; notes?: string };
+  parcelNotes?: string;
+  recipientName?: string;
+  recipientPhone?: string;
+  reason?: string;
+};
+
+/** Passenger edit for Elite Send / Elite Courier before collection. */
+export async function requestEliteSendEdit(
+  deliveryId: string,
+  passengerUid: string,
+  input: EliteSendEditInput
+) {
+  const { evaluateEditPolicy, resolveBookingProduct } = await import('./bookingProductPolicy');
+  const ref = db.collection('elite_send_deliveries').doc(deliveryId);
+  const snap = await ref.get();
+  if (!snap.exists) throw Object.assign(new Error('NOT_FOUND: Delivery not found.'), { status: 404 });
+  const data = snap.data()!;
+  const line = resolveServiceLine(data.serviceLine);
+  const product = resolveBookingProduct({ serviceLine: line });
+  const requestedFields: string[] = [];
+  if (input.collection) requestedFields.push('collectionAddress');
+  if (input.delivery) requestedFields.push('deliveryAddress');
+  if (typeof input.parcelNotes === 'string') requestedFields.push('parcelNotes');
+  if (typeof input.recipientName === 'string') requestedFields.push('recipientName');
+  if (typeof input.recipientPhone === 'string') requestedFields.push('recipientPhone');
+
+  const decision = evaluateEditPolicy({
+    product,
+    status: String(data.status || ''),
+    actorRole: 'PASSENGER',
+    actorUid: passengerUid,
+    ownerUid: data.passengerUid,
+    driverUid: data.driverUid ?? null,
+    requestedFields,
+    hasPendingEdit: data.pendingEdit?.status === 'PENDING_DRIVER_APPROVAL',
+  });
+  if (!decision.allowed) {
+    const status =
+      decision.code === 'EDIT_OWNERSHIP' ? 403 : decision.code === 'EDIT_EMPTY' ? 400 : 409;
+    throw Object.assign(new Error(`${decision.message}`), { status, code: decision.code });
+  }
+
+  const now = Date.now();
+  const patch: Record<string, any> = {};
+  if (input.collection) {
+    patch.collection = {
+      ...(data.collection || {}),
+      address: input.collection.address,
+      latitude: input.collection.latitude,
+      longitude: input.collection.longitude,
+      notes: input.collection.notes ?? data.collection?.notes ?? null,
+    };
+  }
+  if (input.delivery) {
+    patch.delivery = {
+      ...(data.delivery || {}),
+      address: input.delivery.address,
+      latitude: input.delivery.latitude,
+      longitude: input.delivery.longitude,
+      notes: input.delivery.notes ?? data.delivery?.notes ?? null,
+    };
+  }
+  if (typeof input.parcelNotes === 'string') {
+    patch.parcel = { ...(data.parcel || {}), notes: String(input.parcelNotes).slice(0, 400) };
+  }
+  if (typeof input.recipientName === 'string') {
+    patch.recipient = { ...(data.recipient || {}), name: String(input.recipientName).slice(0, 120) };
+  }
+  if (typeof input.recipientPhone === 'string') {
+    patch.recipient = {
+      ...(patch.recipient || data.recipient || {}),
+      phone: String(input.recipientPhone).slice(0, 32),
+    };
+  }
+
+  if (decision.requiresDriverApproval) {
+    const editId = crypto.randomBytes(8).toString('hex');
+    await ref.set(
+      {
+        pendingEdit: {
+          editId,
+          status: 'PENDING_DRIVER_APPROVAL',
+          requestedAt: now,
+          requestedBy: passengerUid,
+          reason: String(input.reason || '').slice(0, 240) || null,
+          patch,
+        },
+        updatedAt: now,
+      },
+      { merge: true }
+    );
+    try {
+      if (data.driverUid) {
+        const { sendNotificationToUser } = await import('./notificationService');
+        await sendNotificationToUser(
+          String(data.driverUid),
+          'DRIVER',
+          {
+            title: 'Delivery change requested',
+            body: 'Passenger requested a parcel change. Open the job to approve or reject.',
+            data: { screen: 'DriverHome', deliveryId },
+          },
+          {
+            tripId: deliveryId,
+            eventType: 'PICKUP_CHANGED',
+            idempotencyKey: `PARCEL_EDIT_REQUESTED-${deliveryId}-${editId}`,
+          }
+        );
+      }
+    } catch {
+      /* non-blocking */
+    }
+    return {
+      success: true,
+      deliveryId,
+      editStatus: 'PENDING_DRIVER_APPROVAL',
+      requiresDriverApproval: true,
+      editId,
+      product,
+    };
+  }
+
+  await ref.set(
+    {
+      ...patch,
+      updatedAt: now,
+      lastEdit: {
+        at: now,
+        by: 'PASSENGER',
+        actorUid: passengerUid,
+        status: 'APPLIED',
+        reason: String(input.reason || '').slice(0, 240) || null,
+      },
+      pendingEdit: null,
+    },
+    { merge: true }
+  );
+  return {
+    success: true,
+    deliveryId,
+    editStatus: 'APPLIED',
+    requiresDriverApproval: false,
+    product,
+  };
 }
 
 async function assertApprovedOnlineDriver(uid: string, requireEligibility = true) {
@@ -856,7 +1088,21 @@ async function transition(
 }
 
 export async function markDriverArriving(deliveryId: string, driverUid: string) {
-  return transition(deliveryId, driverUid, 'DRIVER_ARRIVING');
+  const result = await transition(deliveryId, driverUid, 'DRIVER_ARRIVING');
+  const line = resolveServiceLine((result as any).serviceLine);
+  const productLabel = line === 'ELITE_SEND' ? 'Elite Send' : 'Elite Courier';
+  const passengerUid = String((result as any).passengerUid || '');
+  const bookingReference = String((result as any).bookingReference || '');
+  if (passengerUid) {
+    await pushNotification(
+      passengerUid,
+      `${productLabel}: driver arriving`,
+      `Driver is heading to collect ${bookingReference}.`,
+      line === 'ELITE_SEND' ? 'ELITE_SEND_DRIVER_ARRIVING' : 'ELITE_COURIER_DRIVER_ARRIVING',
+      { deliveryId, serviceLine: line }
+    );
+  }
+  return result;
 }
 
 export async function verifyCollectionPin(deliveryId: string, driverUid: string, pin: string) {
@@ -909,22 +1155,49 @@ export async function markCollected(deliveryId: string, driverUid: string) {
     await transition(deliveryId, driverUid, 'DRIVER_ARRIVING');
   }
   const result = await transition(deliveryId, driverUid, 'COLLECTED');
+  const line = resolveServiceLine(data.serviceLine);
   await pushNotification(
     data.passengerUid,
     'Parcel collected',
     `${data.bookingReference} was collected and is preparing for transit.`,
-    'ELITE_SEND_COLLECTED',
-    { deliveryId }
+    line === 'ELITE_SEND' ? 'ELITE_SEND_COLLECTED' : 'ELITE_COURIER_COLLECTED',
+    { deliveryId, serviceLine: line }
   );
   return result;
 }
 
 export async function markInTransit(deliveryId: string, driverUid: string) {
-  return transition(deliveryId, driverUid, 'IN_TRANSIT');
+  const result = await transition(deliveryId, driverUid, 'IN_TRANSIT');
+  const line = resolveServiceLine((result as any).serviceLine);
+  const passengerUid = String((result as any).passengerUid || '');
+  const bookingReference = String((result as any).bookingReference || '');
+  if (passengerUid) {
+    await pushNotification(
+      passengerUid,
+      'Parcel in transit',
+      `${bookingReference} is on the way to the destination.`,
+      line === 'ELITE_SEND' ? 'ELITE_SEND_IN_TRANSIT' : 'ELITE_COURIER_IN_TRANSIT',
+      { deliveryId, serviceLine: line }
+    );
+  }
+  return result;
 }
 
 export async function markArrivedAtDestination(deliveryId: string, driverUid: string) {
-  return transition(deliveryId, driverUid, 'ARRIVED_AT_DESTINATION');
+  const result = await transition(deliveryId, driverUid, 'ARRIVED_AT_DESTINATION');
+  const line = resolveServiceLine((result as any).serviceLine);
+  const passengerUid = String((result as any).passengerUid || '');
+  const bookingReference = String((result as any).bookingReference || '');
+  if (passengerUid) {
+    await pushNotification(
+      passengerUid,
+      'Driver at destination',
+      `${bookingReference}: driver has arrived for delivery.`,
+      line === 'ELITE_SEND' ? 'ELITE_SEND_ARRIVED_DEST' : 'ELITE_COURIER_ARRIVED_DEST',
+      { deliveryId, serviceLine: line }
+    );
+  }
+  return result;
 }
 
 export async function verifyDeliveryPin(deliveryId: string, driverUid: string, pin: string) {
@@ -1135,12 +1408,14 @@ export async function failDelivery(
   });
   const snap = await db.collection('elite_send_deliveries').doc(deliveryId).get();
   const data = snap.data()!;
+  const line = resolveServiceLine(data.serviceLine);
+  const productLabel = line === 'ELITE_SEND' ? 'Elite Send' : 'Elite Courier';
   await pushNotification(
     data.passengerUid,
-    'Elite Courier delivery failed',
+    `${productLabel} delivery failed`,
     `${data.bookingReference}: ${reason.trim().slice(0, 120)}. You can request a return or redelivery.`,
-    'ELITE_COURIER_FAILED',
-    { deliveryId, failureCode: code }
+    line === 'ELITE_SEND' ? 'ELITE_SEND_FAILED' : 'ELITE_COURIER_FAILED',
+    { deliveryId, serviceLine: line, failureCode: code }
   );
   return getEliteSendForActor(deliveryId, driverUid, 'DRIVER');
 }

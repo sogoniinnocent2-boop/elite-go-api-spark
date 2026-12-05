@@ -65,6 +65,22 @@ export async function geocodeLookup(req: AuthenticatedRequest, res: Response) {
   }
 }
 
+export async function listPlaceCategories(_req: AuthenticatedRequest, res: Response) {
+  res.status(200).json(maps.listPlaceCategories());
+}
+
+export async function placesSearch(req: AuthenticatedRequest, res: Response) {
+  try {
+    const categoryId = String(req.body?.categoryId ?? req.query?.categoryId ?? '').trim();
+    const nearText = String(req.body?.near ?? req.query?.near ?? '').trim() || undefined;
+    const countryCodes = String(req.body?.countryCodes ?? req.query?.countryCodes ?? 'za');
+    const result = await maps.placesCategorySearch(req.uid!, categoryId, nearText, countryCodes);
+    res.status(200).json(result);
+  } catch (e: any) {
+    mapErr(e, res);
+  }
+}
+
 export async function routeDriving(req: AuthenticatedRequest, res: Response) {
   try {
     const origin = req.body?.origin;

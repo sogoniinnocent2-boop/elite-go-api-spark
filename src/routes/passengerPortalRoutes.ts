@@ -2,7 +2,7 @@
 import { authenticate } from '../middleware/auth';
 import { requirePassenger } from '../middleware/roles';
 import { sensitiveOperationLimiter } from '../middleware/rateLimiter';
-import { fareQuoteSchema, acceptJourneyPriceSchema } from '../validation/schemas';
+import { fareQuoteSchema, acceptJourneyPriceSchema, eliteSendEditRequestSchema } from '../validation/schemas';
 import * as c from '../controllers/passengerPortalController';
 import * as eliteSend from '../controllers/eliteSendController';
 import * as eliteRides from '../controllers/driverJourneyController';
@@ -27,6 +27,7 @@ function validateBody(schema: any) {
 const authPassenger = [authenticate, requirePassenger()];
 
 router.get('/providers', ...authPassenger, c.providers);
+router.get('/nearby-drivers', ...authPassenger, c.nearbyDrivers);
 router.post(
   '/fare-quote',
   ...authPassenger,
@@ -52,6 +53,7 @@ router.get('/preferences', ...authPassenger, c.getPreferences);
 router.put('/preferences', ...authPassenger, c.putPreferences);
 router.post('/support/cases', ...authPassenger, sensitiveOperationLimiter, c.createSupport);
 router.get('/support/cases', ...authPassenger, c.listSupport);
+router.get('/support/safety-categories', ...authPassenger, c.listSafetyCategories);
 router.post('/assistant', ...authPassenger, sensitiveOperationLimiter, c.assistant);
 router.get('/suggestions', ...authPassenger, c.suggestions);
 router.post('/pickup-intelligence', ...authPassenger, c.pickupIntelligence);
@@ -62,11 +64,25 @@ router.post('/elite-send', ...authPassenger, sensitiveOperationLimiter, eliteSen
 router.get('/elite-send', ...authPassenger, eliteSend.listMyEliteSend);
 router.get('/elite-send/:id', ...authPassenger, eliteSend.getMyEliteSend);
 router.post('/elite-send/:id/cancel', ...authPassenger, sensitiveOperationLimiter, eliteSend.cancelMyEliteSend);
+router.post(
+  '/elite-send/:id/edit',
+  ...authPassenger,
+  sensitiveOperationLimiter,
+  validateBody(eliteSendEditRequestSchema),
+  eliteSend.editMyEliteSend
+);
 router.post('/elite-send/:id/return', ...authPassenger, sensitiveOperationLimiter, eliteSend.requestReturnEliteSend);
 router.post('/elite-courier', ...authPassenger, sensitiveOperationLimiter, eliteSend.createEliteSend);
 router.get('/elite-courier', ...authPassenger, eliteSend.listMyEliteSend);
 router.get('/elite-courier/:id', ...authPassenger, eliteSend.getMyEliteSend);
 router.post('/elite-courier/:id/cancel', ...authPassenger, sensitiveOperationLimiter, eliteSend.cancelMyEliteSend);
+router.post(
+  '/elite-courier/:id/edit',
+  ...authPassenger,
+  sensitiveOperationLimiter,
+  validateBody(eliteSendEditRequestSchema),
+  eliteSend.editMyEliteSend
+);
 router.post('/elite-courier/:id/return', ...authPassenger, sensitiveOperationLimiter, eliteSend.requestReturnEliteSend);
 router.post('/elite-courier/:id/redeliver', ...authPassenger, sensitiveOperationLimiter, eliteSend.requestRedeliveryEliteSend);
 router.post('/elite-courier/:id/refund', ...authPassenger, sensitiveOperationLimiter, eliteSend.requestRefundEliteSend);

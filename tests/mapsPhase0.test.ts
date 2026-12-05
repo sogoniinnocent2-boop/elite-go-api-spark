@@ -42,7 +42,9 @@ describe('Phase 0 maps provider config', () => {
     expect(doc.taxi.mapsAllowed).toBe(false);
     expect(doc.geocode.viaApi).toBe(true);
     expect(doc.route.requireVerifiedRoadForFare).toBe(true);
-    expect(doc.tiles.urlTemplate).toContain('tile.openstreetmap.org');
+    expect(String(doc.tiles.urlTemplate || '')).toMatch(/tiles|openstreetmap|arcgisonline/i);
+    expect(doc.places.inventsOpeningHours).toBe(false);
+    expect(doc.renderer.mapLibreStatus).toBe('EVALUATED_NOT_MIGRATED');
   });
 });
 

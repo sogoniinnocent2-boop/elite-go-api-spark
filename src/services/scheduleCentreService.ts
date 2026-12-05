@@ -10,6 +10,7 @@ import {
   tripWindow,
 } from './scheduleReservation';
 import { runJourneyGuardScan } from './journeyGuardService';
+import { deriveLifecycleStage } from './tripLifecycleView';
 
 function publicTrip(id: string, t: FirebaseFirestore.DocumentData) {
   const scheduledFor = typeof t.scheduledFor === 'number' ? t.scheduledFor : null;
@@ -97,6 +98,33 @@ function publicTrip(id: string, t: FirebaseFirestore.DocumentData) {
     countdownMs: scheduledFor != null ? Math.max(0, scheduledFor - Date.now()) : null,
     liveDispatchLeadMs: SCHEDULE_LIVE_DISPATCH_LEAD_MS,
     earlyArriveMs: SCHEDULE_EARLY_ARRIVE_MS,
+    lifecycleStage: deriveLifecycleStage({
+      status: t.status,
+      assignmentStatus: t.assignmentStatus,
+      driverUid: t.driverUid,
+    }),
+    scheduledProgressStage: deriveLifecycleStage({
+      status: t.status,
+      assignmentStatus: t.assignmentStatus,
+      driverUid: t.driverUid,
+    }),
+    pendingEditStatus:
+      t.pendingEdit && typeof t.pendingEdit === 'object'
+        ? String((t.pendingEdit as { status?: string }).status || '') || null
+        : null,
+    pendingEditRequestedAt:
+      t.pendingEdit && typeof (t.pendingEdit as { requestedAt?: number }).requestedAt === 'number'
+        ? (t.pendingEdit as { requestedAt: number }).requestedAt
+        : null,
+    pendingFareProposalStatus:
+      t.pendingFareProposal && typeof t.pendingFareProposal === 'object'
+        ? String((t.pendingFareProposal as { status?: string }).status || '') || null
+        : null,
+    pendingFareProposalZar:
+      t.pendingFareProposal &&
+      typeof (t.pendingFareProposal as { proposedFareZar?: number }).proposedFareZar === 'number'
+        ? (t.pendingFareProposal as { proposedFareZar: number }).proposedFareZar
+        : null,
     timeline: buildTimeline(t),
   };
 }
@@ -243,18 +271,26 @@ export async function adminScheduleOverview() {
   );
   const reserved = rows.filter((r) => r.assignmentStatus === 'RESERVED' || r.assignmentStatus === 'CONFIRMED');
   const live = rows.filter((r) => ['ACCEPTED', 'ARRIVED', 'IN_PROGRESS'].includes(String(r.status)));
+  const pendingEdits = rows.filter((r) => r.pendingEditStatus === 'PENDING_DRIVER_APPROVAL');
+  const pendingFareProposals = rows.filter((r) => !!r.pendingFareProposalStatus);
   return {
     counts: {
       total: rows.length,
       unassigned: unassigned.length,
       reserved: reserved.length,
       live: live.length,
+      pendingEdits: pendingEdits.length,
+      pendingFareProposals: pendingFareProposals.length,
       journeyGuardAlerts: guard.alerts.length,
     },
     unassigned: unassigned.slice(0, 40),
     reserved: reserved.slice(0, 40),
     live: live.slice(0, 40),
+    pendingEdits: pendingEdits.slice(0, 40),
+    pendingFareProposals: pendingFareProposals.slice(0, 40),
     journeyGuard: guard.alerts,
     cityToCityNote: 'City to City schedule bookings are distinct from Elite Taxi Long Distance.',
+    opsNote:
+      'pendingEdits / pendingFareProposals are derived from authoritative trip fields — not client-only UI state.',
   };
 }
