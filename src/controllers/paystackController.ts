@@ -157,6 +157,33 @@ export async function verifyPaystackPayment(req: AuthenticatedRequest, res: Resp
       mode: verified.mode,
     });
 
+    // M6 notifications only after authoritative apply (skip pure replays).
+    if (applied.applied && !applied.replayed) {
+      try {
+        const { notifyPaymentEvent } = await import('../services/notificationService');
+        const intentUid = intent.exists ? String(intent.data()?.uid || uid) : uid;
+        if (verified.paid) {
+          await notifyPaymentEvent(
+            intentUid,
+            'PASSENGER',
+            'PAYMENT_SUCCESS',
+            verified.reference,
+            'Your payment was confirmed. Open Elite Go for the receipt when available.'
+          );
+        } else {
+          await notifyPaymentEvent(
+            intentUid,
+            'PASSENGER',
+            'PAYMENT_FAILED',
+            verified.reference,
+            'Payment was not successful. You can retry from Elite Go.'
+          );
+        }
+      } catch {
+        /* never fail verify because of notification */
+      }
+    }
+
     res.status(200).json({
       reference: verified.reference,
       providerStatus: verified.status,
@@ -167,15 +194,63 @@ export async function verifyPaystackPayment(req: AuthenticatedRequest, res: Resp
       applied: applied.applied,
       replayed: applied.replayed,
       ledgerStatus: applied.status,
-      collectedLive: verified.mode === 'LIVE' && verified.paid ? false : false, // gate still false in code path honesty
+      collectedLive: false, // LIVE_CHARGING_ENABLED remains false — never invent live collection
       reason: applied.reason || null,
       note: verified.paid
         ? verified.mode === 'TEST'
           ? 'TEST success recorded. Not live settlement.'
           : 'Provider reports success — live settlement requires LIVE_CHARGING_ENABLED.'
-        : 'Payment not successful at provider.',
+        : 'Payment not successful at provider. Browser return alone is never treated as paid.',
     });
   } catch (err: any) {
     clientError(res, err);
   }
+}
+
+/**
+ * GET /api/v1/payments/methods — honesty: only methods that can actually process.
+ * CASH always; Paystack only when TEST/LIVE callable; Card/PayShap only when readiness says so.
+ */
+export async function listPaymentMethods(req: AuthenticatedRequest, res: Response): Promise<void> {
+  const summary = paystackReadinessSummary();
+  const { paymentProviderReadiness } = await import('../platform/paymentProviderReadiness');
+  const rails = paymentProviderReadiness();
+  const methods: Array<Record<string, unknown>> = [
+    {
+      id: 'CASH',
+      label: 'Cash',
+      available: true,
+      note: 'Pay the driver on the trip. Platform commission is tracked separately for the driver.',
+    },
+  ];
+  if (summary.mode === 'TEST' || summary.mode === 'LIVE') {
+    methods.push({
+      id: 'PAYSTACK',
+      label: summary.mode === 'TEST' ? 'Card (Paystack TEST)' : 'Card (Paystack)',
+      available: true,
+      mode: summary.mode,
+      liveChargingEnabled: summary.liveChargingEnabled,
+      note: summary.note,
+    });
+  } else {
+    methods.push({
+      id: 'PAYSTACK',
+      label: 'Card (Paystack)',
+      available: false,
+      mode: summary.mode,
+      note: summary.note,
+    });
+  }
+  // Do not advertise Card/PayShap as selectable unless live/sandbox path is actually usable for trips.
+  if (rails.rails.CARD.mode === 'LIVE_ENABLED') {
+    methods.push({ id: 'CARD', label: 'Card', available: true, mode: rails.rails.CARD.mode });
+  }
+  if (rails.rails.PAYSHAP.mode === 'LIVE_ENABLED') {
+    methods.push({ id: 'PAYSHAP', label: 'PayShap', available: true, mode: rails.rails.PAYSHAP.mode });
+  }
+  res.status(200).json({
+    methods: methods.filter((m) => m.available === true || m.id === 'PAYSTACK'),
+    liveChargingEnabled: summary.liveChargingEnabled,
+    note: 'Unavailable rails are omitted or marked available=false. Client must not invent payment success.',
+  });
 }

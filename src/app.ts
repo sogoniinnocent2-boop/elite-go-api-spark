@@ -28,6 +28,7 @@ import {
   getPaystackStatus,
   initializePaystackPayment,
   verifyPaystackPayment,
+  listPaymentMethods,
 } from './controllers/paystackController';
 import { authenticate } from './middleware/auth';
 import { buildHealthPayload } from './platform/healthSnapshot';
@@ -89,6 +90,9 @@ app.use('/api/v1/admin', adminRoutes);
 app.use('/api/v1/financial', financialRoutes);
 // Paystack TEST MODE — secret stays on server; Android only opens authorizationUrl.
 app.get('/api/v1/payments/paystack/status', authenticate, getPaystackStatus);
+app.get('/api/v1/payments/methods', authenticate, (req, res, next) => {
+  void listPaymentMethods(req as any, res).catch(next);
+});
 app.post('/api/v1/payments/paystack/initialize', authenticate, (req, res, next) => {
   void initializePaystackPayment(req as any, res).catch(next);
 });

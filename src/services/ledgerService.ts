@@ -87,6 +87,48 @@ export async function getOrCreateWallet(driverUid: string): Promise<DriverWallet
  * Records a financial transaction and atomically updates the driver's wallet.
  * Idempotent — duplicate calls with the same key return the existing entry.
  */
+/** Pure validation — used by tests and before any wallet mutation. */
+export function assertIntegerCents(amountCents: number, field = 'amountCents'): void {
+  if (!Number.isInteger(amountCents)) {
+    throw new Error(`[Ledger] ${field} must be an integer, got ${amountCents}`);
+  }
+}
+
+export function assertNonZeroIntegerCents(amountCents: number, field = 'amountCents'): void {
+  assertIntegerCents(amountCents, field);
+  if (amountCents === 0) {
+    throw new Error(`[Ledger] ${field} must be non-zero`);
+  }
+}
+
+/**
+ * Linked reversal / adjustment — never silently edit a prior posted entry.
+ * amountCents is the wallet delta (positive credit, negative debit).
+ */
+export async function recordLinkedCorrection(params: {
+  driverUid: string;
+  type: 'REVERSAL' | 'ADJUSTMENT';
+  amountCents: number;
+  description: string;
+  relatedTransactionId: string;
+  tripId?: string;
+  withdrawalId?: string;
+  paymentMethod?: PaymentMethod;
+  idempotencyKey: string;
+}): Promise<LedgerTransaction> {
+  if (!params.relatedTransactionId || params.relatedTransactionId.trim().length < 4) {
+    throw new Error('[Ledger] relatedTransactionId is required for REVERSAL/ADJUSTMENT');
+  }
+  assertNonZeroIntegerCents(params.amountCents);
+  return recordTransaction(params.driverUid, params.type, params.amountCents, params.description, {
+    tripId: params.tripId,
+    withdrawalId: params.withdrawalId,
+    relatedTransactionId: params.relatedTransactionId.trim(),
+    paymentMethod: params.paymentMethod,
+    idempotencyKey: params.idempotencyKey,
+  });
+}
+
 export async function recordTransaction(
   driverUid: string,
   type: TransactionType,
@@ -101,8 +143,14 @@ export async function recordTransaction(
     status?: TransactionStatus;
   } = {}
 ): Promise<LedgerTransaction> {
-  if (!Number.isInteger(amountCents)) {
-    throw new Error(`[Ledger] amountCents must be an integer, got ${amountCents}`);
+  assertIntegerCents(amountCents);
+  if (type === 'REVERSAL' || type === 'ADJUSTMENT') {
+    assertNonZeroIntegerCents(amountCents);
+  }
+  if ((type === 'REVERSAL' || type === 'ADJUSTMENT') && options.relatedTransactionId != null) {
+    if (String(options.relatedTransactionId).trim().length < 4) {
+      throw new Error('[Ledger] relatedTransactionId must be at least 4 characters when provided');
+    }
   }
 
   const idempotencyKey = options.idempotencyKey ?? `${type}-${driverUid}-${options.tripId ?? 'no-trip'}-${Date.now()}`;

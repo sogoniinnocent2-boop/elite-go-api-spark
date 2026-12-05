@@ -307,6 +307,34 @@ export async function updateSupportCaseStatus(req: AuthenticatedRequest, res: Re
 
   await logAdminAction(adminUid, `UPDATE_SUPPORT_STATUS_${newStatus}`, 'support_cases', trimmedCaseId, { status: newStatus });
 
+  try {
+    const caseData = caseSnap.data() || {};
+    const { notifySupportCaseEvent } = await import('../services/notificationService');
+    const kind =
+      newStatus === 'RESOLVED' || newStatus === 'CLOSED' ? 'RESOLVED' : 'UPDATED';
+    const passengerUid = caseData.passengerUid ? String(caseData.passengerUid) : '';
+    const driverUid = caseData.driverUid ? String(caseData.driverUid) : '';
+    const reporterUid = caseData.reporterUid
+      ? String(caseData.reporterUid)
+      : passengerUid || driverUid;
+    const reporterRole =
+      String(caseData.reporterRole || '').toUpperCase() === 'DRIVER' || (!!driverUid && !passengerUid)
+        ? 'DRIVER'
+        : 'PASSENGER';
+    if (reporterUid) {
+      await notifySupportCaseEvent({
+        caseId: trimmedCaseId,
+        recipientUid: reporterUid,
+        recipientRole: reporterRole as 'PASSENGER' | 'DRIVER',
+        category: String(caseData.category || ''),
+        status: newStatus,
+        kind,
+      });
+    }
+  } catch (err: any) {
+    console.warn('[updateSupportCaseStatus] notify failed:', err?.message);
+  }
+
   res.status(200).json({ success: true, caseId: trimmedCaseId, status: newStatus });
 }
 

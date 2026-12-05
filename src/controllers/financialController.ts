@@ -14,6 +14,7 @@ import {
   EARLY_CASHOUT_FEE_CENTS,
   reviewWithdrawal,
   listWithdrawalsForAdmin,
+  payoutProviderReadiness,
 } from '../services/cashOutService';
 import { getDriverStatements, resendStatementEmail } from '../services/statementService';
 import {
@@ -37,13 +38,15 @@ export async function getBalance(req: Request, res: Response): Promise<void> {
     const wallet = await getDriverBalance(driverUid);
     const isThursday = isThursdayInJohannesburg();
     const nextThursday = nextThursdayMidnightJoziMs();
+    const payoutProvider = payoutProviderReadiness();
     res.json({
       ...wallet,
       cashOutInfo: {
         isThursdayCashOut: isThursday,
         earlyFeeCents: isThursday ? 0 : EARLY_CASHOUT_FEE_CENTS,
         nextFreeCashOutMs: isThursday ? null : nextThursday,
-      }
+      },
+      payoutProvider,
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -79,13 +82,18 @@ export async function withdrawFunds(req: Request, res: Response): Promise<void> 
 
   const key = idempotencyKey.trim();
   try {
+    const readiness = payoutProviderReadiness();
     const withdrawal = await requestWithdrawal(driverUid, amountCents, key);
     // Submit to provider queue — remains PROCESSING until provider confirms.
     // Never mark PAID here without provider evidence.
     const submitted = await submitWithdrawalToProvider(withdrawal.withdrawalId);
     res.json({
       withdrawal: submitted,
-      note: 'Withdrawal reserved from available (settled) balance. Marked PAID only after payment-provider confirmation.',
+      payoutProvider: readiness,
+      note:
+        readiness.status === 'UNAVAILABLE'
+          ? 'Withdrawal reserved from available balance. Bank transfer provider UNAVAILABLE — not paid.'
+          : 'Withdrawal reserved from available (settled) balance. Marked PAID only after payment-provider confirmation.',
     });
   } catch (err: any) {
     const status = err.message?.startsWith('Insufficient') ? 422 : 400;
@@ -326,6 +334,109 @@ export async function reviewAdminWithdrawal(req: Request, res: Response): Promis
   } catch (err: any) {
     const code = String(err.message || '').startsWith('NOT_FOUND') ? 404 : 409;
     res.status(code).json({ error: err.message });
+  }
+}
+
+// ── Trip refunds (M7) ─────────────────────────────────────────────────────────
+export async function requestAdminTripRefund(req: Request, res: Response): Promise<void> {
+  const adminUid = (req as any).uid || (req as any).user?.uid;
+  if (!adminUid || !(await assertAdmin(adminUid))) {
+    res.status(403).json({ error: 'Forbidden.' });
+    return;
+  }
+  try {
+    const {
+      requestTripRefund,
+      submitTripRefundToProvider,
+    } = await import('../services/tripRefundService');
+    const tripId = String(req.body?.tripId || '').trim();
+    const amountCents = Number(req.body?.amountCents);
+    const reason = String(req.body?.reason || 'Admin refund');
+    const idempotencyKey = String(req.body?.idempotencyKey || '').trim();
+    const { refund, created } = await requestTripRefund({
+      tripId,
+      requesterUid: adminUid,
+      requesterRole: 'FOUNDER',
+      amountCents,
+      reason,
+      idempotencyKey,
+    });
+    let next = refund;
+    if (created && req.body?.submitToProvider === true) {
+      next = await submitTripRefundToProvider(refund.refundId);
+    }
+    res.status(created ? 201 : 200).json({ refund: next, created, paid: false });
+  } catch (err: any) {
+    const msg = String(err.message || '');
+    const status = msg.startsWith('NOT_FOUND')
+      ? 404
+      : msg.startsWith('PERMISSION')
+        ? 403
+        : msg.startsWith('FAILED_PRECONDITION') || msg.includes('exceeds')
+          ? 422
+          : 400;
+    res.status(status).json({ error: msg });
+  }
+}
+
+export async function confirmAdminTripRefund(req: Request, res: Response): Promise<void> {
+  const adminUid = (req as any).uid || (req as any).user?.uid;
+  if (!adminUid || !(await assertAdmin(adminUid))) {
+    res.status(403).json({ error: 'Forbidden.' });
+    return;
+  }
+  try {
+    const { confirmTripRefundWithEvidence } = await import('../services/tripRefundService');
+    const refund = await confirmTripRefundWithEvidence({
+      refundId: String(req.params.id),
+      adminUid,
+      providerRefundReference: String(req.body?.providerRefundReference || ''),
+      evidenceNote: req.body?.evidenceNote ? String(req.body.evidenceNote) : undefined,
+    });
+    res.json({
+      refund,
+      collectedLive: false,
+      note: 'Refund recorded with evidence. LIVE_CHARGING_ENABLED=false — not live bank settlement.',
+    });
+  } catch (err: any) {
+    const msg = String(err.message || '');
+    const status = msg.startsWith('NOT_FOUND') ? 404 : 400;
+    res.status(status).json({ error: msg });
+  }
+}
+
+export async function listStuckTrips(req: Request, res: Response): Promise<void> {
+  const adminUid = (req as any).uid || (req as any).user?.uid;
+  if (!adminUid || !(await assertAdmin(adminUid))) {
+    res.status(403).json({ error: 'Forbidden.' });
+    return;
+  }
+  try {
+    const { listStuckTripsForReview } = await import('../services/stuckTripDetectionService');
+    const flags = await listStuckTripsForReview(40);
+    res.json({
+      stuckTrips: flags,
+      note: 'Detection only — REVIEW_ONLY. No automatic cancel, complete, refund or payout.',
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+export async function listAdminTripRefunds(req: Request, res: Response): Promise<void> {
+  const adminUid = (req as any).uid || (req as any).user?.uid;
+  if (!adminUid || !(await assertAdmin(adminUid))) {
+    res.status(403).json({ error: 'Forbidden.' });
+    return;
+  }
+  try {
+    const { listTripRefundsForAdmin } = await import('../services/tripRefundService');
+    const statusFilter = req.query.status ? String(req.query.status).toUpperCase() : null;
+    let refunds = await listTripRefundsForAdmin(80);
+    if (statusFilter) refunds = refunds.filter((r) => r.status === statusFilter);
+    res.json({ refunds, payoutProvider: payoutProviderReadiness() });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
   }
 }
 

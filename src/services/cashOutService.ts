@@ -5,13 +5,47 @@
  * Early cash-out: R3 fee (300 cents) applies on any other day.
  * Failed withdrawals: no fee applied.
  * Idempotency: prevents duplicate withdrawal requests.
- * No real payouts are executed — provider integration is stubbed.
+ * Bank transfer provider is UNAVAILABLE until PAYOUT_PROVIDER_ENABLED + credentials.
+ * Never mark PAID without provider evidence (confirmWithdrawalPaid).
  */
 
 import { db } from '../config/firebase';
 import crypto from 'crypto';
 import { recordTransaction } from './ledgerService';
 import { assertNotProductionForEmulatorShortcut, isProductionRuntime } from './runtimeMode';
+import { LIVE_CHARGING_ENABLED } from '../platform/liveGates';
+
+/** Pure readiness — bank/Paystack transfer to driver. */
+export function payoutProviderReadiness(): {
+  status: 'UNAVAILABLE' | 'SANDBOX_ONLY' | 'LIVE_BLOCKED' | 'LIVE_ENABLED';
+  bankTransferConfigured: boolean;
+  note: string;
+} {
+  const bankConfigured =
+    !!process.env.PAYOUT_PROVIDER_ENABLED &&
+    String(process.env.PAYOUT_PROVIDER_ENABLED).toLowerCase() === 'true' &&
+    !!String(process.env.PAYOUT_PROVIDER_API_KEY || '').trim();
+  if (!bankConfigured) {
+    return {
+      status: 'UNAVAILABLE',
+      bankTransferConfigured: false,
+      note:
+        'Driver bank transfer provider UNAVAILABLE. Withdrawals reserve ledger balance and await admin review; funds are not paid until a configured provider confirms.',
+    };
+  }
+  if (!LIVE_CHARGING_ENABLED) {
+    return {
+      status: 'SANDBOX_ONLY',
+      bankTransferConfigured: true,
+      note: 'Payout provider credentials present but LIVE_CHARGING_ENABLED=false — no live bank transfers.',
+    };
+  }
+  return {
+    status: 'LIVE_ENABLED',
+    bankTransferConfigured: true,
+    note: 'Live payout provider enabled — still requires provider confirmation before PAID.',
+  };
+}
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -194,10 +228,21 @@ export async function submitWithdrawalToProvider(withdrawalId: string): Promise<
   if (w.status !== 'PENDING' && w.status !== 'PROCESSING') {
     throw new Error(`Withdrawal is already in status: ${w.status}.`);
   }
+  const readiness = payoutProviderReadiness();
   if (w.status === 'PENDING') {
-    await ref.update({ status: 'PROCESSING', submittedAt: Date.now() });
+    await ref.update({
+      status: 'PROCESSING',
+      submittedAt: Date.now(),
+      payoutProviderStatus: readiness.status,
+      payoutProviderNote: readiness.note,
+      // Explicit: reservation ≠ bank credit
+      payoutClaim: readiness.status === 'UNAVAILABLE' ? 'UNAVAILABLE' : 'AWAITING_PROVIDER',
+    });
   }
-  return { ...w, status: 'PROCESSING' };
+  return {
+    ...w,
+    status: 'PROCESSING',
+  };
 }
 
 /**

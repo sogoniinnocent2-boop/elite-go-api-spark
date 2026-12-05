@@ -700,6 +700,12 @@ export async function acceptTripRequest(tripId: string, driverUid: string) {
   const preSnap = await db.collection('trips').doc(tripId).get();
   if (!preSnap.exists) throw new Error('NOT_FOUND: Trip not found.');
   const pre = preSnap.data()!;
+  // Soft idempotency: same driver already assigned — return current state (no re-notify).
+  {
+    const { softAcceptIfAlreadyAssigned } = await import('./tripTransitionIdempotency');
+    const replay = softAcceptIfAlreadyAssigned(tripId, driverUid, pre);
+    if (replay) return replay;
+  }
   const durationMs =
     typeof pre.estimatedDurationMs === 'number' && pre.estimatedDurationMs > 0
       ? pre.estimatedDurationMs
@@ -761,6 +767,11 @@ export async function acceptTripRequest(tripId: string, driverUid: string) {
       throw new Error('FAILED_PRECONDITION: Trip request has expired.');
     }
 
+    {
+      const { softAcceptIfAlreadyAssigned } = await import('./tripTransitionIdempotency');
+      const replay = softAcceptIfAlreadyAssigned(tripId, driverUid, data);
+      if (replay) return replay;
+    }
     const openStatuses = ['REQUESTED', 'SCHEDULED'];
     if (!openStatuses.includes(String(data.status)) || (data.driverUid != null && data.driverUid !== '')) {
       throw new Error('FAILED_PRECONDITION: Trip is no longer available. It may have been accepted by another driver.');
@@ -837,6 +848,9 @@ export async function acceptTripRequest(tripId: string, driverUid: string) {
       liveDispatch: true,
     };
   }).then(async (result) => {
+    if ((result as { replayed?: boolean }).replayed) {
+      return result; // Soft retry — no duplicate notifications or offer events.
+    }
     let driverName: string | null = null;
     try {
       const dSnap = await db.collection('users').doc(driverUid).get();
@@ -883,6 +897,11 @@ export async function markDriverArrived(tripId: string, driverUid: string) {
     if (data.driverUid !== driverUid) {
       throw new Error('PERMISSION_DENIED: Only the assigned driver can mark arrival.');
     }
+    {
+      const { softArriveIfAlreadyArrived } = await import('./tripTransitionIdempotency');
+      const replay = softArriveIfAlreadyArrived(tripId, driverUid, data);
+      if (replay) return replay;
+    }
     // Reserved future bookings must be promoted to live ACCEPTED before Arrive.
     if (data.status === 'SCHEDULED' || data.assignmentStatus === 'RESERVED') {
       throw Object.assign(
@@ -921,7 +940,9 @@ export async function markDriverArrived(tripId: string, driverUid: string) {
       waitingRateCentsPerMin: WAITING_RATE_CENTS_PER_MIN,
     };
   }).then((result) => {
-    notifyDriverArrived(tripId, result.passengerUid as string).catch(() => {});
+    if (!(result as { replayed?: boolean }).replayed && result.passengerUid) {
+      notifyDriverArrived(tripId, result.passengerUid as string).catch(() => {});
+    }
     return result;
   });
 }
@@ -940,6 +961,11 @@ export async function verifyPickupPinTrusted(tripId: string, driverUid: string, 
 
     if (data.driverUid !== driverUid) {
       throw new Error('PERMISSION_DENIED: Only the assigned driver can verify the pickup PIN.');
+    }
+    {
+      const { softStartIfAlreadyInProgress } = await import('./tripTransitionIdempotency');
+      const replay = softStartIfAlreadyInProgress(tripId, driverUid, data);
+      if (replay) return replay;
     }
     if (data.status !== 'ACCEPTED' && data.status !== 'ARRIVED') {
       throw new Error(`FAILED_PRECONDITION: Trip status must be ACCEPTED or ARRIVED (current: ${data.status}).`);
@@ -988,7 +1014,9 @@ export async function verifyPickupPinTrusted(tripId: string, driverUid: string, 
       waitingChargesCents: waitingSnap.waitingChargesCents,
     };
   }).then((result) => {
-    notifyTripStarted(tripId, result.passengerUid as string).catch(() => {});
+    if (!(result as { replayed?: boolean }).replayed && result.passengerUid) {
+      notifyTripStarted(tripId, result.passengerUid as string).catch(() => {});
+    }
     return result;
   });
 }
@@ -1001,6 +1029,11 @@ export async function completeTripTrusted(tripId: string, driverUid: string) {
     const data = tripSnap.data()!;
     if (data.driverUid !== driverUid) {
       throw new Error('PERMISSION_DENIED: Only the assigned driver can complete the trip.');
+    }
+    {
+      const { softCompleteIfAlreadyCompleted } = await import('./tripTransitionIdempotency');
+      const replay = softCompleteIfAlreadyCompleted(tripId, driverUid, data);
+      if (replay) return replay;
     }
     if (data.status !== 'IN_PROGRESS') {
       throw new Error(`FAILED_PRECONDITION: Trip must be IN_PROGRESS to complete (current: ${data.status}).`);
@@ -1112,12 +1145,30 @@ export async function completeTripTrusted(tripId: string, driverUid: string) {
       tripPaymentMethod,
     };
   }).then(async (result) => {
-    notifyTripCompleted(tripId, result.passengerUid as string, result.finalFare as number).catch(() => {});
+    if ((result as { replayed?: boolean }).replayed) {
+      return result; // Soft retry — ledger / rewards / notifications already applied.
+    }
+    const completed = result as {
+      passengerUid: string;
+      driverUid: string;
+      finalFare: number;
+      finalFareCents: number;
+      commissionAmountCents: number;
+      driverNetCents: number;
+      tripPaymentMethod: 'CASH' | 'ELECTRONIC';
+      commission: { commissionRateType: string };
+    };
+    notifyTripCompleted(
+      tripId,
+      completed.passengerUid,
+      completed.finalFare,
+      completed.driverUid
+    ).catch(() => {});
     // Elite Rewards — idempotent points ledger (no cash value until redemption partner).
     awardTripCompletionPoints(
-      result.passengerUid as string,
+      completed.passengerUid,
       tripId,
-      result.finalFareCents as number
+      completed.finalFareCents
     ).catch(() => {});
 
     // Persist durable financial event first (survives API restart), then attempt ledger write.
@@ -1125,13 +1176,13 @@ export async function completeTripTrusted(tripId: string, driverUid: string) {
     try {
       const event = await enqueueTripFinancialEvent({
         tripId,
-        driverUid: result.driverUid as string,
-        paymentMethod: result.tripPaymentMethod as 'CASH' | 'ELECTRONIC',
-        grossFareCents: result.finalFareCents,
-        commissionAmountCents: result.commissionAmountCents,
-        driverNetCents: result.driverNetCents,
+        driverUid: completed.driverUid,
+        paymentMethod: completed.tripPaymentMethod,
+        grossFareCents: completed.finalFareCents,
+        commissionAmountCents: completed.commissionAmountCents,
+        driverNetCents: completed.driverNetCents,
         tipsCents: 0,
-        commissionRateType: result.commission.commissionRateType,
+        commissionRateType: completed.commission.commissionRateType,
       });
       const processed = await processTripFinancialEvent(event.eventId);
       await db.collection('trips').doc(tripId).set(
@@ -1152,7 +1203,7 @@ export async function completeTripTrusted(tripId: string, driverUid: string) {
     // Campaign progress (idempotent per campaign+trip) — never auto-pays rewards
     try {
       await recordCampaignProgressOnTripCompletion({
-        driverUid: result.driverUid as string,
+        driverUid: completed.driverUid,
         tripId,
         completedAt: Date.now(),
       });
@@ -1161,12 +1212,12 @@ export async function completeTripTrusted(tripId: string, driverUid: string) {
     }
 
     // Referral eligibility re-check for this driver (if they were referred) — never auto-pays
-    evaluateReferralEligibility(result.driverUid as string).catch(() => {});
+    evaluateReferralEligibility(completed.driverUid).catch(() => {});
 
     // Promote next-trip reservation only after current trip is complete (best-effort)
     try {
       const { promoteReservationIfReady } = await import('./driverExcellenceService');
-      await promoteReservationIfReady(result.driverUid as string);
+      await promoteReservationIfReady(completed.driverUid);
     } catch (err) {
       console.error(`[Reservation] Promote failed after trip ${tripId}:`, err);
     }
@@ -1186,6 +1237,11 @@ export async function cancelTripTrusted(
     const tripSnap = await transaction.get(tripRef);
     if (!tripSnap.exists) throw new Error('NOT_FOUND: Trip not found.');
     const data = tripSnap.data()!;
+    {
+      const { softCancelIfAlreadyCancelled } = await import('./tripTransitionIdempotency');
+      const replay = softCancelIfAlreadyCancelled(tripId, actorUid, role, data);
+      if (replay) return { ...replay, rematch: false, cancelledBy: role };
+    }
     const product = resolveBookingProduct({
       bookingType: data.bookingType,
       rideProduct: data.rideProduct,
@@ -2570,6 +2626,29 @@ export async function getTripReceipt(tripId: string, requesterUid: string) {
       : baseFareCents + waitingChargesCents;
   const totalCents = finalFareCents + tipCents;
   const receipt = (data.receipt as Record<string, unknown>) || {};
+  const paymentMethod = String(data.paymentMethod ?? 'CASH').toUpperCase();
+  const paymentStatus = String(data.paymentStatus ?? 'UNPAID').toUpperCase();
+  const paidStatuses = new Set([
+    'PAID',
+    'CAPTURED',
+    'SANDBOX_CAPTURED',
+    'PAYSTACK_TEST_SUCCESS',
+    'REFUNDED',
+    'SANDBOX_REFUNDED',
+    'PARTIALLY_REFUNDED',
+    'SANDBOX_PARTIALLY_REFUNDED',
+  ]);
+  const isCashSettled = paymentMethod === 'CASH' && data.status === 'COMPLETED';
+  const providerConfirmedPaid = paidStatuses.has(paymentStatus);
+  /** Paid receipt only when cash completed or provider/test status confirms — never browser return alone. */
+  const isPaidReceipt = isCashSettled || providerConfirmedPaid;
+  const receiptKind = !isPaidReceipt
+    ? 'UNPAID'
+    : paymentStatus.includes('SANDBOX') ||
+        paymentStatus === 'PAYSTACK_TEST_SUCCESS' ||
+        data.paymentSandbox === true
+      ? 'SANDBOX_PAID'
+      : 'PAID';
 
   return {
     tripId,
@@ -2597,6 +2676,13 @@ export async function getTripReceipt(tripId: string, requesterUid: string) {
     paymentProvider: data.paymentProvider ?? null,
     paymentStatus: data.paymentStatus ?? 'UNPAID',
     paymentSandboxNote: data.paymentSandboxNote ?? null,
+    isPaidReceipt,
+    receiptKind,
+    paidReceiptNote: isPaidReceipt
+      ? receiptKind === 'SANDBOX_PAID'
+        ? 'Sandbox/TEST payment confirmation — not live bank settlement.'
+        : 'Payment confirmed for this receipt.'
+      : 'Payment not confirmed — this is not a paid receipt.',
     driver: driverInfo,
     receipt,
     shareText: buildReceiptShareText({
@@ -2610,6 +2696,7 @@ export async function getTripReceipt(tripId: string, requesterUid: string) {
       paymentMethod: data.paymentMethod ?? 'CASH',
       paymentStatus: data.paymentStatus ?? 'UNPAID',
       completedAt: data.completedAt,
+      receiptKind,
     }),
   };
 }
@@ -2625,10 +2712,17 @@ function buildReceiptShareText(p: {
   paymentMethod: string;
   paymentStatus: string;
   completedAt?: number;
+  receiptKind?: string;
 }): string {
   const zar = (c: number) => `R${(c / 100).toFixed(2)}`;
   const when =
     typeof p.completedAt === 'number' ? new Date(p.completedAt).toISOString() : '';
+  const kindNote =
+    p.receiptKind === 'UNPAID'
+      ? 'Payment not confirmed'
+      : p.receiptKind === 'SANDBOX_PAID'
+        ? 'TEST/sandbox payment'
+        : null;
   return [
     'Elite Go trip receipt',
     `Trip: ${p.tripId}`,
@@ -2640,6 +2734,7 @@ function buildReceiptShareText(p: {
     p.tipCents > 0 ? `Tip: ${zar(p.tipCents)}` : null,
     `Total: ${zar(p.totalCents)}`,
     `Payment: ${p.paymentMethod} (${p.paymentStatus})`,
+    kindNote,
   ]
     .filter(Boolean)
     .join('\n');

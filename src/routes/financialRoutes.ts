@@ -17,6 +17,10 @@ import {
   confirmSettlement,
   listAdminWithdrawals,
   reviewAdminWithdrawal,
+  requestAdminTripRefund,
+  confirmAdminTripRefund,
+  listAdminTripRefunds,
+  listStuckTrips,
 } from '../controllers/financialController';
 import { getPaymentProviderReadiness } from '../controllers/paymentWebhookController';
 
@@ -41,5 +45,9 @@ router.post('/admin/reconciliation/retry', authenticate, financeAdmin, retryFina
 router.post('/admin/settlements/confirm', authenticate, financeAdmin, confirmSettlement);
 router.get('/admin/withdrawals', authenticate, financeAdmin, listAdminWithdrawals);
 router.post('/admin/withdrawals/:id/review', authenticate, financeAdmin, reviewAdminWithdrawal);
+router.get('/admin/stuck-trips', authenticate, financeAdmin, listStuckTrips);
+router.get('/admin/refunds', authenticate, financeAdmin, listAdminTripRefunds);
+router.post('/admin/refunds', authenticate, financeAdmin, requestAdminTripRefund);
+router.post('/admin/refunds/:id/confirm', authenticate, financeAdmin, confirmAdminTripRefund);
 
 export default router;

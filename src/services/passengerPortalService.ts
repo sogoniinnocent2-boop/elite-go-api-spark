@@ -595,6 +595,14 @@ export async function submitTripRating(passengerUid: string, body: {
       createdAt: record.createdAt
     });
   }
+  if (trip.driverUid) {
+    try {
+      const { notifyRatingReceived } = await import('./notificationService');
+      await notifyRatingReceived(body.tripId, String(trip.driverUid), 'DRIVER');
+    } catch (err) {
+      console.warn('[submitTripRating] rating notification failed:', (err as Error)?.message);
+    }
+  }
   return { ...record, raterRole: 'PASSENGER' };
 }
 

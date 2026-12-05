@@ -194,11 +194,21 @@ describe('Trip API happy/unhappy paths with mock tokens', () => {
     expect(accept.status).toBe(200);
     expect(accept.body.status).toBe('ACCEPTED');
 
-    const race = await request(app)
+    // Same driver retry is soft-idempotent (M8): returns current ACCEPTED state, not 400.
+    const sameDriverRetry = await request(app)
       .post(`/api/v1/trips/${tripId}/accept`)
       .set('Authorization', `Bearer mock-token-${driver}`)
       .send({});
-    expect(race.status).toBe(400);
+    expect(sameDriverRetry.status).toBe(200);
+    expect(sameDriverRetry.body.status).toBe('ACCEPTED');
+    expect(sameDriverRetry.body.replayed === true || sameDriverRetry.body.note).toBeTruthy();
+
+    // A different driver must still be rejected — ownership is not weakened.
+    const race = await request(app)
+      .post(`/api/v1/trips/${tripId}/accept`)
+      .set('Authorization', `Bearer mock-token-${otherDriver}`)
+      .send({});
+    expect([400, 403, 409]).toContain(race.status);
 
     const arrive = await request(app)
       .post(`/api/v1/trips/${tripId}/arrive`)

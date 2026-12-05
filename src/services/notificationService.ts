@@ -14,7 +14,11 @@ import { admin, db } from '../config/firebase';
 import { FieldValue } from 'firebase-admin/firestore';
 import crypto from 'crypto';
 import { channelForEvent, categoryForEvent, screenHintForEvent } from './alertChannels';
-import { evaluateNotificationGate } from './notificationPreferences';
+import { evaluateNotificationGate, getNotificationPreferences } from './notificationPreferences';
+import {
+  isPrivacySensitiveEvent,
+  privacySafePreview,
+} from './notificationEventCatalogue';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -37,7 +41,17 @@ export type NotificationEventType =
   | 'PICKUP_CHANGED'
   | 'SCHEDULED_RIDE_REMINDER'
   | 'CHAT_MESSAGE'
+  | 'CHAT_ACCESS_CHANGED'
   | 'INCOMING_CALL'
+  | 'RATING_REQUESTED'
+  | 'RATING_RECEIVED'
+  | 'SUPPORT_CASE_CREATED'
+  | 'SUPPORT_CASE_UPDATED'
+  | 'SUPPORT_CASE_RESOLVED'
+  | 'LOST_ITEM_CASE_UPDATED'
+  | 'SAFETY_REPORT_RECEIVED'
+  | 'SAFETY_REPORT_UPDATED'
+  | 'SAFETY_REPORT_RESOLVED'
   | 'PAYMENT_SUCCESS'
   | 'PAYMENT_FAILED'
   | 'PAYMENT_REFUND'
@@ -296,6 +310,24 @@ export async function sendNotificationToUser(
     const silent = gate === 'ALLOW_SILENT';
     const tokens = await getActiveTokensForUser(uid);
 
+    // Lock-screen / shade: never leak chat/safety/support detail. Prefer prefs HIDDEN for all.
+    let pushTitle = enriched.title;
+    let pushBody = enriched.body;
+    try {
+      const prefs = await getNotificationPreferences(uid);
+      if (prefs.lockScreenPreview === 'HIDDEN' || isPrivacySensitiveEvent(options.eventType)) {
+        const safe = privacySafePreview(options.eventType);
+        pushTitle = safe.title;
+        pushBody = safe.body;
+      }
+    } catch {
+      if (isPrivacySensitiveEvent(options.eventType)) {
+        const safe = privacySafePreview(options.eventType);
+        pushTitle = safe.title;
+        pushBody = safe.body;
+      }
+    }
+
     if (isEmulatorMode()) {
       await writeNotificationLog(logId, {
         eventType: options.eventType,
@@ -336,8 +368,8 @@ export async function sendNotificationToUser(
       notification: silent
         ? undefined
         : {
-            title: enriched.title,
-            body: enriched.body,
+            title: pushTitle,
+            body: pushBody,
           },
       data: {
         ...enriched.data,
@@ -744,7 +776,8 @@ export async function notifyTripStarted(
 export async function notifyTripCompleted(
   tripId: string,
   passengerUid: string,
-  finalFare: number
+  finalFare: number,
+  driverUid?: string | null
 ): Promise<void> {
   await sendNotificationToUser(
     passengerUid,
@@ -774,6 +807,11 @@ export async function notifyTripCompleted(
       idempotencyKey: `RECEIPT_READY-${tripId}`,
     }
   );
+  // Rating request only when the trip is actually rateable (COMPLETED path).
+  await notifyRatingRequested(tripId, passengerUid, 'PASSENGER');
+  if (driverUid) {
+    await notifyRatingRequested(tripId, driverUid, 'DRIVER');
+  }
 }
 
 export async function notifyTripCancelled(
@@ -1096,6 +1134,158 @@ export async function notifyAccountEvent(
     role,
     { title, body, data: { screen: 'Account' } },
     { eventType: kind, subjectId, idempotencyKey: `${kind}-${uid}-${subjectId}` }
+  );
+}
+
+/** After COMPLETED — rating CTA is available within the real rating window. */
+export async function notifyRatingRequested(
+  tripId: string,
+  recipientUid: string,
+  recipientRole: 'PASSENGER' | 'DRIVER'
+): Promise<void> {
+  if (!recipientUid) return;
+  const screen = recipientRole === 'DRIVER' ? 'DriverRatePassenger' : 'PassengerRateTrip';
+  await sendNotificationToUser(
+    recipientUid,
+    recipientRole,
+    {
+      title: 'Rate your trip',
+      body:
+        recipientRole === 'DRIVER'
+          ? 'Your trip is complete. You can rate the passenger in Elite Go.'
+          : 'Your trip is complete. You can rate your driver in Elite Go.',
+      data: { screen, tripId },
+    },
+    {
+      tripId,
+      eventType: 'RATING_REQUESTED',
+      idempotencyKey: `RATING_REQUESTED-${tripId}-${recipientRole}`,
+    }
+  );
+}
+
+/** Counterpart was rated — never include free-text comments in push. */
+export async function notifyRatingReceived(
+  tripId: string,
+  recipientUid: string,
+  recipientRole: 'PASSENGER' | 'DRIVER'
+): Promise<void> {
+  if (!recipientUid) return;
+  await sendNotificationToUser(
+    recipientUid,
+    recipientRole,
+    {
+      title: 'New trip rating',
+      body: 'You received a rating for a recent Elite Go trip.',
+      data: { screen: recipientRole === 'DRIVER' ? 'DriverHome' : 'PassengerHome', tripId },
+    },
+    {
+      tripId,
+      eventType: 'RATING_RECEIVED',
+      idempotencyKey: `RATING_RECEIVED-${tripId}-${recipientRole}`,
+    }
+  );
+}
+
+export async function notifySupportCaseEvent(input: {
+  caseId: string;
+  recipientUid: string;
+  recipientRole: 'PASSENGER' | 'DRIVER';
+  category?: string | null;
+  status: string;
+  kind: 'CREATED' | 'UPDATED' | 'RESOLVED';
+}): Promise<void> {
+  if (!input.recipientUid) return;
+  const cat = String(input.category || '').toUpperCase();
+  const isLost = cat === 'LOST_ITEM';
+  const isSafety =
+    cat.startsWith('SAFETY') ||
+    [
+      'PERSONAL_SAFETY',
+      'HARASSMENT',
+      'PHYSICAL_INCIDENT',
+      'DANGEROUS_DRIVING',
+      'VEHICLE_DRIVER_CONCERN',
+      'ROUTE_TRIP_SAFETY',
+      'THEFT_PROPERTY',
+      'EMERGENCY',
+      'OTHER_SAFETY',
+    ].includes(cat);
+
+  let eventType: NotificationEventType = 'SUPPORT_CASE_UPDATED';
+  if (input.kind === 'CREATED') {
+    eventType = isSafety ? 'SAFETY_REPORT_RECEIVED' : 'SUPPORT_CASE_CREATED';
+  } else if (input.kind === 'RESOLVED') {
+    eventType = isSafety ? 'SAFETY_REPORT_RESOLVED' : isLost ? 'LOST_ITEM_CASE_UPDATED' : 'SUPPORT_CASE_RESOLVED';
+  } else if (isLost) {
+    eventType = 'LOST_ITEM_CASE_UPDATED';
+  } else if (isSafety) {
+    eventType = 'SAFETY_REPORT_UPDATED';
+  }
+
+  const titles: Record<string, string> = {
+    SUPPORT_CASE_CREATED: 'Support case received',
+    SUPPORT_CASE_UPDATED: 'Support case update',
+    SUPPORT_CASE_RESOLVED: 'Support case resolved',
+    LOST_ITEM_CASE_UPDATED: 'Lost item case update',
+    SAFETY_REPORT_RECEIVED: 'Safety report received',
+    SAFETY_REPORT_UPDATED: 'Safety report update',
+    SAFETY_REPORT_RESOLVED: 'Safety report resolved',
+  };
+  const bodies: Record<string, string> = {
+    SUPPORT_CASE_CREATED: 'Your support case was recorded. Elite Go operations will review it.',
+    SUPPORT_CASE_UPDATED: 'Your support case has an update. Open Elite Go for status.',
+    SUPPORT_CASE_RESOLVED: 'Your support case was marked resolved.',
+    LOST_ITEM_CASE_UPDATED: 'Your lost-item case has an update. Recovery is not guaranteed.',
+    SAFETY_REPORT_RECEIVED:
+      'Your safety report was recorded for Elite Go operations. Elite Go does not contact emergency services.',
+    SAFETY_REPORT_UPDATED: 'Your safety report has an update. Open Elite Go for status.',
+    SAFETY_REPORT_RESOLVED: 'Your safety report was marked resolved.',
+  };
+
+  await sendNotificationToUser(
+    input.recipientUid,
+    input.recipientRole,
+    {
+      title: titles[eventType] || 'Support update',
+      body: bodies[eventType] || 'Your support case has an update.',
+      data: {
+        screen: isSafety ? 'Safety' : 'Support',
+        caseId: input.caseId,
+        status: input.status,
+      },
+    },
+    {
+      eventType,
+      subjectId: input.caseId,
+      idempotencyKey: `${eventType}-${input.caseId}-${input.status}-${input.kind}`,
+    }
+  );
+}
+
+export async function notifyChatAccessChanged(
+  tripId: string,
+  recipientUid: string,
+  recipientRole: 'PASSENGER' | 'DRIVER',
+  access: 'READ_ONLY' | 'CLOSED'
+): Promise<void> {
+  if (!recipientUid) return;
+  await sendNotificationToUser(
+    recipientUid,
+    recipientRole,
+    {
+      title: access === 'CLOSED' ? 'Trip chat closed' : 'Trip chat is read-only',
+      body:
+        access === 'CLOSED'
+          ? 'Messaging for this trip is no longer available.'
+          : 'You can still read messages for a limited time. Sending is closed.',
+      data: { screen: recipientRole === 'DRIVER' ? 'DriverHome' : 'PassengerHome', tripId },
+    },
+    {
+      tripId,
+      eventType: 'CHAT_ACCESS_CHANGED',
+      idempotencyKey: `CHAT_ACCESS_CHANGED-${tripId}-${access}-${recipientRole}`,
+    }
   );
 }
 

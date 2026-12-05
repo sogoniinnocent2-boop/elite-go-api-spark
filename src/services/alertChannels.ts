@@ -64,9 +64,13 @@ export function channelForEvent(eventType: string): AndroidChannelId {
     case 'ELITE_COURIER_CANCELLED':
       return 'eg_ride_updates_v2';
     case 'CHAT_MESSAGE':
+    case 'CHAT_ACCESS_CHANGED':
       return 'eg_messages_v2';
     case 'INCOMING_CALL':
       return 'eg_calls_v2';
+    case 'RATING_REQUESTED':
+    case 'RATING_RECEIVED':
+      return 'eg_ride_updates_v2';
     case 'PAYMENT_SUCCESS':
     case 'PAYMENT_FAILED':
     case 'PAYMENT_REFUND':
@@ -83,12 +87,19 @@ export function channelForEvent(eventType: string): AndroidChannelId {
     case 'SAFETY_SOS':
     case 'SAFETY_UPDATE':
     case 'SAFETY_OPS':
+    case 'SAFETY_REPORT_RECEIVED':
+    case 'SAFETY_REPORT_UPDATED':
+    case 'SAFETY_REPORT_RESOLVED':
       return 'eg_safety_emergency_v2';
     case 'ACCOUNT_VERIFICATION':
     case 'DOCUMENT_EXPIRY':
     case 'SUBSCRIPTION_REMINDER':
     case 'INSPECTION_UPDATE':
       return 'eg_account_verification_v2';
+    case 'SUPPORT_CASE_CREATED':
+    case 'SUPPORT_CASE_UPDATED':
+    case 'SUPPORT_CASE_RESOLVED':
+    case 'LOST_ITEM_CASE_UPDATED':
     case 'BROADCAST_ANNOUNCEMENT':
     case 'FOUNDER_REPLY':
     case 'SERVICE_FAILURE':
@@ -122,8 +133,20 @@ export function categoryForEvent(eventType: string): AlertCategory {
 export function screenHintForEvent(eventType: string, role: string): string {
   if (eventType.startsWith('TAXI_') || eventType.startsWith('FLEET_')) return 'TaxiHome';
   if (eventType.startsWith('SAFETY_')) return role === 'ADMIN' ? 'AdminSafety' : 'Safety';
-  if (eventType.startsWith('PAYMENT_') || eventType === 'EARNINGS_UPDATE') return 'Wallet';
-  if (eventType === 'CHAT_MESSAGE') return 'TripChat';
+  if (eventType.startsWith('PAYMENT_') || eventType === 'EARNINGS_UPDATE' || eventType === 'RECEIPT_READY') {
+    return 'Wallet';
+  }
+  if (eventType === 'CHAT_MESSAGE' || eventType === 'CHAT_ACCESS_CHANGED') return 'TripChat';
+  if (eventType === 'RATING_REQUESTED') {
+    return role === 'DRIVER' ? 'DriverRatePassenger' : 'PassengerRateTrip';
+  }
+  if (eventType === 'RATING_RECEIVED') return role === 'DRIVER' ? 'DriverHome' : 'PassengerHome';
+  if (
+    eventType.startsWith('SUPPORT_') ||
+    eventType === 'LOST_ITEM_CASE_UPDATED'
+  ) {
+    return 'Support';
+  }
   if (eventType === 'TRIP_REQUESTED') return 'DriverHome';
   if (eventType.startsWith('ELITE_SEND_') || eventType.startsWith('ELITE_COURIER_')) {
     return role === 'DRIVER' ? 'DriverHome' : 'PassengerHome';

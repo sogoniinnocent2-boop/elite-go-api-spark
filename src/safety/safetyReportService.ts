@@ -165,6 +165,22 @@ export async function createSafetyLinkedSupportCase(input: CreateSafetySupportCa
 
   await db.collection('support_cases').doc(id).set(record);
   await storeIdempotency(input.idempotencyKey, id);
+
+  // Ack to reporter only — never claim emergency dispatch. Skip when idempotent replay.
+  try {
+    const { notifySupportCaseEvent } = await import('../services/notificationService');
+    await notifySupportCaseEvent({
+      caseId: id,
+      recipientUid: input.reporterUid,
+      recipientRole: input.reporterRole,
+      category: String(record.category || ''),
+      status: 'OPEN',
+      kind: 'CREATED',
+    });
+  } catch (err) {
+    console.warn('[createSafetyLinkedSupportCase] notify failed:', (err as Error)?.message);
+  }
+
   return record;
 }
 

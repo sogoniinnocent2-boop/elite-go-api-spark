@@ -192,49 +192,54 @@ export async function publishDriverTripLocation(
 ) {
   const validated = validateLocationPing(ping);
   const tripRef = db.collection('trips').doc(tripId);
-  const snap = await tripRef.get();
-  if (!snap.exists) {
-    throw new DriverTripLocationError(404, 'TRIP_NOT_FOUND', 'Trip not found.');
-  }
-  const data = snap.data() || {};
-  if (data.driverUid !== driverUid) {
-    throw new DriverTripLocationError(403, 'NOT_ASSIGNED', 'You are not the assigned driver for this trip.');
-  }
-  if (!ACTIVE.has(String(data.status || ''))) {
-    throw new DriverTripLocationError(
-      409,
-      'TRIP_NOT_ACTIVE',
-      'Live location is only accepted for ACCEPTED, ARRIVED or IN_PROGRESS trips.'
-    );
-  }
-  assertNotOutdatedSample(data.driverLocation, validated);
-  assertNoTeleportJump(data.driverLocation, validated);
 
-  const driverLocation: Record<string, number> = {
-    latitude: validated.latitude,
-    longitude: validated.longitude,
-    heading: validated.heading,
-    speed: validated.speed,
-    accuracy: validated.accuracy,
-    clientTimestampMs: validated.clientTimestampMs,
-    updatedAt: validated.updatedAt
-  };
-  if (validated.sequence !== undefined) {
-    driverLocation.sequence = validated.sequence;
-  }
+  // Transactional write — concurrent pings serialize; outdated samples rejected against latest.
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(tripRef);
+    if (!snap.exists) {
+      throw new DriverTripLocationError(404, 'TRIP_NOT_FOUND', 'Trip not found.');
+    }
+    const data = snap.data() || {};
+    if (data.driverUid !== driverUid) {
+      throw new DriverTripLocationError(403, 'NOT_ASSIGNED', 'You are not the assigned driver for this trip.');
+    }
+    if (!ACTIVE.has(String(data.status || ''))) {
+      throw new DriverTripLocationError(
+        409,
+        'TRIP_NOT_ACTIVE',
+        'Live location is only accepted for ACCEPTED, ARRIVED or IN_PROGRESS trips.'
+      );
+    }
+    assertNotOutdatedSample(data.driverLocation, validated);
+    assertNoTeleportJump(data.driverLocation, validated);
 
-  await tripRef.update({
-    driverLocation,
-    updatedAt: validated.updatedAt
+    const driverLocation: Record<string, number> = {
+      latitude: validated.latitude,
+      longitude: validated.longitude,
+      heading: validated.heading,
+      speed: validated.speed,
+      accuracy: validated.accuracy,
+      clientTimestampMs: validated.clientTimestampMs,
+      updatedAt: validated.updatedAt
+    };
+    if (validated.sequence !== undefined) {
+      driverLocation.sequence = validated.sequence;
+    }
+
+    tx.update(tripRef, {
+      driverLocation,
+      // Do not bump trip.updatedAt for GPS — preserves stuck-trip status timestamps.
+      driverLocationUpdatedAt: validated.updatedAt,
+    });
+
+    return {
+      ok: true,
+      tripId,
+      status: data.status,
+      driverLocation,
+      locationStatus: 'LOCATION_FRESH' as const,
+    };
   });
-
-  return {
-    ok: true,
-    tripId,
-    status: data.status,
-    driverLocation,
-    locationStatus: 'LOCATION_FRESH'
-  };
 }
 
 export async function clearDriverTripLocation(tripId: string) {
