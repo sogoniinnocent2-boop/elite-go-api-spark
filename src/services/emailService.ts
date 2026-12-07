@@ -438,6 +438,10 @@ export function resolveEmailProvider(): EmailProvider {
     if (!url || !/^https?:\/\//i.test(url)) {
       return new UnconfiguredSmtpEmailProvider('webhook-unconfigured', 'EMAIL_WEBHOOK_URL is not configured.');
     }
+    // Credentials / webhook URL alone never authorize paid or relayed send.
+    if (!liveEmailSendAuthorized()) {
+      return new DevConsoleEmailProvider();
+    }
     return new WebhookEmailProvider(url, fromAddress, process.env.EMAIL_WEBHOOK_TOKEN?.trim());
   }
   if (providerName === 'smtp') {

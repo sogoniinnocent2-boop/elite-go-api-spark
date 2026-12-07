@@ -20,6 +20,7 @@ import { db } from '../config/firebase';
 import { sendEmailWithRetry, maskEmail, isValidEmailAddress } from './emailService';
 import { resolveSmsProvider } from '../taxi/deliveryProviders';
 import { logAdminAction } from '../audit/auditLogger';
+import { assertStagingOtpDestinationAllowed } from './otpStagingDestinations';
 
 export const OTP_CHALLENGES = 'auth_otp_challenges';
 export const OTP_SESSIONS = 'auth_otp_sessions';
@@ -256,6 +257,16 @@ export async function startDriverOtpChallenge(params: {
     );
   }
 
+  const rawDestination = channel === 'EMAIL' ? channels.email! : channels.phone!;
+  const allow = assertStagingOtpDestinationAllowed({
+    channel,
+    destination: rawDestination,
+  });
+  if (!allow.ok) {
+    throw httpError(403, allow.message, allow.code);
+  }
+  const destination = allow.normalized;
+
   const challengeId = crypto.randomBytes(16).toString('hex');
   const salt = crypto.randomBytes(16).toString('hex');
   const code = generateOtpCode();
@@ -263,8 +274,6 @@ export async function startDriverOtpChallenge(params: {
   const now = Date.now();
   const expiresAt = now + OTP_TTL_MS;
 
-  const destination =
-    channel === 'EMAIL' ? channels.email! : channels.phone!;
   const maskedDestination = channel === 'EMAIL' ? maskEmail(destination) : maskPhone(destination);
 
   await db.collection(OTP_CHALLENGES).doc(challengeId).set({
@@ -289,15 +298,28 @@ export async function startDriverOtpChallenge(params: {
 
   let delivery: { deliveryStatus: string; deliveryProvider: string };
   if (channel === 'EMAIL') {
-    delivery = await deliverEmailOtp(channels.email!, code, params.uid, challengeId);
+    delivery = await deliverEmailOtp(destination, code, params.uid, challengeId);
   } else {
     const sms = resolveSmsProvider('OTP');
     const result = await sms.send({
-      to: channels.phone!,
+      to: destination,
       body: `Elite Go code: ${code}. Valid 10 minutes. Do not share.`,
       idempotencyKey: `driver-otp-sms:${challengeId}`,
     });
-    delivery = { deliveryStatus: result.status, deliveryProvider: result.provider };
+    delivery = {
+      deliveryStatus: result.status,
+      deliveryProvider: result.provider,
+      // providerConfirmation is persisted on the challenge only as masked evidence below.
+    };
+    await db.collection(OTP_CHALLENGES).doc(challengeId).set(
+      {
+        providerConfirmation: result.providerConfirmation
+          ? String(result.providerConfirmation).slice(0, 64)
+          : null,
+        deliveryEvidence: String(result.evidence || '').slice(0, 240),
+      },
+      { merge: true }
+    );
   }
 
   await db.collection(OTP_CHALLENGES).doc(challengeId).set(

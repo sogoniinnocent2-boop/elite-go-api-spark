@@ -494,5 +494,22 @@ export function otpDeliveryReadiness() {
       secretsInResponse: false,
       note: 'OTP codes are hashed at rest; Admin diagnostics must never expose plaintext OTP.',
     },
+    missingForLiveSms: [
+      !twilioPresent ? 'TWILIO_ACCOUNT_SID' : null,
+      !process.env.TWILIO_AUTH_TOKEN ? 'TWILIO_AUTH_TOKEN' : null,
+      !process.env.TWILIO_FROM_NUMBER ? 'TWILIO_FROM_NUMBER' : null,
+      !liveOtp ? 'OTP_LIVE_SEND or LIVE_SEND (=1, owner-authorized)' : null,
+    ].filter(Boolean),
+    missingForLiveEmail: [
+      !resendPresent && !sendgridPresent && !smtpPresent ? 'RESEND_API_KEY or SENDGRID_API_KEY or SMTP_*' : null,
+      !process.env.EMAIL_PROVIDER ? 'EMAIL_PROVIDER (resend|sendgrid|webhook)' : null,
+      !process.env.EMAIL_FROM ? 'EMAIL_FROM' : null,
+      !liveOtp ? 'OTP_LIVE_SEND or LIVE_SEND or EMAIL_LIVE_SEND (=1, owner-authorized)' : null,
+    ].filter(Boolean),
+    stagingTestDestinations: {
+      emails: ['theelitecrew911@gmail.com', 'sogoniinnocent2@gmail.com'],
+      smsE164: '+27663778578',
+      note: 'Owner-authorized staging destinations only. Separate OTP challenges per destination. Live send remains off until owner enables OTP_LIVE_SEND.',
+    },
   };
 }
