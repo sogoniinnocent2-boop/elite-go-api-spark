@@ -575,7 +575,11 @@ export async function notifyTripRequested(
     (async () => {
       try {
         const { isCategoryEligible } = await import('./dispatchEligibility');
-        const { evaluateEliteDriverEligibility, loadDriverDiscs } = await import('./driverOnlineEligibility');
+        const {
+          evaluateEliteDriverEligibility,
+          loadDriverDiscs,
+          loadMandatoryDocumentSlots,
+        } = await import('./driverOnlineEligibility');
         const driversSnap = await db
           .collection('users')
           .where('role', '==', 'DRIVER')
@@ -634,7 +638,10 @@ export async function notifyTripRequested(
         for (const c of nearby) {
           if (candidates.length >= TRIP_REQUEST_NOTIFY_MAX_DRIVERS) break;
           const discs = await loadDriverDiscs(c.uid);
-          if (evaluateEliteDriverEligibility(c.data, discs, nowMs).eligible) candidates.push(c);
+          const studioSlots = await loadMandatoryDocumentSlots(c.uid);
+          if (evaluateEliteDriverEligibility(c.data, discs, nowMs, studioSlots).eligible) {
+            candidates.push(c);
+          }
         }
 
         const isFaster = (options?.rideCategory || '').toLowerCase() === 'faster';

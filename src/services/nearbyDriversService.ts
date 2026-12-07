@@ -4,6 +4,7 @@ import { isCategoryEligible } from './dispatchEligibility';
 import {
   evaluateEliteDriverEligibility,
   loadDriverDiscs,
+  loadMandatoryDocumentSlots,
 } from './driverOnlineEligibility';
 import {
   isFreshLocationUpdatedAt,
@@ -170,7 +171,8 @@ export async function listNearbyEligibleDrivers(input: {
     if (distanceKm > radiusKm) continue;
 
     const discs = await loadDriverDiscs(doc.id);
-    if (!evaluateEliteDriverEligibility(data, discs, now).eligible) continue;
+    const studioSlots = await loadMandatoryDocumentSlots(doc.id);
+    if (!evaluateEliteDriverEligibility(data, discs, now, studioSlots).eligible) continue;
 
     points.push({
       idHash: anonymizeDriverId(doc.id),
@@ -256,7 +258,8 @@ export async function nearbySupplyByCategory(input: {
     const distanceKm = haversineKm(input.latitude, input.longitude, coords.latitude, coords.longitude);
     if (distanceKm > maxRadius) continue;
     const discs = await loadDriverDiscs(doc.id);
-    if (!evaluateEliteDriverEligibility(data, discs, now).eligible) continue;
+    const studioSlots = await loadMandatoryDocumentSlots(doc.id);
+    if (!evaluateEliteDriverEligibility(data, discs, now, studioSlots).eligible) continue;
     candidates.push({ data, distanceKm, uid: doc.id });
   }
 
