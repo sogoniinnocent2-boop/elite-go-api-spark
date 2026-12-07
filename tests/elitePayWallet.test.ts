@@ -341,9 +341,17 @@ describe('Elite Pay — trip lifecycle', () => {
     expect(trip.elitePayShortfallCents).toBe(0);
 
     const rows = await ledgerFor(tripId);
-    const gross = payableCents;
+    // TRIP_FARE is always gross (agreed + waiting). Auto passenger welcome promos may reduce
+    // passengerPayableCents below fareEstimateCents — do not equate TRIP_FARE to payable.
+    const gross = Number(trip.finalFareCents ?? trip.fareEstimateCents ?? 0);
+    const promoDiscount = Number(trip.promoDiscountCents ?? 0);
+    expect(gross).toBeGreaterThanOrEqual(payableCents);
+    expect(payableCents + promoDiscount).toBe(gross);
     expect(sumCat(rows, 'TRIP_FARE')).toBe(gross);
     expect(sumCat(rows, 'TOKEN_RIDE_DEBIT')).toBe(payableCents);
+    if (promoDiscount > 0) {
+      expect(sumCat(rows, 'PROMOTION_DISCOUNT')).toBe(promoDiscount);
+    }
     expect(sumCat(rows, 'TOKEN_PAYMENT_FEE')).toBe(50);
     const commission = sumCat(rows, 'RIDE_COMMISSION');
     const driverNet = sumCat(rows, 'DRIVER_NET_EARNINGS');
