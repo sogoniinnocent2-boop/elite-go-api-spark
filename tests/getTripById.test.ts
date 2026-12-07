@@ -8,9 +8,11 @@ import { db } from '../src/config/firebase';
 import { hashPickupPin } from '../src/services/tripLifecycle';
 import { seedCompliantEliteDriver } from './fixtures/eliteDriver';
 
-const passenger = 'get-trip-passenger';
-const driver = 'get-trip-driver';
-const stranger = 'get-trip-stranger';
+// Per-run ids: fixed ids keep active trips from earlier runs in the emulator and block new bookings.
+const runId = Date.now();
+const passenger = `get-trip-passenger-${runId}`;
+const driver = `get-trip-driver-${runId}`;
+const stranger = `get-trip-stranger-${runId}`;
 
 describe('GET /api/v1/trips/:tripId', () => {
   beforeAll(async () => {

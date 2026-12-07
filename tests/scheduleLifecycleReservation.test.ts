@@ -35,6 +35,15 @@ describe('Schedule reservation lifecycle', () => {
 
   afterAll(async () => {
     await drainPendingNotifications();
+    const tripIds = ['t1', 't2', 'ov1', 'ov2', 'arrive', 'rematch', 'decline', 'solo', 'promote'].map(
+      (s) => `${PREFIX}-${s}`
+    );
+    await Promise.all([
+      ...tripIds.map((id) => db.collection('trips').doc(id).delete().catch(() => {})),
+      ...[passenger, driver, driver2, driver3, `${PREFIX}-d-promote`].map((u) =>
+        db.collection('users').doc(u).delete().catch(() => {})
+      ),
+    ]);
   });
 
   beforeAll(async () => {
@@ -239,7 +248,7 @@ describe('Schedule reservation lifecycle', () => {
       fareEstimate: 60,
       createdAt: Date.now(),
     });
-    const result = await activateDueScheduledTrips(Date.now());
+    const result = await activateDueScheduledTrips(Date.now(), { passengerUid: passenger });
     expect(result.tripIds).toContain(tripId);
     const after = (await db.collection('trips').doc(tripId).get()).data()!;
     expect(after.status).toBe('ACCEPTED');

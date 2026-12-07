@@ -10,24 +10,34 @@ import { LIVE_CHARGING_ENABLED } from './liveGates';
 
 export type EliteEnvName = 'EMULATOR_PILOT' | 'DEVELOPMENT' | 'STAGING' | 'PRODUCTION';
 
-export function usingEmulatorHosts(): boolean {
+const ELITE_ENV_NAMES: readonly EliteEnvName[] = ['EMULATOR_PILOT', 'DEVELOPMENT', 'STAGING', 'PRODUCTION'];
+
+export function usingEmulatorHosts(envVars: NodeJS.ProcessEnv = process.env): boolean {
   return (
-    process.env.USE_EMULATOR === 'true' ||
-    !!process.env.FIRESTORE_EMULATOR_HOST ||
-    !!process.env.FIREBASE_AUTH_EMULATOR_HOST ||
-    !!process.env.FIREBASE_STORAGE_EMULATOR_HOST
+    envVars.USE_EMULATOR === 'true' ||
+    !!envVars.FIRESTORE_EMULATOR_HOST ||
+    !!envVars.FIREBASE_AUTH_EMULATOR_HOST ||
+    !!envVars.FIREBASE_STORAGE_EMULATOR_HOST
   );
 }
 
-/** Explicit ELITE_ENV wins; otherwise infer from emulator hosts. */
-export function resolveEliteEnv(): EliteEnvName {
-  const raw = String(process.env.ELITE_ENV || process.env.EG_ENV || '')
+function rawEliteEnv(envVars: NodeJS.ProcessEnv): string {
+  return String(envVars.ELITE_ENV || envVars.EG_ENV || '')
     .trim()
     .toUpperCase();
-  if (raw === 'STAGING' || raw === 'PRODUCTION' || raw === 'DEVELOPMENT' || raw === 'EMULATOR_PILOT') {
+}
+
+/**
+ * Explicit ELITE_ENV wins; otherwise infer EMULATOR_PILOT from emulator hosts.
+ * The DEVELOPMENT fallback is only a label for reporting — validateEliteEnvironment()
+ * refuses to boot when ELITE_ENV is missing or unrecognised outside the emulator suite.
+ */
+export function resolveEliteEnv(envVars: NodeJS.ProcessEnv = process.env): EliteEnvName {
+  const raw = rawEliteEnv(envVars);
+  if ((ELITE_ENV_NAMES as readonly string[]).includes(raw)) {
     return raw as EliteEnvName;
   }
-  if (usingEmulatorHosts()) return 'EMULATOR_PILOT';
+  if (usingEmulatorHosts(envVars)) return 'EMULATOR_PILOT';
   return 'DEVELOPMENT';
 }
 
@@ -44,15 +54,32 @@ export type EnvValidationResult = {
  * Call at process boot before serving traffic.
  */
 export function validateEliteEnvironment(envVars: NodeJS.ProcessEnv = process.env): EnvValidationResult {
-  const env = resolveEliteEnv();
+  const env = resolveEliteEnv(envVars);
   const errors: string[] = [];
   const warnings: string[] = [];
   const projectId = envVars.FIREBASE_PROJECT_ID || null;
   const stagingProjectId = envVars.STAGING_FIREBASE_PROJECT_ID || null;
-  const emulator = usingEmulatorHosts();
+  const emulator = usingEmulatorHosts(envVars);
+  const raw = rawEliteEnv(envVars);
+  const nodeEnvProduction = String(envVars.NODE_ENV || '').trim().toLowerCase() === 'production';
 
   if (LIVE_CHARGING_ENABLED) {
     errors.push('LIVE_CHARGING_ENABLED is true in code — refuse boot until reviewed.');
+  }
+
+  if (raw && !(ELITE_ENV_NAMES as readonly string[]).includes(raw)) {
+    errors.push(
+      `ELITE_ENV='${raw}' is not recognised. Use one of ${ELITE_ENV_NAMES.join(', ')}.`
+    );
+  } else if (!raw && !emulator) {
+    errors.push(
+      'ELITE_ENV is not set and no Firebase emulator hosts are configured. ' +
+        'Set ELITE_ENV explicitly (DEVELOPMENT, STAGING or PRODUCTION); the API will not guess an environment.'
+    );
+  }
+
+  if (nodeEnvProduction && (env === 'DEVELOPMENT' || env === 'EMULATOR_PILOT')) {
+    errors.push(`NODE_ENV=production cannot run with ELITE_ENV=${env}. Use STAGING or PRODUCTION.`);
   }
 
   if (env === 'EMULATOR_PILOT') {
@@ -108,6 +135,13 @@ export function validateEliteEnvironment(envVars: NodeJS.ProcessEnv = process.en
 
   if (env === 'DEVELOPMENT' && emulator) {
     warnings.push('DEVELOPMENT with emulator hosts — prefer ELITE_ENV=EMULATOR_PILOT for clarity.');
+  }
+
+  if (env === 'DEVELOPMENT' && !emulator && projectId === PRODUCTION_FIREBASE_PROJECT_ID) {
+    errors.push(
+      `DEVELOPMENT must not connect to the production Firebase project '${PRODUCTION_FIREBASE_PROJECT_ID}' ` +
+        'without emulator hosts. Use the emulator suite or a dedicated development project.'
+    );
   }
 
   // Prevent obvious secret material in CORS list

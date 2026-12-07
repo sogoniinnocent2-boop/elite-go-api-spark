@@ -4,6 +4,7 @@ import { AuthenticatedRequest } from '../middleware/auth';
 import { db } from '../config/firebase';
 import { logAdminAction } from '../audit/auditLogger';
 import { sosHonestyFields } from '../safety/sosHonesty';
+import { CATEGORY_TARIFF } from '../services/pricing/categoryTariffs';
 
 function mapErr(error: any, res: Response) {
   const msg = String(error?.message || 'Request failed.');
@@ -130,6 +131,70 @@ export async function listPassengerPromotions(_req: AuthenticatedRequest, res: R
   }
 }
 
+const nonNegInt = (v: unknown) => typeof v === 'number' && Number.isInteger(v) && v >= 0;
+const PROMO_CATEGORIES = Object.keys(CATEGORY_TARIFF);
+const PROMO_PRODUCTS = ['STANDARD', 'SHARE', 'CITY_TO_CITY'];
+
+/** Validates the optional promotion rules shared by create and patch. Absent keys are left untouched. */
+function parsePromoRules(
+  body: Record<string, any>,
+  creating: boolean
+): { fields: Record<string, unknown> } | { error: string } {
+  const f: Record<string, unknown> = {};
+  if (typeof body.name === 'string') f.name = body.name.trim().slice(0, 80);
+  for (const key of ['minFareCents', 'maxDiscountCents', 'usageLimit', 'perAccountLimit'] as const) {
+    if (body[key] === null) f[key] = null;
+    else if (body[key] !== undefined) {
+      if (!nonNegInt(body[key])) return { error: `${key} must be a non-negative integer.` };
+      f[key] = body[key];
+    }
+  }
+  if (f.perAccountLimit === 0) return { error: 'perAccountLimit must be at least 1.' };
+  for (const key of ['startsAt', 'expiresAt'] as const) {
+    if (body[key] === null) f[key] = null;
+    else if (body[key] !== undefined) {
+      const ms = typeof body[key] === 'number' ? body[key] : Date.parse(String(body[key]));
+      if (!Number.isFinite(ms)) return { error: `${key} must be a timestamp.` };
+      f[key] = ms;
+    }
+  }
+  if (typeof f.startsAt === 'number' && typeof f.expiresAt === 'number' && f.expiresAt <= f.startsAt) {
+    return { error: 'expiresAt must be after startsAt.' };
+  }
+  if (typeof body.firstRideOnly === 'boolean') f.firstRideOnly = body.firstRideOnly;
+  if (body.categories !== undefined) {
+    const list = Array.isArray(body.categories) ? body.categories.map((c: unknown) => String(c).toLowerCase()) : [];
+    if (list.some((c: string) => !PROMO_CATEGORIES.includes(c))) return { error: 'Unknown ride category in categories.' };
+    f.categories = list;
+  }
+  if (body.rideProducts !== undefined) {
+    const list = Array.isArray(body.rideProducts) ? body.rideProducts.map((c: unknown) => String(c).toUpperCase()) : [];
+    if (list.some((c: string) => !PROMO_PRODUCTS.includes(c))) return { error: 'Unknown ride product in rideProducts.' };
+    f.rideProducts = list;
+  }
+  if (body.geo === null) f.geo = null;
+  else if (body.geo !== undefined) {
+    const g = body.geo || {};
+    const latitude = g.latitude ?? g.lat;
+    const longitude = g.longitude ?? g.lng;
+    if (![latitude, longitude, g.radiusKm].every((n) => typeof n === 'number' && Number.isFinite(n)) || g.radiusKm <= 0) {
+      return { error: 'geo requires numeric latitude, longitude and a positive radiusKm.' };
+    }
+    f.geo = { latitude, longitude, radiusKm: g.radiusKm, label: String(g.label || '').slice(0, 80) || null };
+  }
+  if (body.fundingSource !== undefined) {
+    const src = String(body.fundingSource).toUpperCase();
+    if (src !== 'ELITE_GO' && src !== 'SPONSOR') return { error: 'fundingSource must be ELITE_GO or SPONSOR.' };
+    f.fundingSource = src;
+  }
+  if (typeof body.sponsorId === 'string') f.sponsorId = body.sponsorId.trim().slice(0, 64) || null;
+  if (typeof body.sponsorName === 'string') f.sponsorName = body.sponsorName.trim().slice(0, 80) || null;
+  if (creating && f.fundingSource === 'SPONSOR' && !f.sponsorId) {
+    return { error: 'Sponsored promotions require sponsorId.' };
+  }
+  return { fields: f };
+}
+
 /** POST /admin/passenger-promotions — create active promo code (no fake payment) */
 export async function createPassengerPromotion(req: AuthenticatedRequest, res: Response) {
   try {
@@ -146,6 +211,11 @@ export async function createPassengerPromotion(req: AuthenticatedRequest, res: R
       typeof req.body.amountOffCents === 'number' ? Math.max(0, Math.round(req.body.amountOffCents)) : null;
     if (percentOff == null && amountOffCents == null) {
       res.status(400).json({ error: 'Provide percentOff or amountOffCents.' });
+      return;
+    }
+    const rules = parsePromoRules(req.body, true);
+    if ('error' in rules) {
+      res.status(400).json({ error: rules.error });
       return;
     }
 
@@ -167,10 +237,15 @@ export async function createPassengerPromotion(req: AuthenticatedRequest, res: R
       description: String(req.body.description || '').slice(0, 300),
       percentOff,
       amountOffCents,
+      perAccountLimit: 1,
+      fundingSource: 'ELITE_GO',
+      ...rules.fields,
+      redeemedCount: 0,
+      reservedCount: 0,
       createdAt: Date.now(),
       updatedAt: Date.now(),
       createdByAdminUid: req.uid!,
-      note: 'Promo codes do not trigger payment capture; redemption adjusts eligible fare quotes only.',
+      note: 'Promo codes do not trigger payment capture; redemption reduces the passenger payable on eligible trips.',
     };
     await db.collection('passengerPromotions').doc(id).set(record);
     await logAdminAction(req.uid!, 'PASSENGER_PROMO_CREATE', 'passengerPromotions', id, {
@@ -203,6 +278,17 @@ export async function patchPassengerPromotion(req: AuthenticatedRequest, res: Re
     if (typeof req.body.percentOff === 'number') patch.percentOff = Math.min(100, Math.max(0, req.body.percentOff));
     if (typeof req.body.amountOffCents === 'number') {
       patch.amountOffCents = Math.max(0, Math.round(req.body.amountOffCents));
+    }
+    const rules = parsePromoRules(req.body, false);
+    if ('error' in rules) {
+      res.status(400).json({ error: rules.error });
+      return;
+    }
+    Object.assign(patch, rules.fields);
+    const merged = { ...snap.data(), ...patch } as Record<string, unknown>;
+    if (merged.fundingSource === 'SPONSOR' && !merged.sponsorId) {
+      res.status(400).json({ error: 'Sponsored promotions require sponsorId.' });
+      return;
     }
     await ref.set(patch, { merge: true });
     await logAdminAction(req.uid!, 'PASSENGER_PROMO_PATCH', 'passengerPromotions', promoId, patch);

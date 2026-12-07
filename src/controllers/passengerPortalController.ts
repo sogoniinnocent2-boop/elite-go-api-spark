@@ -54,7 +54,15 @@ export async function fareQuote(req: AuthenticatedRequest, res: Response) {
       destination: req.body.destination,
       distanceKm: req.body.distanceKm,
       routeIsEstimated: req.body.routeIsEstimated === true,
-      selectedCategory: req.body.selectedCategory
+      selectedCategory: req.body.selectedCategory,
+      stops: req.body.stops,
+      passengerCount: req.body.passengerCount,
+      scheduledAt: req.body.scheduledAt,
+      rideProduct: req.body.rideProduct,
+      promoCode: req.body.promoCode,
+      paymentMethod: req.body.paymentMethod,
+      paymentProvider: req.body.paymentProvider,
+      paymentOption: req.body.paymentOption,
     });
     res.status(201).json(quote);
   } catch (e: any) {
@@ -150,7 +158,44 @@ export async function membership(req: AuthenticatedRequest, res: Response) {
 
 export async function promotions(req: AuthenticatedRequest, res: Response) {
   try {
-    res.status(200).json({ promotions: await portal.listPromotions(req.uid!) });
+    const [catalogue, account] = await Promise.all([
+      portal.listPromotions(req.uid!),
+      import('../services/passengerPromotionsService').then((m) => m.listAccountPromotions(req.uid!)),
+    ]);
+    res.status(200).json({ promotions: catalogue, account });
+  } catch (e: any) {
+    mapErr(e, res);
+  }
+}
+
+export async function accountPromotions(req: AuthenticatedRequest, res: Response) {
+  try {
+    const account = await import('../services/passengerPromotionsService').then((m) =>
+      m.listAccountPromotions(req.uid!)
+    );
+    res.status(200).json(account);
+  } catch (e: any) {
+    mapErr(e, res);
+  }
+}
+
+export async function savePromoCode(req: AuthenticatedRequest, res: Response) {
+  try {
+    const result = await import('../services/passengerPromotionsService').then((m) =>
+      m.addPromoCodeToAccount(req.uid!, req.body?.code ?? req.body?.promoCode)
+    );
+    res.status(result.alreadySaved ? 200 : 201).json(result);
+  } catch (e: any) {
+    mapErr(e, res);
+  }
+}
+
+export async function removeSavedPromoCode(req: AuthenticatedRequest, res: Response) {
+  try {
+    await import('../services/passengerPromotionsService').then((m) =>
+      m.removePromoCodeFromAccount(req.uid!, String(req.params.promotionId || ''))
+    );
+    res.status(200).json({ removed: true });
   } catch (e: any) {
     mapErr(e, res);
   }
@@ -158,7 +203,18 @@ export async function promotions(req: AuthenticatedRequest, res: Response) {
 
 export async function validateVoucher(req: AuthenticatedRequest, res: Response) {
   try {
-    res.status(200).json(await portal.validateVoucher(req.uid!, String(req.body.code || '')));
+    res.status(200).json(
+      await portal.validateVoucher(
+        req.uid!,
+        String(req.body.code || ''),
+        typeof req.body.fareCents === 'number' ? req.body.fareCents : undefined,
+        typeof req.body.rideCategory === 'string' ? req.body.rideCategory : undefined,
+        typeof req.body.rideProduct === 'string' ? req.body.rideProduct : undefined,
+        req.body.pickup && Number.isFinite(req.body.pickup.latitude) && Number.isFinite(req.body.pickup.longitude)
+          ? { latitude: req.body.pickup.latitude, longitude: req.body.pickup.longitude }
+          : undefined
+      )
+    );
   } catch (e: any) {
     mapErr(e, res);
   }
@@ -170,7 +226,9 @@ export async function rateTrip(req: AuthenticatedRequest, res: Response) {
       tripId: String(req.body.tripId || ''),
       rating: Number(req.body.rating),
       compliments: req.body.compliments,
-      comment: req.body.comment
+      improvements: req.body.improvements,
+      comment: req.body.comment,
+      otherFeedback: req.body.otherFeedback
     });
     res.status(201).json(result);
   } catch (e: any) {

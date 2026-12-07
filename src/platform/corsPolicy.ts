@@ -25,7 +25,7 @@ export function parseAllowedOrigins(raw: string | undefined): string[] {
 
 export function resolveCorsAllowlist(envVars: NodeJS.ProcessEnv = process.env): string[] {
   const fromEnv = parseAllowedOrigins(envVars.CORS_ALLOWED_ORIGINS);
-  const eliteEnv = resolveEliteEnv();
+  const eliteEnv = resolveEliteEnv(envVars);
   if (eliteEnv === 'STAGING' || eliteEnv === 'PRODUCTION') {
     return fromEnv;
   }

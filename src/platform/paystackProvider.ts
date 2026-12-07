@@ -208,6 +208,89 @@ export async function verifyPaystackTransaction(reference: string): Promise<{
   };
 }
 
+export function classifyPaystackFailure(
+  gatewayResponse: string | null | undefined,
+  providerStatus?: string | null
+): {
+  code: 'INSUFFICIENT_FUNDS' | 'CARD_EXPIRED' | 'CARD_AUTHORIZATION_FAILED';
+  userMessage: string;
+} {
+  const text = `${String(gatewayResponse || '')} ${String(providerStatus || '')}`.toLowerCase();
+  if (
+    text.includes('insufficient') ||
+    text.includes('not sufficient') ||
+    text.includes('low funds') ||
+    text.includes('exceeds withdrawal') ||
+    text.includes('zero balance')
+  ) {
+    return {
+      code: 'INSUFFICIENT_FUNDS',
+      userMessage:
+        'Your selected card does not have sufficient available funds for this trip. Please use another card or choose another available payment method.',
+    };
+  }
+  if (text.includes('expired')) {
+    return {
+      code: 'CARD_EXPIRED',
+      userMessage:
+        'Your selected card has expired. Please check your payment method or try another card.',
+    };
+  }
+  return {
+    code: 'CARD_AUTHORIZATION_FAILED',
+    userMessage:
+      'We could not authorize your selected card. Please check your payment method or try another card.',
+  };
+}
+
+/**
+ * Charge/authorize an existing reusable Paystack card authorization server-side.
+ * Never handles raw card numbers or CVV.
+ */
+export async function authorizeSavedPaystackCard(input: {
+  email: string;
+  amountCents: number;
+  authorizationCode: string;
+  reference: string;
+  metadata?: Record<string, unknown>;
+}): Promise<{
+  mode: 'TEST' | 'LIVE';
+  reference: string;
+  status: string;
+  authorized: boolean;
+  gatewayResponse: string | null;
+  amountCents: number;
+}> {
+  const { secret, mode } = assertPaystackCallable();
+  const { status, json } = await paystackRequest(secret, 'POST', '/transaction/charge_authorization', {
+    email: String(input.email || '').trim().toLowerCase(),
+    amount: Math.max(100, Math.round(input.amountCents)),
+    currency: 'ZAR',
+    authorization_code: input.authorizationCode,
+    reference: input.reference,
+    metadata: {
+      ...(input.metadata || {}),
+      eliteGoMode: mode,
+      liveChargingEnabled: LIVE_CHARGING_ENABLED,
+    },
+  });
+  const data = json?.data || {};
+  const txStatus = String(data.status || (status >= 400 ? 'failed' : 'unknown')).toLowerCase();
+  const gatewayResponse = data.gateway_response
+    ? String(data.gateway_response)
+    : json?.message
+      ? String(json.message)
+      : null;
+  return {
+    mode,
+    reference: String(data.reference || input.reference),
+    status: txStatus,
+    authorized: status < 400 && !!json?.status && txStatus === 'success',
+    gatewayResponse,
+    amountCents: Number(data.amount || input.amountCents),
+  };
+}
+
 export function paystackReadinessSummary() {
   const secret = paystackSecretKey();
   const mode = resolvePaystackMode(secret);

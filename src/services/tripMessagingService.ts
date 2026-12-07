@@ -205,18 +205,18 @@ export async function getTripChatAccess(tripId: string, uid: string) {
 
 /** Phase F passenger templates — server is source of truth for the app. */
 export const PASSENGER_QUICK_MESSAGES = [
-  'I am waiting outside.',
-  'I am at the pickup point.',
-  'Please call me.',
-  'I am running late.',
-  'Thank you.'
+  "I'm outside",
+  "I'm coming",
+  'Please wait',
+  "I can't see your car",
+  'Where are you?'
 ];
 
 /** Phase F driver templates. */
 export const DRIVER_QUICK_MESSAGES = [
-  'I am arriving shortly.',
-  'I have arrived.',
-  'Please share your pickup PIN.',
-  'I cannot find the pickup location.',
-  'Thank you for riding with Elite Go.'
+  "I'm arriving",
+  "I've arrived",
+  'Please share your PIN',
+  'Where exactly are you?',
+  "I'm waiting at the pickup point"
 ];

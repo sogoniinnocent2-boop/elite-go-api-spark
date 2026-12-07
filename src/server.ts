@@ -53,37 +53,138 @@ if (usingEmulator) {
   );
 }
 
-// Initialize Firebase Admin only after emulator env / project ID are set.
-import('./config/firebase')
+// Fail closed on environment mismatches before Firebase Admin initialises or traffic is accepted.
+import('./platform/eliteEnvironment')
+  .then(({ assertEliteEnvironmentOrThrow }) => {
+    assertEliteEnvironmentOrThrow();
+    return import('./config/firebase');
+  })
   .then(() => import('./app'))
   .then(async ({ default: app }) => {
-    // Wave 9: fail closed on environment mismatches before accepting traffic.
-    const { assertEliteEnvironmentOrThrow } = await import('./platform/eliteEnvironment');
-    assertEliteEnvironmentOrThrow();
-
     app.listen(Number(PORT), HOST, () => {
       console.log(`Elite Go Backend API running on http://${HOST}:${PORT}`);
 
-      // Elite Rides maintenance: release expired seat holds + mark T-2 AT_RISK journeys.
-      // PILOT interval — not a production cron scheduler.
-      const maintenanceMs = Number(process.env.ELITE_RIDES_MAINTENANCE_MS || 60_000);
-      if (maintenanceMs > 0) {
-        const tick = async () => {
-          try {
-            const { runEliteRidesMaintenance } = await import('./services/driverJourneyService');
-            const result = await runEliteRidesMaintenance();
-            if (result.releasedHolds || result.journeysMarked || result.bookingsMarked) {
-              console.log('[Elite Rides maintenance]', result);
-            }
-          } catch (err: any) {
-            console.warn('[Elite Rides maintenance] skipped:', err?.message || err);
-          }
+      // Spark-safe multi-instance scheduler wrapper using Firestore distributed leases + monitoring.
+      const scheduleTick = (
+        jobName: string,
+        intervalMs: number,
+        extractCount: (result: any) => number,
+        run: () => Promise<any>,
+        runAtBootCatchup = false
+      ) => {
+        if (!(intervalMs > 0)) return;
+        let inFlight = false;
+        const invoke = () => {
+          if (inFlight) return;
+          inFlight = true;
+          import('./services/schedulerLeaseService')
+            .then(({ runScheduledJobWithLease }) =>
+              runScheduledJobWithLease({
+                jobName,
+                ttlMs: Math.max(30_000, Math.min(600_000, intervalMs * 2)),
+                minIntervalMs: Math.max(1_000, Math.floor(intervalMs * 0.8)),
+                maxRetries: 1,
+                extractCount,
+                run,
+              })
+            )
+            .catch((err: any) => console.warn(`[${jobName}] tick skipped:`, err?.message || err))
+            .finally(() => {
+              inFlight = false;
+            });
         };
-        setInterval(() => {
-          void tick();
-        }, maintenanceMs);
-        console.log(`[Elite Rides] maintenance interval ${maintenanceMs}ms (PILOT)`);
-      }
+        setInterval(invoke, intervalMs);
+        if (runAtBootCatchup) {
+          setTimeout(invoke, 5_000);
+        }
+        console.log(`[${jobName}] interval ${intervalMs}ms (distributed lease)`);
+      };
+
+      const maintenanceMs = Number(process.env.ELITE_RIDES_MAINTENANCE_MS || 60_000);
+      scheduleTick(
+        'elite-rides-maintenance',
+        maintenanceMs,
+        (r) => Number(r?.releasedHolds ?? 0) + Number(r?.journeysMarked ?? 0) + Number(r?.bookingsMarked ?? 0),
+        async () => {
+          const { runEliteRidesMaintenance } = await import('./services/driverJourneyService');
+          return runEliteRidesMaintenance();
+        },
+        true
+      );
+
+      scheduleTick(
+        'scheduled-trip-activation',
+        Number(process.env.SCHEDULED_ACTIVATION_TICK_MS || 30_000),
+        (r) => Number(r?.activated ?? 0),
+        async () => {
+          const { activateDueScheduledTrips } = await import('./services/tripLifecycle');
+          return activateDueScheduledTrips();
+        },
+        true
+      );
+
+      scheduleTick(
+        'pickup-hours-reminders',
+        Number(process.env.PICKUP_HOURS_TICK_MS || 300_000),
+        (s) => Number(s?.sent ?? 0),
+        async () => {
+          const { runPickupHoursTick } = await import('./services/pickupHoursService');
+          return runPickupHoursTick();
+        },
+        true
+      );
+
+      scheduleTick(
+        'document-expiry-alerts',
+        Number(process.env.DOCUMENT_EXPIRY_TICK_MS || 3_600_000),
+        (s) => Number(s?.reminders ?? 0) + Number(s?.restrictions ?? 0),
+        async () => {
+          const { runDocumentExpiryTick } = await import('./services/documentExpiryService');
+          return runDocumentExpiryTick();
+        },
+        true
+      );
+
+      scheduleTick(
+        'elite-play-daily-challenge',
+        Number(process.env.DAILY_CHALLENGE_TICK_MS || 900_000),
+        (s) => Number(s?.sent ?? 0) + Number(s?.deferredDriving ?? 0) + Number(s?.deferredQuietHours ?? 0),
+        async () => {
+          const { runDailyChallengeNotificationsTick } = await import('./services/elitePlay/dailyChallengeNotificationService');
+          return runDailyChallengeNotificationsTick();
+        },
+        true
+      );
+
+      scheduleTick(
+        'deferred-notifications-flush',
+        Number(process.env.DEFERRED_NOTIFS_TICK_MS || 300_000),
+        (s) => Number(s?.delivered ?? 0),
+        async () => {
+          const { processDeferredNotificationsTick } = await import('./services/notificationService');
+          return processDeferredNotificationsTick();
+        }
+      );
+
+      scheduleTick(
+        'email-outbox-retry',
+        Number(process.env.EMAIL_OUTBOX_TICK_MS || 300_000),
+        (s) => Number(s?.sent ?? 0),
+        async () => {
+          const { processEmailOutboxTick } = await import('./services/emailService');
+          return processEmailOutboxTick();
+        }
+      );
+
+      scheduleTick(
+        'automated-driver-statements',
+        Number(process.env.AUTOMATED_STATEMENTS_TICK_MS || 3_600_000),
+        (s) => Number(s?.weeklyGenerated ?? 0) + Number(s?.monthlyGenerated ?? 0),
+        async () => {
+          const { runAutomatedStatementsTick } = await import('./services/statementService');
+          return runAutomatedStatementsTick();
+        }
+      );
     });
   })
   .catch((err) => {

@@ -1,6 +1,6 @@
 import { db } from '../config/firebase';
 import { todayJohannesburg } from '../validation/identity';
-import { MIN_VEHICLE_YEAR, parseVehicleYear } from './vehiclePolicy';
+import { MIN_VEHICLE_YEAR, parseVehicleYear, vehicleClassBlocksDriverOnline } from './vehiclePolicy';
 
 /**
  * Elite Driver go-online gate (users.role == DRIVER only).
@@ -147,6 +147,10 @@ export function evaluateEliteDriverEligibility(
     const year = parseVehicleYear(vehicle.year);
     if (year != null && year < MIN_VEHICLE_YEAR) {
       add('VEHICLE', 'VEHICLE_TOO_OLD', 'REJECTED', `Vehicles older than ${MIN_VEHICLE_YEAR} cannot be used on Elite Go.`);
+    }
+    const classBlocker = vehicleClassBlocksDriverOnline({ ...vehicle, vehicleSeatCapacity: user.vehicleSeatCapacity ?? vehicle.seatCapacity });
+    if (classBlocker) {
+      add('VEHICLE', 'VEHICLE_MINIBUS_TAXI_ONLY', 'REJECTED', classBlocker);
     }
   }
 

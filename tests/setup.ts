@@ -13,3 +13,7 @@ process.env.USE_EMULATOR = 'true';
 process.env.NODE_ENV = 'test';
 // Emulator-only financial shortcuts for unit/integration tests — never set in production.
 process.env.ALLOW_EMULATOR_FINANCIAL_SHORTCUTS = 'true';
+// Background welcome emails would outlive individual tests; tests/welcomeEmail.test.ts covers them directly.
+process.env.WELCOME_EMAIL_ON_IDENTITY = 'false';
+// Fare quotes must not depend on the live public router in automated tests.
+process.env.PRICING_SERVER_ROUTING = 'false';

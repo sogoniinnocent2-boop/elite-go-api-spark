@@ -12,18 +12,85 @@ import {
 } from '../platform/paystackProvider';
 import { createPaystackIntent, applyPaystackVerification } from '../services/paystackTransactions';
 import { db } from '../config/firebase';
+import { amountDueCents } from '../services/pricing/tripFinancials';
+import { creditEliteTopUpForReference, ELITE_PAY_TOPUP_PURPOSE } from '../services/elitePay/elitePayService';
+
+import {
+  assertNoRawCardCredentials,
+  listPassengerPaymentMethods,
+  validateCardEligibilityForTrip,
+} from '../services/cardPaymentEligibilityService';
 
 function clientError(res: Response, err: any) {
   const status = typeof err?.status === 'number' ? err.status : 500;
   res.status(status).json({
     error: err?.message || 'Paystack error',
     code: err?.code || 'PAYSTACK_ERROR',
+    ...(err?.details && typeof err.details === 'object' ? err.details : {}),
   });
 }
 
 /** GET /api/v1/payments/paystack/status — no secrets. */
 export async function getPaystackStatus(_req: AuthenticatedRequest, res: Response): Promise<void> {
   res.status(200).json(paystackReadinessSummary());
+}
+
+/** GET /api/v1/payments/cards — list passenger's safe tokenized cards (no PAN/CVV). */
+export async function listSavedCards(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const uid = req.uid || req.user?.uid;
+    if (!uid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const fareCents = Math.max(0, Math.round(Number(req.query?.fareCents || 0)));
+    const summary = paystackReadinessSummary();
+    const cards = await listPassengerPaymentMethods(uid, fareCents);
+    res.status(200).json({
+      cards,
+      providerAvailable: summary.mode === 'TEST' || summary.mode === 'LIVE',
+      mode: summary.mode,
+      balanceCheckMode: 'PROVIDER_AUTHORIZATION',
+      canReadLiveBankBalance: false,
+      note: 'Card eligibility is verified server-side via payment method checks and provider authorization.',
+    });
+  } catch (err: any) {
+    clientError(res, err);
+  }
+}
+
+/**
+ * POST /api/v1/payments/cards/validate
+ * Server-authoritative pre-booking eligibility & zero-balance check.
+ */
+export async function validateCardPayment(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const uid = req.uid || req.user?.uid;
+    if (!uid) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    assertNoRawCardCredentials(req.body);
+    const fareCents =
+      typeof req.body?.fareCents === 'number'
+        ? Math.max(0, Math.round(req.body.fareCents))
+        : typeof req.body?.fareEstimate === 'number'
+          ? Math.max(0, Math.round(req.body.fareEstimate * 100))
+          : 0;
+    const result = await validateCardEligibilityForTrip({
+      passengerUid: uid,
+      fareCents,
+      paymentMethodId: req.body?.paymentMethodId ? String(req.body.paymentMethodId) : null,
+      paymentAuthorizationReference: req.body?.paymentAuthorizationReference
+        ? String(req.body.paymentAuthorizationReference)
+        : null,
+      idempotencyKey: req.body?.idempotencyKey ? String(req.body.idempotencyKey) : null,
+      throwOnIneligible: false,
+    });
+    res.status(result.eligible ? 200 : result.status).json(result);
+  } catch (err: any) {
+    clientError(res, err);
+  }
 }
 
 /**
@@ -37,6 +104,7 @@ export async function initializePaystackPayment(req: AuthenticatedRequest, res: 
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
+    assertNoRawCardCredentials(req.body);
 
     const amountCents = Number(req.body?.amountCents);
     const purpose = String(req.body?.purpose || 'TRIP').slice(0, 64);
@@ -55,7 +123,8 @@ export async function initializePaystackPayment(req: AuthenticatedRequest, res: 
       return;
     }
 
-    // Amount authority: if tripId provided, prefer locked fare on trip when present.
+    // Amount authority: for a trip, the server charges what the passenger owes (agreed fare + waiting
+    // charges − promotion discount); the client amount is ignored.
     let finalAmount = amountCents;
     if (tripId) {
       const trip = await db.collection('trips').doc(tripId).get();
@@ -68,11 +137,47 @@ export async function initializePaystackPayment(req: AuthenticatedRequest, res: 
         res.status(403).json({ error: 'Not your trip.', code: 'FORBIDDEN' });
         return;
       }
-      const locked =
-        Number(t.fareCents) ||
-        Number(t.fareTotalCents) ||
-        (t.fareEstimate != null ? Math.round(Number(t.fareEstimate) * 100) : 0);
-      if (locked > 0) finalAmount = locked;
+      const due = amountDueCents(t);
+      if (due > 0) finalAmount = due;
+
+      const prior = await db
+        .collection('paystack_transactions')
+        .where('uid', '==', uid)
+        .where('tripId', '==', tripId)
+        .get();
+      const alreadyPaid =
+        t.paymentStatus === 'PAID' ||
+        t.paymentStatus === 'PAYSTACK_TEST_SUCCESS' ||
+        prior.docs.some((d) => d.data().status === 'SUCCESS');
+      if (alreadyPaid) {
+        res.status(409).json({ error: 'This trip is already paid.', code: 'ALREADY_PAID' });
+        return;
+      }
+      const open = prior.docs.find((d) => {
+        const p = d.data();
+        return (p.status === 'INITIALIZED' || p.status === 'PENDING') && p.amountCents === finalAmount;
+      });
+      if (open) {
+        const p = open.data();
+        res.status(200).json({
+          created: false,
+          replayed: true,
+          provider: 'PAYSTACK',
+          mode: p.mode,
+          reference: open.id,
+          accessCode: p.accessCode,
+          authorizationUrl: p.authorizationUrl,
+          amountCents: p.amountCents,
+          currency: 'ZAR',
+          collectedLive: false,
+          note: 'Existing payment for this trip resumed — no duplicate charge was created.',
+        });
+        return;
+      }
+    }
+    if (!Number.isInteger(finalAmount) || finalAmount <= 0) {
+      res.status(400).json({ error: 'A positive amount in cents is required.', code: 'INVALID_AMOUNT' });
+      return;
     }
 
     const reference = newPaystackReference('EG');
@@ -147,6 +252,10 @@ export async function verifyPaystackPayment(req: AuthenticatedRequest, res: Resp
     }
 
     const verified = await verifyPaystackTransaction(reference);
+    const { classifyPaystackFailure } = await import('../platform/paystackProvider');
+    const failureInfo = verified.paid
+      ? null
+      : classifyPaystackFailure(verified.gatewayResponse, verified.status);
     const applied = await applyPaystackVerification({
       reference: verified.reference,
       providerStatus: verified.status,
@@ -155,10 +264,30 @@ export async function verifyPaystackPayment(req: AuthenticatedRequest, res: Resp
       gatewayResponse: verified.gatewayResponse,
       source: 'VERIFY_API',
       mode: verified.mode,
+      currency: verified.currency,
     });
 
+    // Elite Pay top-up: credit only from the verified SUCCESS record; idempotent, so safe on every verify.
+    let eliteTopUp: Record<string, unknown> = { credited: false };
+    try {
+      eliteTopUp = await creditEliteTopUpForReference(verified.reference);
+    } catch (err: any) {
+      eliteTopUp = { credited: false, reason: 'TOPUP_CREDIT_PENDING', detail: String(err?.code || 'ERROR') };
+    }
+
+    // Elite Pay top-ups notify from their own path (credit / failure) so the passenger gets one message.
+    const isTopUp = intent.exists && intent.data()?.purpose === ELITE_PAY_TOPUP_PURPOSE;
+    if (isTopUp && !eliteTopUp.credited) {
+      try {
+        const { notifyEliteTopUpFailedIfApplicable } = await import('../services/elitePay/elitePayNotifications');
+        await notifyEliteTopUpFailedIfApplicable(verified.reference);
+      } catch {
+        /* never fail verify because of notification */
+      }
+    }
+
     // M6 notifications only after authoritative apply (skip pure replays).
-    if (applied.applied && !applied.replayed) {
+    if (applied.applied && !applied.replayed && !isTopUp) {
       try {
         const { notifyPaymentEvent } = await import('../services/notificationService');
         const intentUid = intent.exists ? String(intent.data()?.uid || uid) : uid;
@@ -194,13 +323,16 @@ export async function verifyPaystackPayment(req: AuthenticatedRequest, res: Resp
       applied: applied.applied,
       replayed: applied.replayed,
       ledgerStatus: applied.status,
+      eliteTopUp,
       collectedLive: false, // LIVE_CHARGING_ENABLED remains false — never invent live collection
       reason: applied.reason || null,
+      failureCode: failureInfo?.code ?? null,
       note: verified.paid
         ? verified.mode === 'TEST'
           ? 'TEST success recorded. Not live settlement.'
           : 'Provider reports success — live settlement requires LIVE_CHARGING_ENABLED.'
-        : 'Payment not successful at provider. Browser return alone is never treated as paid.',
+        : failureInfo?.userMessage ||
+          'We could not authorize your selected card. Please check your payment method or try another card.',
     });
   } catch (err: any) {
     clientError(res, err);

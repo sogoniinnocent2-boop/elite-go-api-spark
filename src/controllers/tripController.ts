@@ -22,6 +22,7 @@ import {
   getTripReceipt,
   mapApiError,
   markDriverArrived,
+  confirmDriverArrivalByPassenger,
   promoteBackupDriver,
   setBackupDriverEligible,
   submitTripTip,
@@ -258,12 +259,46 @@ export async function resolveTripShare(req: Request, res: Response): Promise<voi
       }
     }
 
+    let driverSummary: {
+      displayName: string;
+      vehicle: {
+        make: string | null;
+        model: string | null;
+        color: string | null;
+        registrationNumber: string | null;
+      } | null;
+    } | null = null;
+    if (typeof tripData.driverUid === 'string' && tripData.driverUid.trim().length > 0) {
+      const drvSnap = await db.collection('users').doc(tripData.driverUid).get();
+      if (drvSnap.exists) {
+        const drv = drvSnap.data()!;
+        const v = (drv.vehicleInfo || drv.vehicle || {}) as Record<string, unknown>;
+        const rawName = String(drv.fullName || drv.displayName || 'Elite Go Driver').trim();
+        const firstName = rawName.split(/\s+/)[0] || 'Elite Go Driver';
+        driverSummary = {
+          displayName: escapeHtml(firstName),
+          vehicle:
+            v && (v.make || v.model || v.registrationNumber)
+              ? {
+                  make: v.make ? escapeHtml(String(v.make)) : null,
+                  model: v.model ? escapeHtml(String(v.model)) : null,
+                  color: v.color ? escapeHtml(String(v.color)) : null,
+                  registrationNumber: v.registrationNumber
+                    ? escapeHtml(String(v.registrationNumber))
+                    : null,
+                }
+              : null,
+        };
+      }
+    }
+
     const waiting = waitingSnapshotFromTrip(tripData, Date.now());
     const publicTripInfo = {
-      tripId: tripData.tripId,
+      tripId: tripData.tripId || shareData.tripId,
       status: escapeHtml(tripData.status),
       pickupLocation: tripData.pickupLocation ? { address: escapeHtml(tripData.pickupLocation.address) } : null,
       destination: tripData.destination ? { address: escapeHtml(tripData.destination.address) } : null,
+      driver: driverSummary,
       driverLocation: minimizedDriverLocation,
       locationStatus,
       contactName: escapeHtml(shareData.contactName),
@@ -284,6 +319,18 @@ export async function resolveTripShare(req: Request, res: Response): Promise<voi
 
     const acceptHeader = req.headers['accept'] || '';
     if (acceptHeader.includes('text/html')) {
+      const vehicleLine = publicTripInfo.driver?.vehicle
+        ? [
+            publicTripInfo.driver.vehicle.color,
+            publicTripInfo.driver.vehicle.make,
+            publicTripInfo.driver.vehicle.model,
+            publicTripInfo.driver.vehicle.registrationNumber
+              ? `(${publicTripInfo.driver.vehicle.registrationNumber})`
+              : null,
+          ]
+            .filter(Boolean)
+            .join(' ')
+        : 'Assigned vehicle';
       const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -309,6 +356,7 @@ export async function resolveTripShare(req: Request, res: Response): Promise<voi
         <h1>Elite Go Secure Ride Tracking</h1>
         <div class="badge">Shared with ${publicTripInfo.contactName}</div>
         <div class="section"><label>Trip Status</label><val>${publicTripInfo.status}</val></div>
+        ${publicTripInfo.driver ? `<div class="section"><label>Driver &amp; Vehicle</label><val>${publicTripInfo.driver.displayName} &middot; ${vehicleLine}</val></div>` : ''}
         <div class="section"><label>Pickup Location</label><val>${publicTripInfo.pickupLocation ? publicTripInfo.pickupLocation.address : 'Not specified'}</val></div>
         <div class="section"><label>Destination</label><val>${publicTripInfo.destination ? publicTripInfo.destination.address : 'Not specified'}</val></div>
         <div class="section"><label>Driver Location Status</label><val class="${publicTripInfo.locationStatus === 'LOCATION_FRESH' ? 'status-fresh' : publicTripInfo.locationStatus === 'LOCATION_STALE' ? 'status-stale' : 'status-unavail'}">${publicTripInfo.locationStatus}</val></div>
@@ -365,7 +413,10 @@ export async function createTrip(req: AuthenticatedRequest, res: Response): Prom
       specialTravelInstructions: req.body.specialTravelInstructions,
       idempotencyKey: req.body.idempotencyKey,
       paymentMethod: req.body.paymentMethod,
-      paymentProvider: req.body.paymentProvider
+      paymentProvider: req.body.paymentProvider,
+      paymentMethodId: req.body.paymentMethodId,
+      paymentAuthorizationReference: req.body.paymentAuthorizationReference,
+      promoCode: req.body.promoCode
     });
     res.status(result.isExisting ? 200 : 201).json(result);
   } catch (error: any) {
@@ -422,6 +473,8 @@ export async function editTrip(req: AuthenticatedRequest, res: Response): Promis
       scheduledFor: req.body.scheduledFor,
       passengerCount: req.body.passengerCount,
       rideCategory: req.body.rideCategory,
+      stops: req.body.stops,
+      revisedQuoteId: req.body.revisedQuoteId,
       reason: req.body.reason,
     });
     res.status(200).json(result);
@@ -505,7 +558,10 @@ export async function acceptTrip(req: AuthenticatedRequest, res: Response): Prom
       res.status(400).json({ error: 'Valid tripId is required.' });
       return;
     }
-    const result = await acceptTripRequest(tripId, req.uid!);
+    const result = await acceptTripRequest(tripId, req.uid!, {
+      fareCents: Number.isInteger(req.body?.expectedFareCents) ? req.body.expectedFareCents : undefined,
+      offerVersion: Number.isInteger(req.body?.expectedOfferVersion) ? req.body.expectedOfferVersion : undefined,
+    });
     res.status(200).json(result);
   } catch (error: any) {
     mapApiError(error, res);
@@ -621,7 +677,18 @@ export async function declineTrip(req: AuthenticatedRequest, res: Response): Pro
 export async function markArrived(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const tripId = String(req.params.tripId || '').trim();
-    const result = await markDriverArrived(tripId, req.uid!);
+    const reportUnverified = req.body?.reportUnverified === true;
+    const result = await markDriverArrived(tripId, req.uid!, { reportUnverified });
+    res.status(200).json(result);
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+export async function confirmDriverArrival(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const tripId = String(req.params.tripId || '').trim();
+    const result = await confirmDriverArrivalByPassenger(tripId, req.uid!);
     res.status(200).json(result);
   } catch (error: any) {
     mapApiError(error, res);

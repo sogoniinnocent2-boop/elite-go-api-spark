@@ -1,6 +1,7 @@
 import { FieldValue } from 'firebase-admin/firestore';
 import { db } from '../config/firebase';
 import type { CommissionRateType } from './commissionService';
+import type { TripFinancials } from './pricing/tripFinancials';
 
 /** Founder-only. Drivers do not read this collection; their own ledger remains on driverTransactions. */
 export const COMPANY_TRIP_FINANCIALS = 'company_trip_financials';
@@ -174,6 +175,9 @@ export async function getLockedCommissionRate(
   return { rateType, ratePercent: data.commissionRatePercent };
 }
 
+/** Founder-only, append-only money lines per trip (fare, payment, promotion funding, commission, driver net, refunds). */
+export const PLATFORM_FINANCIAL_LEDGER = 'platform_financial_ledger';
+
 export function finalCompanyFinancialPayload(input: {
   tripId: string;
   driverUid: string;
@@ -185,8 +189,26 @@ export function finalCompanyFinancialPayload(input: {
   paymentMethod: string;
   tipsCents: number;
   now: number;
+  settlement?: TripFinancials;
 }): Record<string, unknown> {
+  const s = input.settlement;
   return {
+    ...(s
+      ? {
+          settlement: s,
+          agreedFareCents: s.agreedFareCents,
+          waitingChargesCents: s.waitingChargesCents,
+          passengerPayableCents: s.passengerPayableCents,
+          promoDiscountCents: s.promoDiscountCents,
+          promoFunder: s.promoFunder,
+          promoFundingSource: s.promoFundingSource,
+          promoSponsorId: s.promoSponsorId,
+          sponsorLiabilityCents: s.sponsorLiabilityCents,
+          platformPromoCostCents: s.platformPromoCostCents,
+          tokenPaymentFeeCents: s.tokenPaymentFeeCents,
+          platformNetRevenueCents: s.platformNetRevenueCents,
+        }
+      : {}),
     tripId: input.tripId,
     driverUid: input.driverUid,
     phase: 'FINAL',

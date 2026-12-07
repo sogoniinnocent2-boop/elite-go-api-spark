@@ -84,3 +84,49 @@ export const taxiComplaintLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: 'Too many complaints. Wait 15 minutes and try again.', code: 'RATE_LIMITED' }
 });
+
+export const elitePlayLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: ((req: Request) => {
+    const uid = (req as Request & { uid?: string }).uid;
+    return uid ? `play:${uid}` : `play-ip:${req.ip || 'unknown'}`;
+  }) as any,
+  message: { error: 'Too many Elite Play requests. Slow down and try again.', code: 'PLAY_RATE_LIMITED' },
+});
+
+export const growthMutationLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: ((req: Request) => {
+    const uid = (req as Request & { uid?: string }).uid;
+    return uid ? `growth:${uid}` : `growth-ip:${req.ip || 'unknown'}`;
+  }) as any,
+  message: { error: 'Too many reward or promotion requests. Please wait a moment.', code: 'GROWTH_RATE_LIMITED' },
+});
+
+/** Unauthenticated referral-code checks during registration — IP keyed, tight. */
+export const referralValidateLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: ((req: Request) => `ref-validate:${req.ip || 'unknown'}`) as any,
+  message: { error: 'Too many referral checks. Please wait a moment.', code: 'REFERRAL_VALIDATE_RATE_LIMITED' },
+});
+
+export const passengerPromoMutationLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: ((req: Request) => {
+    const uid = (req as Request & { uid?: string }).uid;
+    return uid ? `pax-promo:${uid}` : `pax-promo-ip:${req.ip || 'unknown'}`;
+  }) as any,
+  message: { error: 'Too many promotion requests. Please wait a moment.', code: 'PROMO_RATE_LIMITED' },
+});

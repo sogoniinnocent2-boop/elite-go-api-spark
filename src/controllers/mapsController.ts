@@ -69,6 +69,13 @@ export async function listPlaceCategories(_req: AuthenticatedRequest, res: Respo
   res.status(200).json(maps.listPlaceCategories());
 }
 
+export async function listMallEntrances(req: AuthenticatedRequest, res: Response) {
+  const { findMallEntrances, SA_MALL_ENTRANCES } = await import('../services/maps/placesCategories');
+  const query = String(req.query?.query ?? req.query?.q ?? '').trim();
+  const entrances = query ? findMallEntrances(query) : SA_MALL_ENTRANCES;
+  res.status(200).json({ entrances });
+}
+
 export async function placesSearch(req: AuthenticatedRequest, res: Response) {
   try {
     const categoryId = String(req.body?.categoryId ?? req.query?.categoryId ?? '').trim();

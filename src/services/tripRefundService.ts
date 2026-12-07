@@ -10,6 +10,15 @@ import { LIVE_CHARGING_ENABLED } from '../platform/liveGates';
 import { resolvePaystackMode, paystackSecretKey } from '../platform/paystackProvider';
 import { recordLinkedCorrection } from './ledgerService';
 import { notifyPaymentEvent } from './notificationService';
+import {
+  allocateRefund,
+  refundLedgerLines,
+  type RefundAllocation,
+  type TripFinancials,
+} from './pricing/tripFinancials';
+import { PLATFORM_FINANCIAL_LEDGER } from './companyTripFinancials';
+import { reversePromoCodeRedemption } from './promoCodeService';
+import { creditEliteRefund } from './elitePay/elitePayService';
 
 export type TripRefundStatus =
   | 'REQUESTED'
@@ -117,6 +126,10 @@ export async function requestTripRefund(input: {
     throw new Error('PERMISSION_DENIED: Not your trip.');
   }
 
+  if (trip.paymentMethod === 'TOKENS') {
+    return requestEliteTripRefund(input, trip, key);
+  }
+
   const reference = String(trip.paymentReference || '').trim();
   if (!reference) {
     throw new Error('FAILED_PRECONDITION: No payment reference on trip — cannot refund.');
@@ -184,6 +197,76 @@ export async function requestTripRefund(input: {
   });
 
   return { refund, created: true };
+}
+
+/**
+ * Elite Pay refund: value goes back to the passenger's wallet (internal, no card provider involved).
+ * Wallet credit is idempotent per refund id and happens before the trip ledger reversal, so a retry never
+ * credits twice and never reverses without crediting.
+ */
+async function requestEliteTripRefund(
+  input: {
+    tripId: string;
+    requesterUid: string;
+    requesterRole: 'PASSENGER' | 'ADMIN' | 'FOUNDER' | 'SYSTEM';
+    amountCents: number;
+    reason: string;
+  },
+  trip: Record<string, any>,
+  key: string
+): Promise<{ refund: TripRefund; created: boolean }> {
+  const capturedCents = Number(trip.elitePayCapturedCents);
+  if (!Number.isInteger(capturedCents) || capturedCents <= 0) {
+    throw new Error('FAILED_PRECONDITION: Nothing was paid from Elite Pay for this trip, so there is nothing to refund.');
+  }
+  const syntheticReference = `ELITE_PAY:${input.tripId}`;
+  const already = await sumSucceededRefundsCents(input.tripId, syntheticReference);
+  const refundable = computeRefundableCents(capturedCents, already);
+  validateRefundAmount(input.amountCents, refundable);
+
+  const now = Date.now();
+  const refundId = crypto.randomBytes(12).toString('hex');
+  const refund: TripRefund = {
+    refundId,
+    tripId: input.tripId,
+    passengerUid: trip.passengerUid,
+    driverUid: typeof trip.driverUid === 'string' ? trip.driverUid : null,
+    originalReference: syntheticReference,
+    originalAmountCents: capturedCents,
+    refundAmountCents: input.amountCents,
+    previouslyRefundedCents: already,
+    currency: 'ZAR',
+    status: 'REQUESTED',
+    reason: String(input.reason || '').slice(0, 500) || 'Elite Pay refund',
+    requestedByUid: input.requesterUid,
+    requestedByRole: input.requesterRole,
+    providerRefundReference: null,
+    providerMode: 'ELITE_PAY_WALLET',
+    collectedLive: false,
+    idempotencyKey: key,
+    createdAt: now,
+    updatedAt: now,
+    confirmedAt: null,
+    confirmedByUid: null,
+    auditRef: `RF-${refundId.slice(0, 8).toUpperCase()}`,
+    note: null,
+  };
+  await db.collection(COL).doc(refundId).set(refund);
+
+  await creditEliteRefund({
+    uid: String(trip.passengerUid),
+    tripId: input.tripId,
+    amountCents: input.amountCents,
+    refundKey: refundId,
+  });
+  const done = await finalizeTripRefundSuccess({
+    refundId,
+    providerRefundReference: `ELITE_PAY_WALLET_${refundId}`,
+    confirmedByUid: input.requesterUid,
+    providerMode: 'ELITE_PAY_WALLET',
+    evidenceNote: 'Refunded to the passenger Elite Pay wallet.',
+  });
+  return { refund: done, created: true };
 }
 
 /**
@@ -350,9 +433,11 @@ async function finalizeTripRefundSuccess(params: {
     { merge: true }
   );
 
+  const allocation = await recordRefundFinancialReversal(refund, already);
+
   // Ledger: reverse proportional driver net if electronic pending/available was posted.
   if (refund.driverUid) {
-    await applyDriverRefundReversal(refund);
+    await applyDriverRefundReversal(refund, allocation?.driverNetReversalCents);
   }
 
   await db.collection('admin_audit_logs').add({
@@ -365,6 +450,18 @@ async function finalizeTripRefundSuccess(params: {
     status,
     createdAt: now,
   });
+
+  // Reverse any provisional growth/referral/campaign rewards tied to this refunded trip.
+  try {
+    const { reverseGrowthRewardsForRefund } = await import('./growth/growthProgramService');
+    await reverseGrowthRewardsForRefund({
+      tripId: refund.tripId,
+      refundId: refund.refundId,
+      reason: `Trip refund ${refund.refundId} (${status})`,
+    });
+  } catch (err) {
+    console.warn('[TripRefund] Growth reversal hook failed:', (err as Error)?.message);
+  }
 
   try {
     await notifyPaymentEvent(
@@ -390,7 +487,63 @@ async function finalizeTripRefundSuccess(params: {
   return updated;
 }
 
-async function applyDriverRefundReversal(refund: TripRefund): Promise<void> {
+/**
+ * Splits the refund across the trip's settled allocations and writes immutable reversal lines to the
+ * platform ledger (idempotent per refund), then reverses the matching share of any promotion.
+ * Trips settled before the financial snapshot existed have no settlement and are skipped.
+ */
+async function recordRefundFinancialReversal(
+  refund: TripRefund,
+  alreadyRefundedCents: number
+): Promise<RefundAllocation | null> {
+  const company = (await db.collection('company_trip_financials').doc(refund.tripId).get()).data();
+  const settlement = company?.settlement as TripFinancials | undefined;
+  if (!settlement || !Number.isInteger(settlement.passengerPayableCents)) return null;
+  if (alreadyRefundedCents + refund.refundAmountCents > settlement.passengerPayableCents) {
+    console.warn(`[TripRefund] Refund ${refund.refundId} exceeds settled payable for trip ${refund.tripId}; ledger split skipped.`);
+    return null;
+  }
+  const allocation = allocateRefund(settlement, refund.refundAmountCents, alreadyRefundedCents);
+  const lines = refundLedgerLines(settlement, allocation, {
+    passengerUid: refund.passengerUid,
+    driverUid: refund.driverUid,
+  });
+  const now = Date.now();
+  await db.runTransaction(async (tx) => {
+    const firstRef = db.collection(PLATFORM_FINANCIAL_LEDGER).doc(`${refund.tripId}_REFUND_${refund.refundId}_REFUND`);
+    if ((await tx.get(firstRef)).exists) return;
+    for (const line of lines) {
+      tx.create(db.collection(PLATFORM_FINANCIAL_LEDGER).doc(`${refund.tripId}_REFUND_${refund.refundId}_${line.category}`), {
+        ...line,
+        tripId: refund.tripId,
+        refundId: refund.refundId,
+        source: 'TRIP_REFUND',
+        currency: 'ZAR',
+        createdAt: now,
+      });
+    }
+    tx.set(
+      db.collection('company_trip_financials').doc(refund.tripId),
+      {
+        refundedCents: FieldValue.increment(allocation.refundCents),
+        refundedCommissionCents: FieldValue.increment(allocation.commissionReversalCents),
+        refundedDriverNetCents: FieldValue.increment(allocation.driverNetReversalCents),
+        refundedPromoDiscountCents: FieldValue.increment(allocation.promoReversalCents),
+        refundedTokenFeeCents: FieldValue.increment(allocation.tokenFeeReversalCents),
+        updatedAt: now,
+      },
+      { merge: true }
+    );
+  });
+  if (allocation.promoReversalCents > 0) {
+    await reversePromoCodeRedemption(refund.tripId, refund.refundId, allocation.promoReversalCents).catch((err) =>
+      console.warn('[TripRefund] Promo reversal failed:', (err as Error)?.message)
+    );
+  }
+  return allocation;
+}
+
+async function applyDriverRefundReversal(refund: TripRefund, settledNetReversalCents?: number): Promise<void> {
   if (!refund.driverUid) return;
   // Reverse net portion: find PLATFORM_COMMISSION + TRIP_EARNING for trip; reverse net only once per refund id.
   const earningSnap = await db
@@ -424,7 +577,9 @@ async function applyDriverRefundReversal(refund: TripRefund): Promise<void> {
   const netGross = Math.max(0, gross - commissionAbs);
   const netShare = Math.min(
     netGross,
-    Math.round((netGross * refund.refundAmountCents) / refund.originalAmountCents)
+    typeof settledNetReversalCents === 'number'
+      ? settledNetReversalCents
+      : Math.round((netGross * refund.refundAmountCents) / refund.originalAmountCents)
   );
   if (netShare <= 0) return;
 

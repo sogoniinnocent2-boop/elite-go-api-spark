@@ -8,8 +8,52 @@ import {
   DEFAULT_WORK_REST_POLICY,
   enrichOfferBreakdown,
   getUiStrings,
+  ONLINE_ACCRUAL_MAX_GAP_MS,
+  onlineAccrualMs,
+  sessionResetByInactivity,
   SUPPORTED_UI_LOCALES,
 } from '../src/services/driverExperienceService';
+
+describe('Driver Experience — online time accrual', () => {
+  const now = 1_800_000_000_000;
+
+  it('credits the full gap between regular heartbeats', () => {
+    expect(onlineAccrualMs(now - 20_000, now)).toBe(20_000);
+  });
+
+  it('does not count a dead-app silence as worked time', () => {
+    const threeWeeks = 21 * 24 * 3600 * 1000;
+    expect(onlineAccrualMs(now - threeWeeks, now)).toBe(ONLINE_ACCRUAL_MAX_GAP_MS);
+  });
+
+  it('credits nothing without a previous event or with a clock moving backwards', () => {
+    expect(onlineAccrualMs(0, now)).toBe(0);
+    expect(onlineAccrualMs(now + 5_000, now)).toBe(0);
+  });
+});
+
+describe('Driver Experience — session reset after rest-length inactivity', () => {
+  const now = 1_800_000_000_000;
+  const hour = 3600 * 1000;
+
+  it('starts a new session after an overnight break', () => {
+    expect(sessionResetByInactivity(now - 9 * hour, now, 4)).toBe(true);
+  });
+
+  it('resets exactly at the configured rest period', () => {
+    expect(sessionResetByInactivity(now - 4 * hour, now, 4)).toBe(true);
+    expect(sessionResetByInactivity(now - 4 * hour + 1, now, 4)).toBe(false);
+  });
+
+  it('keeps the session through short breaks and without history', () => {
+    expect(sessionResetByInactivity(now - 30 * 60 * 1000, now, 4)).toBe(false);
+    expect(sessionResetByInactivity(0, now, 4)).toBe(false);
+  });
+
+  it('defaults to the approved 12h on / 4h rest guidance', () => {
+    expect(DEFAULT_WORK_REST_POLICY.proposedRestHoursAfterCap).toBe(4);
+  });
+});
 
 describe('Driver Experience — work/rest policy defaults', () => {
   it('defaults to 12h session cap with mandatory rest OFF', () => {

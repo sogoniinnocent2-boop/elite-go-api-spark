@@ -7,6 +7,7 @@ import {
   updateDriverPreferences,
   updateDriverHeartbeatLocation,
   getMatchedOffers,
+  getPublicPassengerCardForTrip,
   getEarningsDashboard,
   getOrCreateReferralProfile,
   listReferralAttributions,
@@ -160,6 +161,37 @@ export async function getOnlineEligibility(req: Request, res: Response) {
     res.json(await checkEliteDriverOnlineEligibility(driverUid));
   } catch (e: any) {
     res.status(400).json({ error: e.message });
+  }
+}
+
+/** GET /driver/trips/:tripId/earnings — ZAR-only earnings snapshot for the assigned driver. */
+export async function getTripEarnings(req: Request, res: Response) {
+  const driverUid = uid(req);
+  if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
+  try {
+    const { getDriverTripEarnings } = await import('../services/payments/driverEarningsSnapshot');
+    res.status(200).json(await getDriverTripEarnings(driverUid, String(req.params.tripId || '').trim()));
+  } catch (e: any) {
+    res.status(e.status || 400).json({ error: String(e.message || '').replace(/^[A-Z_]+: /, ''), code: e.code || 'EARNINGS_ERROR' });
+  }
+}
+
+export async function getTripPassengerCard(req: Request, res: Response) {
+  const driverUid = uid(req);
+  if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
+  const tripId = String(req.params.tripId || '').trim();
+  if (!tripId) {
+    res.status(400).json({ error: 'tripId is required.', code: 'MISSING_TRIP_ID' });
+    return;
+  }
+  try {
+    const card = await getPublicPassengerCardForTrip(driverUid, tripId);
+    res.status(200).json(card);
+  } catch (e: any) {
+    res.status(e.status || 400).json({
+      error: e.message || 'Could not load passenger card.',
+      code: e.code || 'PASSENGER_CARD_ERROR',
+    });
   }
 }
 
@@ -427,9 +459,12 @@ export async function getTripHistory(req: Request, res: Response) {
     });
     const { driverFiguresForTrips } = await import('../services/companyTripFinancials');
     const figures = await driverFiguresForTrips(driverUid, trips.map((t) => t.tripId));
+    const { driverEarningsForTrips } = await import('../services/payments/driverEarningsSnapshot');
+    const earnings = await driverEarningsForTrips(driverUid, snap.docs.map((d) => ({ tripId: d.id, trip: d.data() })));
     trips = trips.map((t) => {
       const fig = figures.get(t.tripId);
-      return fig ? { ...t, ...fig } : t;
+      const withFigures = fig ? { ...t, ...fig } : t;
+      return { ...withFigures, earnings: earnings.get(t.tripId) ?? null };
     });
     if (q) {
       trips = trips.filter(
@@ -711,8 +746,10 @@ export async function postDriverPassengerRating(req: Request, res: Response) {
     const result = await submitDriverPassengerRating(driverUid, {
       tripId: String(req.body?.tripId || ''),
       rating: Number(req.body?.rating),
-      feedback: Array.isArray(req.body?.feedback) ? req.body.feedback : undefined,
-      comment: req.body?.comment != null ? String(req.body.comment) : undefined
+      feedback: req.body?.feedback,
+      improvements: req.body?.improvements,
+      comment: req.body?.comment,
+      otherFeedback: req.body?.otherFeedback
     });
     res.status(201).json(result);
   } catch (e: any) {

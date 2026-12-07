@@ -244,6 +244,45 @@ export async function updatePassengerStatus(req: AuthenticatedRequest, res: Resp
   res.status(200).json({ success: true, passengerUid: trimmedUid, status: newStatus, reason: trimmedReason || null });
 }
 
+/**
+ * Admin console session check. The console must not read admin_users with the client SDK
+ * (staging rules deny all client reads); the server is the authority for admin identity.
+ */
+export async function getAdminSession(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const snap = await db.collection('admin_users').doc(req.uid!).get();
+    if (!snap.exists) {
+      res.status(403).json({ error: 'Administrator profile record not found.', code: 'ADMIN_PROFILE_MISSING' });
+      return;
+    }
+    const data = snap.data() || {};
+    const role = typeof data.role === 'string' ? data.role.trim() : '';
+    if (!role) {
+      res.status(403).json({ error: 'Administrator role is missing or invalid.', code: 'ADMIN_ROLE_INVALID' });
+      return;
+    }
+    if (data.status === 'SUSPENDED') {
+      res.status(403).json({ error: 'This administrator account has been suspended.', code: 'ADMIN_SUSPENDED' });
+      return;
+    }
+    if (data.isActive !== true || data.status !== 'ACTIVE') {
+      res.status(403).json({ error: 'This administrator account is not active.', code: 'ADMIN_INACTIVE' });
+      return;
+    }
+    res.status(200).json({
+      uid: req.uid,
+      email: typeof data.email === 'string' ? data.email : req.user?.email || '',
+      role,
+      status: 'ACTIVE',
+      permissions: Array.isArray(data.permissions) ? data.permissions : [],
+      assignedAt: data.assignedAt ?? null,
+    });
+  } catch (error: any) {
+    console.error('[admin/session] lookup failed:', error?.message || error);
+    res.status(500).json({ error: 'Administrator session could not be verified.', code: 'ADMIN_SESSION_INTERNAL' });
+  }
+}
+
 export async function listAdminStaff(req: AuthenticatedRequest, res: Response): Promise<void> {
   const callerSnap = await db.collection('admin_users').doc(req.uid!).get();
   const callerRole = String(callerSnap.data()?.role || '');

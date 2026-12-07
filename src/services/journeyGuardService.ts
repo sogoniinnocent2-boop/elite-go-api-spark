@@ -5,6 +5,7 @@
 import { db } from '../config/firebase';
 import { SCHEDULE_LIVE_DISPATCH_LEAD_MS } from './scheduleReservation';
 import { notifyTripRequested } from './notificationService';
+import { tripDisplayReference } from './tripReference';
 
 export type JourneyGuardAlertType =
   | 'UNASSIGNED_APPROACHING'
@@ -60,7 +61,7 @@ export async function runJourneyGuardScan(now = Date.now()): Promise<{
         severity: mins <= 45 ? 'HIGH' : 'MEDIUM',
         message: `Unassigned scheduled booking — pickup in ~${mins} min.`,
         createdAt: now,
-        bookingReference: t.bookingReference || null,
+        bookingReference: tripDisplayReference(t.bookingReference, tripId),
         passengerUid: t.passengerUid || null,
         assignmentStatus: t.assignmentStatus || 'NONE',
       });

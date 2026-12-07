@@ -26,10 +26,11 @@ export type TransactionType =
   | 'WITHDRAWAL'             // cash-out debit
   | 'WITHDRAWAL_FEE'         // early cash-out fee debit
   | 'ADJUSTMENT'             // manual adjustment (requires admin, audit required)
+  | 'PROMO_REIMBURSEMENT'    // promo discount on a cash trip paid to the driver by the funder; already inside TRIP_EARNING gross
   | 'REVERSAL';              // reversal of a previous transaction
 
 export type TransactionStatus = 'PENDING' | 'CONFIRMED' | 'FAILED' | 'REVERSED';
-export type PaymentMethod = 'CASH' | 'ELECTRONIC' | 'UNKNOWN';
+export type PaymentMethod = 'CASH' | 'ELECTRONIC' | 'TOKENS' | 'UNKNOWN';
 
 export interface LedgerTransaction {
   transactionId: string;
@@ -144,7 +145,7 @@ export async function recordTransaction(
   } = {}
 ): Promise<LedgerTransaction> {
   assertIntegerCents(amountCents);
-  if (type === 'REVERSAL' || type === 'ADJUSTMENT') {
+  if (type === 'REVERSAL' || type === 'ADJUSTMENT' || type === 'PROMO_REIMBURSEMENT') {
     assertNonZeroIntegerCents(amountCents);
   }
   if ((type === 'REVERSAL' || type === 'ADJUSTMENT') && options.relatedTransactionId != null) {
@@ -275,6 +276,11 @@ export async function recordTransaction(
       case 'ADJUSTMENT':
         walletUpdate.availableBalanceCents = wallet.availableBalanceCents + amountCents;
         if (amountCents > 0) walletUpdate.totalEarnedCents = wallet.totalEarnedCents + amountCents;
+        break;
+
+      case 'PROMO_REIMBURSEMENT':
+        // Payable to the driver, but not new earnings: the cash-trip TRIP_EARNING gross already includes it.
+        walletUpdate.availableBalanceCents = wallet.availableBalanceCents + amountCents;
         break;
 
       case 'REVERSAL':

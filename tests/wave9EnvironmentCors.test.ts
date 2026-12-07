@@ -79,6 +79,70 @@ describe('Wave 9 environment gates', () => {
   });
 });
 
+describe('Environment fail-closed rules', () => {
+  const noEmulator = {
+    ELITE_ENV: undefined,
+    EG_ENV: undefined,
+    USE_EMULATOR: 'false',
+    FIRESTORE_EMULATOR_HOST: undefined,
+    FIREBASE_AUTH_EMULATOR_HOST: undefined,
+    FIREBASE_STORAGE_EMULATOR_HOST: undefined,
+  };
+
+  it('refuses to boot when ELITE_ENV is missing and no emulator is configured', () => {
+    const v = validateEliteEnvironment({ ...noEmulator, FIREBASE_PROJECT_ID: 'szengo-3c533' });
+    expect(v.ok).toBe(false);
+    expect(v.errors.some((e) => /ELITE_ENV is not set/.test(e))).toBe(true);
+  });
+
+  it('refuses an unrecognised ELITE_ENV instead of falling back to DEVELOPMENT', () => {
+    const v = validateEliteEnvironment({ ...noEmulator, ELITE_ENV: 'PROD', FIREBASE_PROJECT_ID: 'x' });
+    expect(v.ok).toBe(false);
+    expect(v.errors.some((e) => /not recognised/.test(e))).toBe(true);
+  });
+
+  it('refuses NODE_ENV=production with a development or emulator environment', () => {
+    const dev = validateEliteEnvironment({
+      ...noEmulator,
+      ELITE_ENV: 'DEVELOPMENT',
+      NODE_ENV: 'production',
+      FIREBASE_PROJECT_ID: 'elitego-dev',
+    });
+    expect(dev.ok).toBe(false);
+    expect(dev.errors.some((e) => /NODE_ENV=production/.test(e))).toBe(true);
+
+    const emu = validateEliteEnvironment({
+      NODE_ENV: 'production',
+      FIRESTORE_EMULATOR_HOST: '127.0.0.1:8080',
+      FIREBASE_PROJECT_ID: 'szengo-3c533',
+    });
+    expect(emu.ok).toBe(false);
+  });
+
+  it('refuses DEVELOPMENT against the production project without emulators', () => {
+    const v = validateEliteEnvironment({ ...noEmulator, ELITE_ENV: 'DEVELOPMENT', FIREBASE_PROJECT_ID: 'szengo-3c533' });
+    expect(v.ok).toBe(false);
+    expect(v.errors.some((e) => /must not connect to the production Firebase project/.test(e))).toBe(true);
+  });
+
+  it('accepts explicit DEVELOPMENT against a separate project', () => {
+    const v = validateEliteEnvironment({ ...noEmulator, ELITE_ENV: 'DEVELOPMENT', FIREBASE_PROJECT_ID: 'elitego-dev' });
+    expect(v.ok).toBe(true);
+  });
+
+  it('accepts PRODUCTION only with the production project and CORS origins', () => {
+    const base = { ...noEmulator, ELITE_ENV: 'PRODUCTION', NODE_ENV: 'production' };
+    expect(validateEliteEnvironment({ ...base, FIREBASE_PROJECT_ID: 'elitego-staging', CORS_ALLOWED_ORIGINS: 'https://a.example' }).ok).toBe(false);
+    expect(validateEliteEnvironment({ ...base, FIREBASE_PROJECT_ID: 'szengo-3c533' }).ok).toBe(false);
+    expect(validateEliteEnvironment({ ...base, FIREBASE_PROJECT_ID: 'szengo-3c533', CORS_ALLOWED_ORIGINS: 'https://a.example' }).ok).toBe(true);
+  });
+
+  it('validates the env object passed in, not the ambient process env', () => {
+    expect(resolveEliteEnv({ ELITE_ENV: 'staging' })).toBe('STAGING');
+    expect(resolveEliteEnv({ FIRESTORE_EMULATOR_HOST: '127.0.0.1:8080' })).toBe('EMULATOR_PILOT');
+  });
+});
+
 describe('Wave 9 CORS allowlist', () => {
   const prev = { ...process.env };
 

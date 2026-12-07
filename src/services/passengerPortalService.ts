@@ -3,6 +3,14 @@ import { FieldValue } from 'firebase-admin/firestore';
 import { db } from '../config/firebase';
 import { assertActivePassenger } from '../middleware/roles';
 import { createFareQuote, FareQuoteRequest } from './fareQuoteService';
+import {
+  assertTripId,
+  assertValidRatingValue,
+  createRatingRecordOnce,
+  normalizeFeedback,
+  normalizeOtherFeedback,
+  normalizeRatingComment,
+} from './ratingFeedbackCatalogue';
 
 /** Provider ports — real SMS/call/PSP adapters are not activated in this environment. */
 export interface SmsProvider {
@@ -278,6 +286,14 @@ function userPhoneE164(user: Record<string, any> | undefined | null): string | n
   );
 }
 
+/** Peer phone numbers are returned to the caller only; the audit record keeps presence flags. */
+export function callSessionAuditRecord<T extends { dialNumber: string | null }>(
+  record: T
+): Omit<T, 'dialNumber'> & { dialNumberPresent: boolean } {
+  const { dialNumber, ...rest } = record;
+  return { ...rest, dialNumberPresent: !!dialNumber };
+}
+
 /**
  * Trip-scoped call session: prefer masked provider; otherwise return a temporary
  * direct-dial number for the other participant (never for unrelated users).
@@ -332,11 +348,7 @@ export async function createMaskedCallSession(passengerUid: string, tripId: stri
     createdAt: Date.now()
   };
   const id = crypto.randomBytes(8).toString('hex');
-  await db.collection('callMaskSessions').doc(id).set({
-    ...record,
-    // Persist dialNumber hashed-ish note for audit without expanding blast radius in logs.
-    dialNumberPresent: !!dialNumber
-  });
+  await db.collection('callMaskSessions').doc(id).set(callSessionAuditRecord(record));
   return { sessionId: id, ...record };
 }
 
@@ -391,10 +403,7 @@ export async function createDriverTripCallSession(driverUid: string, tripId: str
     initiatedBy: 'DRIVER'
   };
   const id = crypto.randomBytes(8).toString('hex');
-  await db.collection('callMaskSessions').doc(id).set({
-    ...record,
-    dialNumberPresent: !!dialNumber
-  });
+  await db.collection('callMaskSessions').doc(id).set(callSessionAuditRecord(record));
   return { sessionId: id, ...record };
 }
 
@@ -513,7 +522,18 @@ export async function listPromotions(passengerUid: string) {
   return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
 }
 
-export async function validateVoucher(passengerUid: string, code: string) {
+/**
+ * Checks a code. With a fare it returns the exact discount and payable amount for that fare;
+ * nothing is reserved until the code is sent with the booking.
+ */
+export async function validateVoucher(
+  passengerUid: string,
+  code: string,
+  fareCents?: number,
+  rideCategory?: string,
+  rideProduct?: string,
+  pickup?: { latitude: number; longitude: number }
+) {
   await assertActivePassenger(passengerUid);
   const normalized = code.trim().toUpperCase();
   const snap = await db
@@ -526,36 +546,88 @@ export async function validateVoucher(passengerUid: string, code: string) {
     return { valid: false, reason: 'Voucher not found or inactive.' };
   }
   const promo = snap.docs[0].data();
-  return {
-    valid: true,
+  const base = {
     promotionId: snap.docs[0].id,
     code: normalized,
+    promoName: promo.name || promo.description || normalized,
     percentOff: promo.percentOff ?? null,
     amountOffCents: promo.amountOffCents ?? null,
-    message: promo.description || 'Voucher accepted for eligible trips.'
+    minFareCents: promo.minFareCents ?? null,
+    maxDiscountCents: promo.maxDiscountCents ?? null,
+    expiresAt: promo.expiresAt ?? null,
+    fundingSource: promo.fundingSource === 'SPONSOR' || promo.sponsorId ? 'SPONSOR' : 'ELITE_GO',
+    sponsorName: promo.sponsorName ?? null,
+  };
+  if (typeof fareCents === 'number' && Number.isInteger(fareCents) && fareCents > 0) {
+    const { previewPromoCode } = await import('./promoCodeService');
+    const ev = await previewPromoCode({
+      passengerUid,
+      code: normalized,
+      fareCents,
+      categoryId: rideCategory ?? null,
+      rideProduct: rideProduct ?? null,
+      pickup: pickup ?? null,
+    });
+    return {
+      ...base,
+      valid: ev.eligible,
+      reason: ev.eligible ? null : ev.reason,
+      reasonCode: ev.reasonCode,
+      originalFareCents: ev.originalFareCents,
+      discountCents: ev.discountCents,
+      payableCents: ev.payableCents,
+      message: ev.eligible ? ev.reason : ev.reason,
+    };
+  }
+  // No fare yet: check the account/time/usage rules; trip-specific rules are checked on the fare.
+  const { previewPromoCode } = await import('./promoCodeService');
+  const general = await previewPromoCode({
+    passengerUid,
+    code: normalized,
+    fareCents: Math.max(Number(promo.minFareCents) || 0, 10_000),
+    categoryId: Array.isArray(promo.categories) && promo.categories.length ? promo.categories[0] : null,
+    rideProduct: Array.isArray(promo.rideProducts) && promo.rideProducts.length ? promo.rideProducts[0] : null,
+    pickup: promo.geo && Number.isFinite(promo.geo.latitude) ? { latitude: promo.geo.latitude, longitude: promo.geo.longitude } : null,
+  });
+  if (!general.eligible) {
+    return { ...base, valid: false, reason: general.reason, reasonCode: general.reasonCode };
+  }
+  return {
+    ...base,
+    valid: true,
+    message:
+      (promo.description || 'Voucher accepted for eligible trips.') +
+      ' Add it to your next booking — the discount is confirmed on the fare before you book.',
   };
 }
 
 export async function submitTripRating(passengerUid: string, body: {
   tripId: string;
   rating: number;
-  compliments?: string[];
-  comment?: string;
+  compliments?: unknown;
+  improvements?: unknown;
+  comment?: unknown;
+  otherFeedback?: unknown;
 }) {
   await assertActivePassenger(passengerUid);
-  if (!Number.isFinite(body.rating) || body.rating < 1 || body.rating > 5) {
-    throw Object.assign(new Error('Rating must be between 1 and 5.'), { status: 400 });
-  }
-  const tripSnap = await db.collection('trips').doc(body.tripId).get();
+  const rating = assertValidRatingValue(body.rating);
+  const tripId = assertTripId(body.tripId);
+  const feedback = normalizeFeedback('PASSENGER_TO_DRIVER', body.compliments, body.improvements);
+  const comment = normalizeRatingComment(body.comment);
+  const otherFeedback = normalizeOtherFeedback(body.otherFeedback);
+  const tripSnap = await db.collection('trips').doc(tripId).get();
   if (!tripSnap.exists) throw Object.assign(new Error('Trip not found.'), { status: 404 });
   const trip = tripSnap.data()!;
   if (trip.passengerUid !== passengerUid) {
     throw Object.assign(new Error('Trip ownership mismatch.'), { status: 403 });
   }
+  if (trip.driverUid && trip.driverUid === passengerUid) {
+    throw Object.assign(new Error('You cannot rate yourself.'), { status: 403 });
+  }
   if (trip.status !== 'COMPLETED') {
     throw Object.assign(new Error('Only completed trips can be rated.'), { status: 400 });
   }
-  const ratingId = `${body.tripId}_${passengerUid}`;
+  const ratingId = `${tripId}_${passengerUid}`;
   const existing = await db.collection('tripRatings').doc(ratingId).get();
   if (existing.exists) {
     throw Object.assign(new Error('This trip has already been rated.'), { status: 409 });
@@ -565,18 +637,19 @@ export async function submitTripRating(passengerUid: string, body: {
   }
   const record = {
     ratingId,
-    tripId: body.tripId,
+    tripId,
     passengerUid,
     driverUid: trip.driverUid || null,
-    rating: Math.round(body.rating),
-    compliments: Array.isArray(body.compliments) ? body.compliments.slice(0, 8) : [],
-    comment: body.comment ? String(body.comment).slice(0, 500) : null,
+    rating,
+    compliments: feedback.compliments,
+    complimentIds: feedback.complimentIds,
+    improvements: feedback.improvements,
+    improvementIds: feedback.improvementIds,
+    comment,
+    ...(otherFeedback ? { otherFeedback } : {}),
     createdAt: Date.now()
   };
-  await db.collection('tripRatings').doc(ratingId).set({
-    ...record,
-    raterRole: 'PASSENGER'
-  });
+  await createRatingRecordOnce(ratingId, { ...record, raterRole: 'PASSENGER' }, 'This trip has already been rated.');
   // Mirror onto trip so Activity history can hide the Rate CTA without a second join.
   await tripSnap.ref.update({
     passengerRating: record.rating,
@@ -587,7 +660,7 @@ export async function submitTripRating(passengerUid: string, body: {
   if (trip.driverUid && Array.isArray(record.compliments) && record.compliments.length > 0) {
     await db.collection('driverCompliments').doc(ratingId).set({
       complimentId: ratingId,
-      tripId: body.tripId,
+      tripId,
       driverUid: trip.driverUid,
       passengerUid,
       compliments: record.compliments,
@@ -598,7 +671,7 @@ export async function submitTripRating(passengerUid: string, body: {
   if (trip.driverUid) {
     try {
       const { notifyRatingReceived } = await import('./notificationService');
-      await notifyRatingReceived(body.tripId, String(trip.driverUid), 'DRIVER');
+      await notifyRatingReceived(tripId, String(trip.driverUid), 'DRIVER');
     } catch (err) {
       console.warn('[submitTripRating] rating notification failed:', (err as Error)?.message);
     }

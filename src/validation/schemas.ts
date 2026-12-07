@@ -76,10 +76,16 @@ export const createTripSchema = z.object({
   recurringWeekly: z.boolean().optional(),
   specialTravelInstructions: z.string().max(400).optional(),
   idempotencyKey: z.string().min(8).max(128).optional(),
-  /** CASH (default) or ELECTRONIC (PayShap / Card sandbox) */
-  paymentMethod: z.enum(['CASH', 'ELECTRONIC']).optional(),
+  /** CASH (default), ELECTRONIC (PayShap / Card) or TOKENS (Elite Pay wallet) */
+  paymentMethod: z.enum(['CASH', 'ELECTRONIC', 'TOKENS']).optional(),
   /** Required when paymentMethod is ELECTRONIC */
-  paymentProvider: z.enum(['PAYSHAP', 'CARD']).optional()
+  paymentProvider: z.enum(['PAYSHAP', 'CARD']).optional(),
+  /** Optional tokenized saved payment method id (server-verified; never raw card data) */
+  paymentMethodId: z.string().min(1).max(128).optional(),
+  /** Optional pre-authorized Paystack transaction reference (server-verified) */
+  paymentAuthorizationReference: z.string().min(4).max(128).optional(),
+  /** Promo code — reserved atomically at booking; an ineligible code rejects the booking. */
+  promoCode: z.string().trim().min(3).max(32).optional(),
 }).refine((b) => !!b.fareQuoteId || typeof b.fareEstimate === 'number', {
   message: 'fareQuoteId or fareEstimate is required'
 }).refine((b) => b.bookingType !== 'SCHEDULED' || (typeof b.scheduledFor === 'number' && b.scheduledFor > Date.now()), {
@@ -90,6 +96,8 @@ export const createTripSchema = z.object({
   message: 'seatsRequested is required for SHARE rides'
 }).refine((b) => b.rideProduct !== 'CITY_TO_CITY' || !!b.departureCity && !!b.destinationCity, {
   message: 'departureCity and destinationCity are required for CITY_TO_CITY'
+}).refine((b: any) => !('cardNumber' in b || 'pan' in b || 'cvv' in b || 'cvc' in b), {
+  message: 'Raw card numbers and CVV values are forbidden'
 });
 
 /** Preset tip amounts in cents — 0 = no tip; common R5/R10/R20/R30/R50 */
@@ -134,9 +142,13 @@ export const tripEditRequestSchema = z.object({
   scheduledFor: z.number().int().positive().optional(),
   passengerCount: z.number().int().min(1).max(7).optional(),
   rideCategory: z.enum(['standard', 'faster', 'priority', 'female_only', 'xl', 'comfort', 'van', 'premium']).optional(),
+  /** Full replacement list of intermediate stops in travel order (empty array removes all stops). */
+  stops: z.array(stopSchema).max(5).optional(),
+  /** Passenger approval of a revised fare returned by a previous edit request. */
+  revisedQuoteId: z.string().min(8).max(64).optional(),
   reason: z.string().max(240).optional(),
 }).refine((b) =>
-  !!b.pickupLocation || !!b.destination || typeof b.scheduledFor === 'number' || typeof b.passengerCount === 'number' || !!b.rideCategory,
+  !!b.pickupLocation || !!b.destination || typeof b.scheduledFor === 'number' || typeof b.passengerCount === 'number' || !!b.rideCategory || Array.isArray(b.stops),
   { message: 'At least one editable field is required.' }
 );
 
@@ -205,7 +217,14 @@ export const fareQuoteSchema = z.object({
   selectedCategory: z
     .enum(['standard', 'faster', 'priority', 'female_only', 'xl', 'comfort', 'van', 'premium'])
     .optional(),
-  passengerCount: z.number().int().min(1).max(7).optional()
+  passengerCount: z.number().int().min(1).max(7).optional(),
+  /** Requested pickup time (epoch ms) for scheduled rides and future estimates. */
+  scheduledAt: z.number().int().positive().optional(),
+  rideProduct: z.enum(['STANDARD', 'SHARE', 'CITY_TO_CITY']).optional(),
+  promoCode: z.string().trim().min(3).max(32).optional(),
+  paymentMethod: z.enum(['CASH', 'ELECTRONIC', 'TOKENS']).optional(),
+  paymentProvider: z.enum(['CARD', 'PAYSHAP']).nullable().optional(),
+  paymentOption: z.string().trim().max(32).optional(),
 });
 
 export const rejectDriverSchema = z.object({

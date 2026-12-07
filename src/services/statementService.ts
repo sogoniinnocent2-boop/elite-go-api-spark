@@ -18,7 +18,7 @@ import { sendEmailWithRetry, EmailDeliveryStatus } from './emailService';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-export type StatementType = 'WEEKLY' | 'MONTHLY';
+export type StatementType = 'DAILY' | 'WEEKLY' | 'MONTHLY' | 'ANNUAL' | 'CUSTOM';
 export type EmailStatus =
   | 'PENDING'
   | 'QUEUED'
@@ -38,6 +38,12 @@ export interface DriverStatement {
   grossEarningsCents: number;
   commissionCents: number;
   netEarningsCents: number;
+  waitingEarningsCents?: number;
+  cancellationEarningsCents?: number;
+  bonusCents?: number;
+  promotionCents?: number;
+  refundsCents?: number;
+  paymentStatus?: string;
   tipsCents: number;
   cashCommissionOwedCents: number;
   withdrawalsCents: number;
@@ -54,20 +60,44 @@ export interface DriverStatement {
   createdAt: number;
   isRevised: boolean;
   revisedFrom: string | null;
+  supersededBy?: string | null;
+  supersededAt?: number | null;
   auditRef: string;
 }
 
 // ─── Statement number generator ───────────────────────────────────────────────
 
-function generateStatementNumber(type: StatementType, driverUid: string, periodStart: number): string {
-  const d = new Date(periodStart);
+/** Dated by the Africa/Johannesburg calendar day the period starts on (daily/annual periods start 22:00 UTC). */
+export function generateStatementNumber(type: StatementType, driverUid: string, periodStart: number): string {
+  const d = new Date(periodStart + 2 * 60 * 60 * 1000);
   const y = d.getUTCFullYear();
   const m = String(d.getUTCMonth() + 1).padStart(2, '0');
   const w = String(d.getUTCDate()).padStart(2, '0');
   const suffix = crypto.createHash('sha256').update(driverUid).digest('hex').slice(0, 4).toUpperCase();
-  return type === 'WEEKLY'
-    ? `EG-W-${y}${m}${w}-${suffix}`
-    : `EG-M-${y}${m}-${suffix}`;
+  const prefix =
+    type === 'DAILY' ? 'D'
+      : type === 'WEEKLY' ? 'W'
+        : type === 'MONTHLY' ? 'M'
+          : type === 'ANNUAL' ? 'A'
+            : 'C';
+  return `EG-${prefix}-${y}${m}${w}-${suffix}`;
+}
+
+export function getDailyPeriod(nowMs: number): { start: number; end: number } {
+  const offset = 2 * 60 * 60 * 1000;
+  const jozi = new Date(nowMs + offset);
+  const start = Date.UTC(jozi.getUTCFullYear(), jozi.getUTCMonth(), jozi.getUTCDate(), 0, 0, 0, 0) - offset;
+  const end = start + 86_400_000 - 1;
+  return { start, end };
+}
+
+export function getAnnualPeriod(nowMs: number): { start: number; end: number } {
+  const offset = 2 * 60 * 60 * 1000;
+  const jozi = new Date(nowMs + offset);
+  const year = jozi.getUTCFullYear();
+  const start = Date.UTC(year, 0, 1, 0, 0, 0, 0) - offset;
+  const end = Date.UTC(year, 11, 31, 23, 59, 59, 999) - offset;
+  return { start, end };
 }
 
 // ─── Period helpers ───────────────────────────────────────────────────────────
@@ -175,6 +205,32 @@ function calculateStatementFigures(
   };
 }
 
+type StatementFigures = ReturnType<typeof calculateStatementFigures>;
+
+const REVISION_FIGURE_KEYS = [
+  'grossEarningsCents',
+  'commissionCents',
+  'tipsCents',
+  'cashCommissionOwedCents',
+  'withdrawalsCents',
+  'withdrawalFeesCents',
+  'adjustmentsCents',
+  'reversalsCents',
+  'tripCount',
+] as const;
+
+/**
+ * A statement issued before its period closed (e.g. today's DAILY summary) is a snapshot.
+ * It is revised only when the ledger for that period has changed; closed periods stay immutable.
+ */
+export function needsOpenPeriodRevision(
+  existing: Pick<DriverStatement, 'createdAt' | 'periodEnd' | (typeof REVISION_FIGURE_KEYS)[number]>,
+  current: Pick<StatementFigures, (typeof REVISION_FIGURE_KEYS)[number]>
+): boolean {
+  if (existing.createdAt > existing.periodEnd) return false;
+  return REVISION_FIGURE_KEYS.some((k) => (existing[k] ?? 0) !== current[k]);
+}
+
 // ─── PDF generation ───────────────────────────────────────────────────────────
 
 function formatZAR(cents: number): string {
@@ -215,7 +271,16 @@ export async function generateStatementPDF(stmt: DriverStatement, driverName: st
        .text('AUTHORISED PLATFORM', 460, 42, { align: 'right', width: 80 });
 
     // ── Title ──
-    const title = stmt.type === 'WEEKLY' ? 'DRIVER EARNINGS STATEMENT' : 'DRIVER REMITTANCE STATEMENT';
+    const title =
+      stmt.type === 'DAILY'
+        ? 'DRIVER DAILY EARNINGS SUMMARY'
+        : stmt.type === 'WEEKLY'
+          ? 'DRIVER WEEKLY EARNINGS STATEMENT'
+          : stmt.type === 'MONTHLY'
+            ? 'DRIVER MONTHLY REMITTANCE STATEMENT'
+            : stmt.type === 'ANNUAL'
+              ? 'DRIVER ANNUAL EARNINGS SUMMARY'
+              : 'DRIVER CUSTOM STATEMENT';
     doc.fillColor(EG_BLACK).rect(0, 100, 595, 36).fill(EG_GREEN);
     doc.fillColor(EG_BLACK).fontSize(12).font('Helvetica-Bold')
        .text(title, 50, 112, { align: 'center', width: 495 });
@@ -335,20 +400,22 @@ export async function generateStatement(
   driverName: string,
   driverEmail: string | null
 ): Promise<DriverStatement> {
-  // Idempotency: don't regenerate if a non-revised statement exists for this period
+  // Idempotency: the current (non-superseded) statement for this period is returned unless
+  // it was issued while the period was still open and the ledger has since changed.
   const existingSnap = await db
     .collection('driverStatements')
     .where('driverUid', '==', driverUid)
     .where('type', '==', type)
     .where('periodStart', '==', periodStart)
-    .where('isRevised', '==', false)
-    .limit(1)
     .get();
-  if (!existingSnap.empty) return existingSnap.docs[0].data() as DriverStatement;
+  const current = existingSnap.docs
+    .map((d) => d.data() as DriverStatement)
+    .filter((s) => !s.supersededBy)
+    .sort((a, b) => b.createdAt - a.createdAt)[0];
 
-  // Calculate figures
   const allTransactions = await getDriverTransactions(driverUid, 500);
   const figures = calculateStatementFigures(allTransactions, periodStart, periodEnd);
+  if (current && !needsOpenPeriodRevision(current, figures)) return current;
 
   const statementId = crypto.randomBytes(12).toString('hex');
   const stmtNumber = generateStatementNumber(type, driverUid, periodStart);
@@ -366,8 +433,10 @@ export async function generateStatement(
     emailSentAt: null,
     emailAddress: driverEmail,
     createdAt: Date.now(),
-    isRevised: false,
-    revisedFrom: null,
+    isRevised: !!current,
+    revisedFrom: current?.statementId ?? null,
+    supersededBy: null,
+    supersededAt: null,
     auditRef: `STMT-${statementId.slice(0, 8).toUpperCase()}`,
   };
 
@@ -375,7 +444,15 @@ export async function generateStatement(
   const pdfBuffer = await generateStatementPDF(stmt, driverName);
   stmt.pdfBase64 = pdfBuffer.toString('base64');
 
-  await db.collection('driverStatements').doc(statementId).set(stmt);
+  const batch = db.batch();
+  batch.set(db.collection('driverStatements').doc(statementId), stmt);
+  if (current) {
+    batch.update(db.collection('driverStatements').doc(current.statementId), {
+      supersededBy: statementId,
+      supersededAt: stmt.createdAt,
+    });
+  }
+  await batch.commit();
 
   if (driverEmail) {
     await emailStatementToDriver(stmt, driverEmail, driverName, pdfBuffer);
@@ -490,6 +567,62 @@ export async function getDriverStatements(
   }
 
   const snap = await q.get();
-  const stmts = snap.docs.map((d) => d.data() as DriverStatement);
+  const stmts = snap.docs.map((d) => d.data() as DriverStatement).filter((s) => !s.supersededBy);
   return type ? stmts.filter((s) => s.type === type) : stmts;
+}
+
+/**
+ * Automated statement scheduler tick (Spark-safe, idempotent per period).
+ * Generates & queues WEEKLY statements every Thursday (SAST) and MONTHLY statements
+ * on the 1st day of the month (SAST) for approved drivers.
+ */
+export async function runAutomatedStatementsTick(nowMs = Date.now()): Promise<{
+  driversChecked: number;
+  weeklyGenerated: number;
+  monthlyGenerated: number;
+}> {
+  const offset = 2 * 60 * 60 * 1000;
+  const jozi = new Date(nowMs + offset);
+  const runWeekly = jozi.getUTCDay() === 4; // Thursday
+  const runMonthly = jozi.getUTCDate() === 1; // 1st of month
+  if (!runWeekly && !runMonthly) {
+    return { driversChecked: 0, weeklyGenerated: 0, monthlyGenerated: 0 };
+  }
+
+  const todayMidnightMs =
+    Date.UTC(jozi.getUTCFullYear(), jozi.getUTCMonth(), jozi.getUTCDate(), 0, 0, 0) - offset;
+  const weeklyStart = todayMidnightMs - 7 * 86_400_000;
+  const weeklyEnd = todayMidnightMs;
+
+  const prevMonthStart =
+    Date.UTC(jozi.getUTCFullYear(), jozi.getUTCMonth() - 1, 1, 0, 0, 0) - offset;
+  const prevMonthEnd =
+    Date.UTC(jozi.getUTCFullYear(), jozi.getUTCMonth(), 1, 0, 0, 0) - offset;
+
+  const driversSnap = await db.collection('users').where('role', '==', 'DRIVER').limit(500).get();
+  let driversChecked = 0;
+  let weeklyGenerated = 0;
+  let monthlyGenerated = 0;
+
+  for (let i = 0; i < driversSnap.docs.length; i += 10) {
+    await Promise.all(
+      driversSnap.docs.slice(i, i + 10).map(async (doc) => {
+        const u = doc.data() ?? {};
+        if (u.verificationStatus !== 'APPROVED' || u.status === 'SUSPENDED') return;
+        driversChecked += 1;
+        const name = String(u.fullName || u.displayName || 'Elite Driver');
+        const email = typeof u.email === 'string' && u.email.includes('@') ? u.email : null;
+        if (runWeekly) {
+          await generateStatement(doc.id, 'WEEKLY', weeklyStart, weeklyEnd, name, email).catch(() => {});
+          weeklyGenerated += 1;
+        }
+        if (runMonthly) {
+          await generateStatement(doc.id, 'MONTHLY', prevMonthStart, prevMonthEnd, name, email).catch(() => {});
+          monthlyGenerated += 1;
+        }
+      })
+    );
+  }
+
+  return { driversChecked, weeklyGenerated, monthlyGenerated };
 }

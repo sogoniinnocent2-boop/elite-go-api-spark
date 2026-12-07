@@ -3,6 +3,7 @@
  * PILOT / emulator safe: no SMS claims, sandbox payment only, hashed PINs.
  */
 import crypto from 'crypto';
+import { FieldValue } from 'firebase-admin/firestore';
 import { db } from '../config/firebase';
 import { assertActivePassenger } from '../middleware/roles';
 import { assessCourierBatch, toCourierStop } from './courierBatch';
@@ -110,6 +111,76 @@ export const ELITE_SEND_CONFIG = {
 
 function hashPin(pin: string): string {
   return crypto.createHash('sha256').update(`elite-send:${pin.trim()}`).digest('hex');
+}
+
+/**
+ * PINs and the tracking token live only in this passenger-readable subdocument.
+ * The delivery document is readable by the assigned driver, so it must hold no PIN
+ * material (a 4-digit hash is brute-forced instantly).
+ */
+function deliverySecretsRef(deliveryId: string) {
+  return db.collection('elite_send_deliveries').doc(deliveryId).collection('secure').doc('pins');
+}
+
+const LEGACY_DELIVERY_SECRET_SCRUB = {
+  collectionPinHash: FieldValue.delete(),
+  deliveryPinHash: FieldValue.delete(),
+  collectionPinPlain: FieldValue.delete(),
+  deliveryPinPlain: FieldValue.delete(),
+  trackingTokenPlain: FieldValue.delete(),
+};
+
+/**
+ * Bookings created before the secure subdocument kept PIN material on the delivery
+ * document. Move it before the driver gains read access; returns the scrub patch.
+ */
+function legacyDeliverySecretMigration(
+  tx: FirebaseFirestore.Transaction,
+  deliveryId: string,
+  data: FirebaseFirestore.DocumentData
+): Record<string, FieldValue> {
+  const moved: Record<string, string> = {};
+  if (typeof data.collectionPinPlain === 'string') moved.collectionPin = data.collectionPinPlain;
+  if (typeof data.deliveryPinPlain === 'string') moved.deliveryPin = data.deliveryPinPlain;
+  if (typeof data.trackingTokenPlain === 'string') moved.trackingToken = data.trackingTokenPlain;
+  if (Object.keys(moved).length === 0) return {};
+  tx.set(deliverySecretsRef(deliveryId), moved, { merge: true });
+  return {
+    collectionPinPlain: FieldValue.delete(),
+    deliveryPinPlain: FieldValue.delete(),
+    trackingTokenPlain: FieldValue.delete(),
+    ...(moved.collectionPin ? { collectionPinHash: FieldValue.delete() } : {}),
+    ...(moved.deliveryPin ? { deliveryPinHash: FieldValue.delete() } : {}),
+  };
+}
+
+/** Merges secure-subdocument values into the shape `publicDelivery` expects. */
+async function withDeliverySecrets(
+  deliveryId: string,
+  data: FirebaseFirestore.DocumentData
+): Promise<FirebaseFirestore.DocumentData> {
+  const snap = await deliverySecretsRef(deliveryId).get();
+  if (!snap.exists) return data;
+  const s = snap.data()!;
+  return {
+    ...data,
+    collectionPinPlain: s.collectionPin ?? null,
+    deliveryPinPlain: s.deliveryPin ?? null,
+    trackingTokenPlain: s.trackingToken ?? null,
+  };
+}
+
+export function deliveryPinMatches(
+  candidate: string,
+  securePin: unknown,
+  legacyHash: unknown
+): boolean {
+  const pin = candidate.trim();
+  const equal = (a: string, b: string) =>
+    a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+  if (typeof securePin === 'string' && securePin.length > 0) return equal(securePin, pin);
+  if (typeof legacyHash === 'string') return equal(legacyHash, hashPin(pin));
+  return false;
 }
 
 function generatePin(): string {
@@ -407,7 +478,7 @@ export async function createEliteSend(input: CreateEliteSendInput) {
       .get();
     if (!existing.empty) {
       const doc = existing.docs[0];
-      return publicDelivery(doc.id, doc.data(), { includePins: true });
+      return publicDelivery(doc.id, await withDeliverySecrets(doc.id, doc.data()), { includePins: true });
     }
   }
 
@@ -528,13 +599,7 @@ export async function createEliteSend(input: CreateEliteSendInput) {
     collectionCondition: null as Record<string, unknown> | null,
     deliveryCondition: null as Record<string, unknown> | null,
     custodyEvidence: [] as Array<Record<string, unknown>>,
-    collectionPinHash: hashPin(collectionPin),
-    deliveryPinHash: hashPin(deliveryPin),
     trackingTokenHash: crypto.createHash('sha256').update(trackingToken).digest('hex'),
-    trackingTokenPlain: trackingToken,
-    // Returned once to the creating passenger; not listed in driver/admin public views.
-    collectionPinPlain: collectionPin,
-    deliveryPinPlain: deliveryPin,
     pinAttemptsCollection: 0,
     pinAttemptsDelivery: 0,
     driverUid: null,
@@ -546,7 +611,15 @@ export async function createEliteSend(input: CreateEliteSendInput) {
     ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
   };
 
-  await ref.set(record);
+  const createBatch = db.batch();
+  createBatch.set(ref, record);
+  createBatch.set(deliverySecretsRef(ref.id), {
+    collectionPin,
+    deliveryPin,
+    trackingToken,
+    createdAt: now,
+  });
+  await createBatch.commit();
   const productLabel = serviceLine === 'ELITE_SEND' ? 'Elite Send' : 'Elite Courier';
   await pushNotification(
     input.passengerUid,
@@ -556,7 +629,11 @@ export async function createEliteSend(input: CreateEliteSendInput) {
     { deliveryId: ref.id, serviceLine }
   );
 
-  return publicDelivery(ref.id, record, { includePins: true });
+  return publicDelivery(
+    ref.id,
+    { ...record, collectionPinPlain: collectionPin, deliveryPinPlain: deliveryPin, trackingTokenPlain: trackingToken },
+    { includePins: true }
+  );
 }
 
 export async function listPassengerEliteSend(passengerUid: string) {
@@ -565,9 +642,10 @@ export async function listPassengerEliteSend(passengerUid: string) {
     .where('passengerUid', '==', passengerUid)
     .limit(40)
     .get();
-  const items = snap.docs
-    .map((d) => publicDelivery(d.id, d.data(), { includePins: true }))
-    .sort((a: any, b: any) => (b.createdAt || 0) - (a.createdAt || 0));
+  const withSecrets = await Promise.all(
+    snap.docs.map(async (d) => publicDelivery(d.id, await withDeliverySecrets(d.id, d.data()), { includePins: true }))
+  );
+  const items = withSecrets.sort((a: any, b: any) => (b.createdAt || 0) - (a.createdAt || 0));
   return { deliveries: items };
 }
 
@@ -612,7 +690,7 @@ export async function getEliteSendForActor(
     throw Object.assign(new Error('PERMISSION_DENIED'), { status: 403 });
   }
   const includePins = role === 'PASSENGER' || role === 'ADMIN';
-  return publicDelivery(snap.id, data, { includePins });
+  return publicDelivery(snap.id, includePins ? await withDeliverySecrets(snap.id, data) : data, { includePins });
 }
 
 export async function cancelEliteSend(deliveryId: string, passengerUid: string, reason?: string) {
@@ -663,10 +741,10 @@ export async function cancelEliteSend(deliveryId: string, passengerUid: string, 
       cancelStage: status,
       cancelPolicyCode: decision.feePolicy ? 'PARCEL_CANCEL_V1_NO_AUTO_FEE' : null,
       cancelDisclosure: decision.feePolicy?.disclosure ?? null,
-      collectionPinPlain: null,
-      deliveryPinPlain: null,
+      ...LEGACY_DELIVERY_SECRET_SCRUB,
       ...paymentPatch,
     });
+    tx.set(deliverySecretsRef(deliveryId), { collectionPin: null, deliveryPin: null }, { merge: true });
   });
   const after = await db.collection('elite_send_deliveries').doc(deliveryId).get();
   const cancelled = after.data();
@@ -1020,6 +1098,7 @@ export async function acceptEliteSend(deliveryId: string, driverUid: string) {
       updatedAt: Date.now(),
       assignedAt: Date.now(),
       events,
+      ...legacyDeliverySecretMigration(tx, deliveryId, data),
     });
   });
 
@@ -1107,9 +1186,8 @@ export async function markDriverArriving(deliveryId: string, driverUid: string) 
 
 export async function verifyCollectionPin(deliveryId: string, driverUid: string, pin: string) {
   const ref = db.collection('elite_send_deliveries').doc(deliveryId);
-  let ok = false;
-  await db.runTransaction(async (tx) => {
-    const snap = await tx.get(ref);
+  const outcome = await db.runTransaction(async (tx) => {
+    const [snap, secretsSnap] = await Promise.all([tx.get(ref), tx.get(deliverySecretsRef(deliveryId))]);
     if (!snap.exists) throw Object.assign(new Error('NOT_FOUND'), { status: 404 });
     const data = snap.data()!;
     if (data.driverUid !== driverUid) throw Object.assign(new Error('PERMISSION_DENIED'), { status: 403 });
@@ -1124,21 +1202,35 @@ export async function verifyCollectionPin(deliveryId: string, driverUid: string,
         status: 429,
       });
     }
-    if (hashPin(pin) !== data.collectionPinHash) {
+    if (!deliveryPinMatches(pin, secretsSnap.data()?.collectionPin, data.collectionPinHash)) {
+      // Returned, not thrown: a throw would roll back the attempt counter.
       tx.update(ref, { pinAttemptsCollection: attempts + 1, updatedAt: Date.now() });
-      throw Object.assign(new Error('INVALID_ARGUMENT: Incorrect collection PIN.'), { status: 400 });
+      return { wrongPin: true, attemptsRemaining: Math.max(0, MAX_PIN_ATTEMPTS - attempts - 1) };
     }
-    ok = true;
     const events = appendEvent(data.events || [], 'COLLECTION_PIN_OK', driverUid);
     tx.update(ref, {
       collectionVerifiedAt: Date.now(),
       pinAttemptsCollection: 0,
       updatedAt: Date.now(),
       events,
-      collectionPinPlain: null,
+      collectionPinHash: FieldValue.delete(),
+      collectionPinPlain: FieldValue.delete(),
     });
+    tx.set(deliverySecretsRef(deliveryId), { collectionPin: null }, { merge: true });
+    return { wrongPin: false, attemptsRemaining: MAX_PIN_ATTEMPTS };
   });
-  return { verified: ok };
+  if (outcome.wrongPin) throw wrongParcelPinError('collection', outcome.attemptsRemaining);
+  return { verified: true };
+}
+
+function wrongParcelPinError(kind: 'collection' | 'delivery', attemptsRemaining: number) {
+  return attemptsRemaining > 0
+    ? Object.assign(new Error(`INVALID_ARGUMENT: Incorrect ${kind} PIN. ${attemptsRemaining} attempt(s) left.`), {
+        status: 400,
+      })
+    : Object.assign(new Error(`FAILED_PRECONDITION: ${kind === 'collection' ? 'Collection' : 'Delivery'} PIN locked after too many attempts.`), {
+        status: 429,
+      });
 }
 
 export async function markCollected(deliveryId: string, driverUid: string) {
@@ -1202,8 +1294,8 @@ export async function markArrivedAtDestination(deliveryId: string, driverUid: st
 
 export async function verifyDeliveryPin(deliveryId: string, driverUid: string, pin: string) {
   const ref = db.collection('elite_send_deliveries').doc(deliveryId);
-  await db.runTransaction(async (tx) => {
-    const snap = await tx.get(ref);
+  const outcome = await db.runTransaction(async (tx) => {
+    const [snap, secretsSnap] = await Promise.all([tx.get(ref), tx.get(deliverySecretsRef(deliveryId))]);
     if (!snap.exists) throw Object.assign(new Error('NOT_FOUND'), { status: 404 });
     const data = snap.data()!;
     if (data.driverUid !== driverUid) throw Object.assign(new Error('PERMISSION_DENIED'), { status: 403 });
@@ -1216,9 +1308,9 @@ export async function verifyDeliveryPin(deliveryId: string, driverUid: string, p
     if (attempts >= MAX_PIN_ATTEMPTS) {
       throw Object.assign(new Error('FAILED_PRECONDITION: Delivery PIN locked.'), { status: 429 });
     }
-    if (hashPin(pin) !== data.deliveryPinHash) {
+    if (!deliveryPinMatches(pin, secretsSnap.data()?.deliveryPin, data.deliveryPinHash)) {
       tx.update(ref, { pinAttemptsDelivery: attempts + 1, updatedAt: Date.now() });
-      throw Object.assign(new Error('INVALID_ARGUMENT: Incorrect delivery PIN.'), { status: 400 });
+      return { wrongPin: true, attemptsRemaining: Math.max(0, MAX_PIN_ATTEMPTS - attempts - 1) };
     }
     const events = appendEvent(data.events || [], 'DELIVERY_PIN_OK', driverUid);
     tx.update(ref, {
@@ -1226,9 +1318,13 @@ export async function verifyDeliveryPin(deliveryId: string, driverUid: string, p
       pinAttemptsDelivery: 0,
       updatedAt: Date.now(),
       events,
-      deliveryPinPlain: null,
+      deliveryPinHash: FieldValue.delete(),
+      deliveryPinPlain: FieldValue.delete(),
     });
+    tx.set(deliverySecretsRef(deliveryId), { deliveryPin: null }, { merge: true });
+    return { wrongPin: false, attemptsRemaining: MAX_PIN_ATTEMPTS };
   });
+  if (outcome.wrongPin) throw wrongParcelPinError('delivery', outcome.attemptsRemaining);
   return { verified: true };
 }
 

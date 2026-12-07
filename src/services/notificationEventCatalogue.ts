@@ -13,6 +13,7 @@ export const NOTIFICATION_EVENT_CATALOGUE = [
   { id: 'TRIP_ACCEPTED', m6Alias: 'DRIVER_ASSIGNED', role: 'PASSENGER', category: 'RIDES', priority: 'HIGH', note: 'Same emit as accept' },
   { id: 'DRIVER_APPROACHING', m6Alias: 'DRIVER_ARRIVING', role: 'PASSENGER', category: 'RIDES', priority: 'HIGH' },
   { id: 'DRIVER_ARRIVED', m6Alias: null, role: 'PASSENGER', category: 'RIDES', priority: 'HIGH' },
+  { id: 'DRIVER_ARRIVAL_UNVERIFIED', m6Alias: null, role: 'PASSENGER', category: 'RIDES', priority: 'HIGH', note: 'Driver reported arrival; GPS could not verify' },
   { id: 'TRIP_STARTED', m6Alias: null, role: 'PASSENGER', category: 'RIDES', priority: 'HIGH' },
   { id: 'TRIP_COMPLETED', m6Alias: null, role: 'PASSENGER', category: 'RIDES', priority: 'NORMAL' },
   { id: 'TRIP_CANCELLED_BY_DRIVER', m6Alias: 'TRIP_CANCELLED', role: 'PASSENGER', category: 'RIDES', priority: 'HIGH' },
@@ -43,6 +44,11 @@ export const NOTIFICATION_EVENT_CATALOGUE = [
   { id: 'EARNINGS_UPDATE', m6Alias: 'DRIVER_PAYOUT_UPDATED', role: 'DRIVER', category: 'PAYMENTS', priority: 'NORMAL' },
   { id: 'DOCUMENT_EXPIRY', m6Alias: 'DRIVER_DOCUMENT_STATUS_CHANGED', role: 'DRIVER', category: 'ACCOUNT', priority: 'HIGH' },
   { id: 'ACCOUNT_VERIFICATION', m6Alias: 'DRIVER_ACCOUNT_STATUS_CHANGED', role: 'BOTH', category: 'ACCOUNT', priority: 'HIGH' },
+  { id: 'PICKUP_HOURS_REMINDER', m6Alias: null, role: 'DRIVER', category: 'GENERAL', priority: 'NORMAL' },
+  { id: 'ELITE_PLAY_DAILY_CHALLENGE', m6Alias: null, role: 'BOTH', category: 'GENERAL', priority: 'NORMAL' },
+  { id: 'GROWTH_REWARD', m6Alias: null, role: 'BOTH', category: 'PAYMENTS', priority: 'NORMAL' },
+  { id: 'PROMOTION_UPDATE', m6Alias: null, role: 'PASSENGER', category: 'GENERAL', priority: 'NORMAL' },
+  { id: 'DRIVER_CARE_ALERT', m6Alias: null, role: 'DRIVER', category: 'PAYMENTS', priority: 'NORMAL' },
 ] as const;
 
 /** Privacy-safe lock-screen / shade copy — never includes message bodies or safety descriptions. */
@@ -90,7 +96,10 @@ export function isPrivacySensitiveEvent(eventType: string): boolean {
     t.startsWith('SAFETY_') ||
     t.startsWith('SAFETY_REPORT_') ||
     t.startsWith('SUPPORT_') ||
-    t === 'LOST_ITEM_CASE_UPDATED'
+    t === 'LOST_ITEM_CASE_UPDATED' ||
+    // Payment amounts and wallet balances stay in the in-app inbox, not on the lock screen.
+    t.startsWith('PAYMENT_') ||
+    t === 'EARNINGS_UPDATE'
   );
 }
 

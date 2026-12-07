@@ -7,6 +7,7 @@ import {
   notifyFindingDriver,
   notifyTripAccepted,
   notifyDriverArrived,
+  notifyDriverArrivalUnverified,
   notifyDriverApproaching,
   notifyTripStarted,
   notifyTripCompleted,
@@ -35,18 +36,50 @@ import {
   DRIVER_OFFER_TTL_MS,
 } from './driverPortalIntegrity';
 import { assertActivePassenger } from '../middleware/roles';
+import { assertWithinServiceArea } from './serviceArea';
+import { tripBookingReference } from './tripReference';
 import {
   consumeFareQuote,
+  legacyFareFloorCents,
+  releaseFareQuote,
   seatCapacityForCategory,
-  computeCategoryFareZar,
   isRideCategoryId,
 } from './fareQuoteService';
+import { loadPricingConfig, straightLinePathMeters } from './pricing/pricingRuntime';
+import {
+  computeTripFinancials,
+  ridePaymentMethodOf,
+  shareFareCents,
+  tripLedgerLines,
+} from './pricing/tripFinancials';
+import {
+  getEliteWallet,
+  holdEliteFareForTrip,
+  prepareEliteCaptureInTx,
+  releaseEliteHoldForTrip,
+} from './elitePay/elitePayService';
+import { TOKEN_VALUE_CENTS } from './pricing/tokenEconomics';
+import { paymentConfirmationOf, paymentRailLabel, paymentRailOf } from './payments/paymentPresentation';
+import { LIVE_CHARGING_ENABLED } from '../platform/liveGates';
+import {
+  applyAgreedFareChangeInTx,
+  lockAcceptedFinancialsInTx,
+  readFareChangeDepsInTx,
+} from './tripFareChange';
+import {
+  createTripEditQuote,
+  initialFareCentsOf,
+  TRIP_EDIT_QUOTES_COL,
+  type RouteEditPatch,
+} from './pricing/tripRepricing';
+import { getGrowthConfig } from './growth/growthConfigService';
 import { awardTripCompletionPoints } from './passengerPortalService';
 import { inferTripCategory } from './driverPortalService';
 import { categoryEligibility } from './dispatchEligibility';
 import { checkEliteDriverOnlineEligibility, forceOfflineIfIneligible } from './driverOnlineEligibility';
 import {
   finalCompanyFinancialPayload,
+  PLATFORM_FINANCIAL_LEDGER,
   saveTripQuote,
   getLockedCommissionRate,
   tripCompanyFieldDeletes,
@@ -68,6 +101,7 @@ import {
   SCHEDULE_CANCEL_POLICY,
 } from './scheduleReservation';
 import { deriveLifecycleStage } from './tripLifecycleView';
+import { evaluateArrival, arrivalNotVerifiedError, ArrivalEvaluation } from './arrivalVerification';
 import {
   evaluateCancelPolicy,
   evaluateEditPolicy,
@@ -115,6 +149,40 @@ export const MAX_INTERMEDIATE_STOPS = 5;
 
 export function hashPickupPin(pin: string): string {
   return crypto.createHash('sha256').update(pin.trim()).digest('hex');
+}
+
+/**
+ * A 4-digit PIN hash is brute-forced instantly, so no PIN material may sit on the
+ * trip document the assigned driver can read. Older trips are scrubbed on accept/start.
+ */
+const LEGACY_PIN_FIELDS_SCRUB = {
+  pickupPinHash: FieldValue.delete(),
+  pickupPin: FieldValue.delete(),
+};
+
+/**
+ * Offered drivers to tell that a cancelled request is closed. The assigned driver is excluded:
+ * they receive the specific cancellation notice instead of a second, generic one.
+ */
+export function requestClosedRecipients(notifiedDriverUids: unknown, assignedDriverUid: string | null): string[] {
+  if (!Array.isArray(notifiedDriverUids)) return [];
+  return Array.from(
+    new Set(notifiedDriverUids.filter((uid): uid is string => typeof uid === 'string' && uid.length > 0))
+  ).filter((uid) => uid !== assignedDriverUid);
+}
+
+export function pickupPinMatches(
+  candidate: string,
+  securePin: string | null | undefined,
+  legacy: { pickupPinHash?: unknown; pickupPin?: unknown }
+): boolean {
+  const pin = candidate.trim();
+  const equal = (a: string, b: string) =>
+    a.length === b.length && crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+  if (typeof securePin === 'string' && securePin.length > 0) return equal(securePin, pin);
+  if (typeof legacy.pickupPinHash === 'string') return equal(legacy.pickupPinHash, hashPickupPin(pin));
+  if (typeof legacy.pickupPin === 'string') return equal(legacy.pickupPin, pin);
+  return false;
 }
 
 export function generateSecurePickupPin(): string {
@@ -253,12 +321,21 @@ export interface CreateTripInput {
   specialTravelInstructions?: string;
   idempotencyKey?: string;
   commissionRateType?: CommissionRateType; // default 'STANDARD' unless passed as 'HIGH_DEMAND'
-  paymentMethod?: 'CASH' | 'ELECTRONIC';
+  /** TOKENS = Elite Pay wallet (balance held at booking, captured at completion). */
+  paymentMethod?: 'CASH' | 'ELECTRONIC' | 'TOKENS';
   /** PAYSHAP | CARD when paymentMethod is ELECTRONIC (sandbox only). */
   paymentProvider?: 'PAYSHAP' | 'CARD';
+  /** Optional saved tokenized payment method id (server-verified; never raw card data). */
+  paymentMethodId?: string;
+  /** Optional pre-authorized Paystack transaction reference (server-verified). */
+  paymentAuthorizationReference?: string;
+  /** Promo code reserved atomically with the booking; an ineligible code rejects the booking. */
+  promoCode?: string;
 }
 
 export async function createTripRequest(input: CreateTripInput) {
+  const { assertNoRawCardCredentials } = await import('./cardPaymentEligibilityService');
+  assertNoRawCardCredentials(input);
   await assertActivePassenger(input.passengerUid);
 
   // Parcels must use Elite Courier / Elite Send — never the Ride Now trips engine.
@@ -281,6 +358,16 @@ export async function createTripRequest(input: CreateTripInput) {
   ) {
     throw new Error('INVALID_ARGUMENT: Valid pickup and destination coordinates are required.');
   }
+  for (const [label, p] of [['Pickup', input.pickupLocation], ['Destination', input.destination]] as const) {
+    if (p.latitude === 0 && p.longitude === 0) {
+      throw new Error(`INVALID_ARGUMENT: ${label} coordinates are missing (0, 0).`);
+    }
+  }
+  assertWithinServiceArea([
+    { label: 'Pickup', latitude: input.pickupLocation.latitude, longitude: input.pickupLocation.longitude },
+    { label: 'Destination', latitude: input.destination.latitude, longitude: input.destination.longitude },
+    ...(input.stops ?? []).map((s, i) => ({ label: `Stop ${i + 1}`, latitude: s.latitude, longitude: s.longitude })),
+  ]);
 
   if (input.idempotencyKey) {
     // Scoped to authenticated passengerUid only — another passenger cannot reuse this key.
@@ -385,6 +472,54 @@ export async function createTripRequest(input: CreateTripInput) {
   const tripRef = db.collection('trips').doc();
   const expiresAt = isScheduled ? null : now + REQUEST_TTL_MS;
 
+  // Validate CARD payment eligibility BEFORE consuming fareQuoteId so a declined / R0.00 card
+  // never burns the passenger's quote when they switch to another card or Cash.
+  let paymentMethod: 'CASH' | 'ELECTRONIC' | 'TOKENS' =
+    input.paymentMethod === 'ELECTRONIC' ? 'ELECTRONIC' : input.paymentMethod === 'TOKENS' ? 'TOKENS' : 'CASH';
+  let paymentProvider: 'PAYSHAP' | 'CARD' | null = null;
+  let paymentStatus: string = 'UNPAID';
+  if (paymentMethod === 'TOKENS') {
+    // Elite Pay: the wallet hold is placed right after the trip is created (see below); status shows it.
+    paymentStatus = 'ELITE_PAY_HELD';
+  }
+  let cardAuthReference: string | null = null;
+  let cardPaymentMethodId: string | null = null;
+  if (paymentMethod === 'ELECTRONIC') {
+    if (input.paymentProvider !== 'PAYSHAP' && input.paymentProvider !== 'CARD') {
+      throw new Error('INVALID_ARGUMENT: paymentProvider (PAYSHAP or CARD) is required for ELECTRONIC payments.');
+    }
+    paymentProvider = input.paymentProvider;
+    if (paymentProvider === 'CARD') {
+      let previewCents =
+        typeof input.fareEstimate === 'number' && input.fareEstimate >= 0
+          ? fareToCents(input.fareEstimate)
+          : 0;
+      if (input.fareQuoteId && input.fareQuoteId.trim().length > 0) {
+        const { previewFareQuoteCents } = await import('./fareQuoteService');
+        previewCents = await previewFareQuoteCents({
+          quoteId: input.fareQuoteId.trim(),
+          passengerUid: input.passengerUid,
+          rideCategory: input.rideCategory,
+        });
+      }
+      const { validateCardEligibilityForTrip } = await import('./cardPaymentEligibilityService');
+      const cardCheck = await validateCardEligibilityForTrip({
+        passengerUid: input.passengerUid,
+        fareCents: previewCents,
+        paymentMethodId: input.paymentMethodId ?? null,
+        paymentAuthorizationReference: input.paymentAuthorizationReference ?? null,
+        idempotencyKey: input.idempotencyKey ?? null,
+        nowMs: now,
+        throwOnIneligible: true,
+      });
+      paymentStatus = cardCheck.paymentStatus;
+      cardAuthReference = cardCheck.authorizationReference ?? null;
+      cardPaymentMethodId = cardCheck.paymentMethodId ?? null;
+    } else {
+      paymentStatus = 'PENDING_PROVIDER';
+    }
+  }
+
   // Server-authoritative fare: prefer consumed fare quote; legacy client fareEstimate only if quote absent (compat).
   let lockedFareZar: number;
   let lockedFareCents: number;
@@ -398,6 +533,9 @@ export async function createTripRequest(input: CreateTripInput) {
       ? Math.max(1, Math.min(7, Math.floor(input.passengerCount)))
       : 1;
   let lockedStops = stops;
+  let quotedCommissionRateType: CommissionRateType = 'STANDARD';
+  let pricingSnapshot: Record<string, unknown> | null = null;
+  let quotedShareFareBp: number | null = null;
 
   if (input.fareQuoteId && input.fareQuoteId.trim().length > 0) {
     const consumed = await consumeFareQuote({
@@ -414,6 +552,9 @@ export async function createTripRequest(input: CreateTripInput) {
     lockedRouteEstimated = consumed.routeIsEstimated;
     fareQuoteId = input.fareQuoteId.trim();
     fareProtected = true;
+    quotedCommissionRateType = consumed.commissionRateType;
+    pricingSnapshot = consumed.pricingSnapshot;
+    quotedShareFareBp = consumed.shareFareBp;
     lockedPassengerCount = consumed.passengerCount;
     if (Array.isArray(consumed.stops) && consumed.stops.length > 0 && lockedStops.length === 0) {
       lockedStops = consumed.stops
@@ -433,27 +574,34 @@ export async function createTripRequest(input: CreateTripInput) {
         `FAILED_PRECONDITION: Passenger count ${lockedPassengerCount} exceeds vehicle capacity (${seats} seats).`
       );
     }
-    lockedFareZar = input.fareEstimate;
-    lockedFareCents = fareToCents(input.fareEstimate);
+    // A client fare is never accepted below the server's ordinary fare for the straight-line path.
+    const floorCents = legacyFareFloorCents(
+      isRideCategoryId(lockedCategory) ? lockedCategory : 'standard',
+      [input.pickupLocation, ...stops, input.destination]
+    );
+    lockedFareCents = Math.max(fareToCents(input.fareEstimate), floorCents);
+    lockedFareZar = lockedFareCents / 100;
   } else {
     throw new Error('INVALID_ARGUMENT: fareQuoteId is required (or legacy fareEstimate).');
   }
 
-  // Lock commission rate at trip creation (immutable — cannot be changed retrospectively)
-  const rateType: CommissionRateType = input.commissionRateType ?? 'STANDARD';
+  // Share a Ride: each booking's agreed fare is the disclosed share of the private fare for its route.
+  // Everything downstream (commission, promotion, payment, receipt, refund) uses this one figure.
+  const privateFareCents = lockedFareCents;
+  let shareFareBp: number | null = null;
+  if (rideProduct === 'SHARE') {
+    shareFareBp = quotedShareFareBp ?? (await loadPricingConfig(now)).shareFareBp;
+    lockedFareCents = shareFareCents(privateFareCents, shareFareBp);
+    lockedFareZar = lockedFareCents / 100;
+  }
+
+  // Lock commission rate at trip creation (immutable — cannot be changed retrospectively).
+  // Quoted trips use the demand level the server priced at confirmation.
+  const rateType: CommissionRateType = fareProtected
+    ? quotedCommissionRateType
+    : input.commissionRateType ?? 'STANDARD';
   const { ratePercent, ruleId } = await getActiveCommissionRate(rateType, now);
   const commissionPreview = calculateCommission(lockedFareCents, ratePercent, rateType);
-  let paymentMethod: 'CASH' | 'ELECTRONIC' = input.paymentMethod === 'ELECTRONIC' ? 'ELECTRONIC' : 'CASH';
-  let paymentProvider: 'PAYSHAP' | 'CARD' | null = null;
-  let paymentStatus: string = 'UNPAID';
-  if (paymentMethod === 'ELECTRONIC') {
-    if (input.paymentProvider !== 'PAYSHAP' && input.paymentProvider !== 'CARD') {
-      throw new Error('INVALID_ARGUMENT: paymentProvider (PAYSHAP or CARD) is required for ELECTRONIC payments.');
-    }
-    paymentProvider = input.paymentProvider;
-    // Sandbox — production provider credentials are not activated.
-    paymentStatus = 'PENDING_PROVIDER';
-  }
   let tripCategory =
     input.tripCategory === 'LOCAL' || input.tripCategory === 'CITY_TO_CITY'
       ? input.tripCategory
@@ -461,7 +609,7 @@ export async function createTripRequest(input: CreateTripInput) {
   if (rideProduct === 'CITY_TO_CITY') tripCategory = 'CITY_TO_CITY';
 
   const initialStatus = isScheduled ? 'SCHEDULED' : 'REQUESTED';
-  const bookingReference = `EG-${tripRef.id.slice(0, 8).toUpperCase()}`;
+  const bookingReference = tripBookingReference(tripRef.id);
 
   const tripRecord: Record<string, unknown> = {
     passengerUid: input.passengerUid,
@@ -485,16 +633,25 @@ export async function createTripRequest(input: CreateTripInput) {
     tripCategory,
     fareEstimate: lockedFareZar,
     fareEstimateCents: lockedFareCents,
+    initialFareCents: lockedFareCents,
+    originalFareCents: lockedFareCents,
+    promoDiscountCents: 0,
+    passengerPayableCents: lockedFareCents,
+    offerVersion: 1,
+    editVersion: 0,
     fareProtected,
+    ...(pricingSnapshot ? { pricingSnapshot } : {}),
     paymentMethod,
     paymentProvider,
-    paymentSandbox: paymentMethod === 'ELECTRONIC',
+    ...(cardPaymentMethodId ? { paymentMethodId: cardPaymentMethodId } : {}),
+    ...(cardAuthReference ? { paymentAuthorizationReference: cardAuthReference } : {}),
+    paymentBalanceCheckMode: paymentProvider === 'CARD' ? 'PROVIDER_AUTHORIZATION' : null,
+    paymentSandbox: paymentMethod === 'ELECTRONIC' && !cardAuthReference,
     paymentSandboxNote:
-      paymentMethod === 'ELECTRONIC'
-        ? 'Sandbox — production payments not activated'
+      paymentMethod === 'ELECTRONIC' && !cardAuthReference
+        ? 'Server-validated electronic rail'
         : null,
     paymentStatus,
-    pickupPinHash: hashPickupPin(pin),
     pinAttempts: 0,
     createdAt: now,
     updatedAt: now,
@@ -524,11 +681,13 @@ export async function createTripRequest(input: CreateTripInput) {
     tripRecord.shareStatus = 'SEEKING_MATCH';
     tripRecord.shareVehicleCapacity = 3;
     tripRecord.quietCabin = input.quietCabin === true;
-    tripRecord.shareFareEstimateZar =
-      Math.round(lockedFareZar * 0.7 * 100) / 100;
-    tripRecord.privateFareEstimateZar = lockedFareZar;
-    tripRecord.shareSavingsZar =
-      Math.round((lockedFareZar - lockedFareZar * 0.7) * 100) / 100;
+    tripRecord.shareFareBp = shareFareBp;
+    tripRecord.privateFareCents = privateFareCents;
+    tripRecord.shareFareCents = lockedFareCents;
+    tripRecord.shareSavingsCents = privateFareCents - lockedFareCents;
+    tripRecord.shareFareEstimateZar = lockedFareCents / 100;
+    tripRecord.privateFareEstimateZar = privateFareCents / 100;
+    tripRecord.shareSavingsZar = (privateFareCents - lockedFareCents) / 100;
   }
   if (rideProduct === 'CITY_TO_CITY') {
     tripRecord.departureCity = String(input.departureCity || '').trim().slice(0, 80);
@@ -541,7 +700,118 @@ export async function createTripRequest(input: CreateTripInput) {
   }
   if (input.recurringWeekly === true) tripRecord.recurringWeekly = true;
 
+  if (input.promoCode && input.promoCode.trim()) {
+    // An explicit code replaces automatic promotions (no stacking). A rejected code rejects the booking,
+    // so the passenger never books believing a discount applies.
+    try {
+      const { reservePromoCodeForTrip } = await import('./promoCodeService');
+      const ev = await reservePromoCodeForTrip({
+        tripId: tripRef.id,
+        passengerUid: input.passengerUid,
+        code: input.promoCode,
+        fareCents: lockedFareCents,
+        categoryId: lockedCategory ?? null,
+        rideProduct,
+        pickup: input.pickupLocation,
+        nowMs: now,
+      });
+      tripRecord.promoDiscountCents = ev.discountCents;
+      tripRecord.passengerPayableCents = lockedFareCents - ev.discountCents;
+      tripRecord.promoKind = 'PROMO_CODE';
+      tripRecord.promoCode = ev.code;
+      tripRecord.promoName = ev.promoName;
+      tripRecord.promoFundingSource = ev.fundingSource;
+      tripRecord.promoSponsorId = ev.sponsorId;
+      tripRecord.promoSponsorName = ev.sponsorName;
+    } catch (err) {
+      if (fareQuoteId) await releaseFareQuote(fareQuoteId, tripRef.id).catch(() => {});
+      throw err;
+    }
+  } else {
+    // Automatic best discount: saved promo codes compete with growth offers (no stacking).
+    let appliedSavedCode = false;
+    try {
+      const { loadAccountDiscountContext } = await import('./passengerPromotionsService');
+      const { best } = await loadAccountDiscountContext({
+        passengerUid: input.passengerUid,
+        fareCents: lockedFareCents,
+        categoryId: lockedCategory ?? null,
+        rideProduct,
+        pickup: input.pickupLocation,
+        paymentMethod,
+        paymentProvider,
+        nowMs: now,
+      });
+      if (best?.source === 'SAVED_CODE' && best.code) {
+        const { reservePromoCodeForTrip } = await import('./promoCodeService');
+        const ev = await reservePromoCodeForTrip({
+          tripId: tripRef.id,
+          passengerUid: input.passengerUid,
+          code: best.code,
+          fareCents: lockedFareCents,
+          categoryId: lockedCategory ?? null,
+          rideProduct,
+          pickup: input.pickupLocation,
+          nowMs: now,
+        });
+        tripRecord.promoDiscountCents = ev.discountCents;
+        tripRecord.passengerPayableCents = lockedFareCents - ev.discountCents;
+        tripRecord.promoKind = 'PROMO_CODE';
+        tripRecord.promoCode = ev.code;
+        tripRecord.promoName = ev.promoName;
+        tripRecord.promoFundingSource = ev.fundingSource;
+        tripRecord.promoSponsorId = ev.sponsorId;
+        tripRecord.promoSponsorName = ev.sponsorName;
+        tripRecord.promoAutoApplied = true;
+        appliedSavedCode = true;
+      }
+    } catch {
+      appliedSavedCode = false;
+    }
+    if (!appliedSavedCode) {
+      // Reserve eligible passenger promo (Welcome 50% card/cash, Referral 30%, Loyalty voucher)
+      try {
+        const { reservePassengerPromoForTrip } = await import('./growth/growthProgramService');
+        const promo = await reservePassengerPromoForTrip({
+          tripId: tripRef.id,
+          passengerUid: input.passengerUid,
+          originalFareCents: lockedFareCents,
+          paymentMethod,
+          paymentProvider,
+        });
+        tripRecord.originalFareCents = promo.originalFareCents;
+        tripRecord.promoDiscountCents = promo.discountCents;
+        tripRecord.passengerPayableCents = promo.finalFareCents;
+        tripRecord.promoKind = promo.promoKind;
+        tripRecord.promoFundingSource = promo.fundingSource;
+        tripRecord.promoAutoApplied = promo.discountCents > 0;
+      } catch {
+        /* promo evaluation must never block core trip booking */
+      }
+    }
+  }
+
   await tripRef.set(tripRecord);
+  if (paymentMethod === 'TOKENS') {
+    const payable = typeof tripRecord.passengerPayableCents === 'number' ? (tripRecord.passengerPayableCents as number) : 0;
+    if (payable > 0) {
+      try {
+        // Atomic: rejects when free Elite Pay balance cannot cover the payable (no negative balances).
+        await holdEliteFareForTrip({ uid: input.passengerUid, tripId: tripRef.id, amountCents: payable });
+      } catch (err) {
+        // Compensate: nothing else has been written for this trip yet, so remove it and free the quote / promos.
+        await tripRef.delete().catch(() => {});
+        if (fareQuoteId) await releaseFareQuote(fareQuoteId, tripRef.id).catch(() => {});
+        await import('./promoCodeService')
+          .then((m) => m.releasePromoCodeReservation(tripRef.id, 'ELITE_PAY_HOLD_FAILED'))
+          .catch(() => {});
+        await import('./growth/growthProgramService')
+          .then((m) => m.releasePassengerPromoOnCancel(tripRef.id))
+          .catch(() => {});
+        throw err;
+      }
+    }
+  }
   await saveTripQuote({
     tripId: tripRef.id,
     rateType,
@@ -603,82 +873,134 @@ export async function createTripRequest(input: CreateTripInput) {
 /** Promote due SCHEDULED trips to REQUESTED so matching can begin. */
 export const SCHEDULED_ACTIVATION_LEAD_MS = 15 * 60 * 1000;
 
-export async function activateDueScheduledTrips(now = Date.now()): Promise<{
+export async function activateDueScheduledTrips(
+  now = Date.now(),
+  options?: { passengerUid?: string }
+): Promise<{
   activated: number;
   promotedLive: number;
   tripIds: string[];
 }> {
+  const windowStart = now - 60 * 60 * 1000;
   const windowEnd = now + SCHEDULED_ACTIVATION_LEAD_MS;
-  // Prefer soonest pickups first so a busy emulator/pilot dataset does not starve activation.
-  let snap: FirebaseFirestore.QuerySnapshot;
+  const docs: FirebaseFirestore.QueryDocumentSnapshot[] = [];
+
+  // Query only the due window (`now - 1h <= scheduledFor <= now + 15m`), paginated in batches
+  // so old/stale emulator or historical SCHEDULED docs never starve current activations.
   try {
-    snap = await db
+    let query = db
       .collection('trips')
       .where('status', '==', 'SCHEDULED')
+      .where('scheduledFor', '>=', windowStart)
+      .where('scheduledFor', '<=', windowEnd)
       .orderBy('scheduledFor', 'asc')
-      .limit(200)
-      .get();
+      .limit(200);
+    while (docs.length < 1000) {
+      const snap = await query.get();
+      if (snap.empty) break;
+      docs.push(...snap.docs);
+      if (snap.size < 200) break;
+      const last = snap.docs[snap.docs.length - 1];
+      query = db
+        .collection('trips')
+        .where('status', '==', 'SCHEDULED')
+        .where('scheduledFor', '>=', windowStart)
+        .where('scheduledFor', '<=', windowEnd)
+        .orderBy('scheduledFor', 'asc')
+        .startAfter(last)
+        .limit(200);
+    }
   } catch {
-    snap = await db.collection('trips').where('status', '==', 'SCHEDULED').limit(200).get();
+    const snap = await db.collection('trips').where('status', '==', 'SCHEDULED').limit(500).get();
+    docs.push(...snap.docs);
   }
+
   const tripIds: string[] = [];
   let promotedLive = 0;
-  for (const doc of snap.docs) {
-    const t = doc.data();
-    const scheduledFor = typeof t.scheduledFor === 'number' ? t.scheduledFor : null;
-    if (scheduledFor == null) continue;
-    // Activate from 15 minutes before pickup until 1 hour after (late activation grace).
-    if (scheduledFor > windowEnd || scheduledFor < now - 60 * 60 * 1000) continue;
 
-    // Reserved driver: promote into live ACCEPTED when inside activation window.
-    if (t.driverUid && (t.assignmentStatus === 'RESERVED' || t.assignmentStatus === 'CONFIRMED')) {
-      await doc.ref.update({
-        status: 'ACCEPTED',
-        assignmentStatus: 'LIVE',
+  for (const doc of docs) {
+    const preview = doc.data();
+    if (options?.passengerUid && preview.passengerUid !== options.passengerUid) continue;
+    const scheduledForPreview = typeof preview.scheduledFor === 'number' ? preview.scheduledFor : null;
+    if (scheduledForPreview == null) continue;
+    if (scheduledForPreview > windowEnd || scheduledForPreview < windowStart) continue;
+
+    // Atomic per-trip promotion so concurrent ticks/instances can never double-activate or re-notify.
+    const outcome = await db.runTransaction(async (tx) => {
+      const freshSnap = await tx.get(doc.ref);
+      if (!freshSnap.exists) return null;
+      const t = freshSnap.data()!;
+      if (t.status !== 'SCHEDULED') return null;
+      const scheduledFor = typeof t.scheduledFor === 'number' ? t.scheduledFor : null;
+      if (scheduledFor == null || scheduledFor > windowEnd || scheduledFor < windowStart) return null;
+
+      if (t.driverUid && (t.assignmentStatus === 'RESERVED' || t.assignmentStatus === 'CONFIRMED')) {
+        tx.update(doc.ref, {
+          status: 'ACCEPTED',
+          assignmentStatus: 'LIVE',
+          bookingType: t.bookingType === 'SCHEDULED' ? 'SCHEDULED' : (t.bookingType ?? 'SCHEDULED'),
+          activatedAt: now,
+          acceptedAt: typeof t.acceptedAt === 'number' ? t.acceptedAt : now,
+          expiresAt: null,
+          updatedAt: now,
+        });
+        return { kind: 'LIVE' as const, trip: t };
+      }
+
+      if (t.driverUid) return null;
+
+      // Do NOT apply Ride Now REQUEST_TTL_MS here — scheduled activations stay open for matching.
+      tx.update(doc.ref, {
+        status: 'REQUESTED',
         bookingType: t.bookingType === 'SCHEDULED' ? 'SCHEDULED' : (t.bookingType ?? 'SCHEDULED'),
         activatedAt: now,
-        acceptedAt: typeof t.acceptedAt === 'number' ? t.acceptedAt : now,
         expiresAt: null,
         updatedAt: now,
       });
-      tripIds.push(doc.id);
+      return { kind: 'REQUESTED' as const, trip: t };
+    });
+
+    if (!outcome) continue;
+
+    tripIds.push(doc.id);
+    const t = outcome.trip;
+    if (outcome.kind === 'LIVE') {
       promotedLive += 1;
       notifyTripAccepted(doc.id, String(t.passengerUid ?? '')).catch(() => {});
       if (t.passengerUid) {
         notifyScheduledRideReminder(doc.id, String(t.passengerUid), 'about to start').catch(() => {});
       }
-      continue;
+    } else {
+      const pickupAddress = String(t.pickupLocation?.address ?? '');
+      if (t.passengerUid) {
+        notifyScheduledRideReminder(doc.id, String(t.passengerUid), 'being matched to a driver').catch(() => {});
+      }
+      notifyTripRequested(doc.id, String(t.passengerUid ?? ''), pickupAddress, {
+        rideCategory: typeof t.rideCategory === 'string' ? t.rideCategory : null,
+        pickupLatitude: Number(t.pickupLocation?.latitude),
+        pickupLongitude: Number(t.pickupLocation?.longitude),
+      }).catch(() => {});
     }
-
-    if (t.driverUid) continue;
-    // Do NOT apply Ride Now REQUEST_TTL_MS here — scheduled activations stay open for matching.
-    await doc.ref.update({
-      status: 'REQUESTED',
-      bookingType: t.bookingType === 'SCHEDULED' ? 'SCHEDULED' : (t.bookingType ?? 'SCHEDULED'),
-      activatedAt: now,
-      expiresAt: null,
-      updatedAt: now
-    });
-    tripIds.push(doc.id);
-    const pickupAddress = String(t.pickupLocation?.address ?? '');
-    if (t.passengerUid) {
-      notifyScheduledRideReminder(doc.id, String(t.passengerUid), 'being matched to a driver').catch(() => {});
-    }
-    notifyTripRequested(doc.id, String(t.passengerUid ?? ''), pickupAddress, {
-      rideCategory: typeof t.rideCategory === 'string' ? t.rideCategory : null,
-      pickupLatitude: Number(t.pickupLocation?.latitude),
-      pickupLongitude: Number(t.pickupLocation?.longitude)
-    }).catch(() => {});
   }
+
   // Also promote REQUESTED + RESERVED once inside live lead (accept-while-REQUESTED path).
-  const reqSnap = await db.collection('trips').where('status', '==', 'REQUESTED').limit(50).get();
+  const reqSnap = await db.collection('trips').where('status', '==', 'REQUESTED').limit(200).get();
   for (const doc of reqSnap.docs) {
-    const t = doc.data();
-    if (t.bookingType !== 'SCHEDULED') continue;
-    if (!t.driverUid) continue;
-    if (t.assignmentStatus !== 'RESERVED' && t.assignmentStatus !== 'CONFIRMED') continue;
-    if (!isFutureScheduleReservation(t, now)) {
-      await doc.ref.update({
+    const preview = doc.data();
+    if (options?.passengerUid && preview.passengerUid !== options.passengerUid) continue;
+    if (preview.bookingType !== 'SCHEDULED') continue;
+    if (!preview.driverUid) continue;
+    if (preview.assignmentStatus !== 'RESERVED' && preview.assignmentStatus !== 'CONFIRMED') continue;
+    if (isFutureScheduleReservation(preview, now)) continue;
+
+    const promoted = await db.runTransaction(async (tx) => {
+      const freshSnap = await tx.get(doc.ref);
+      if (!freshSnap.exists) return null;
+      const t = freshSnap.data()!;
+      if (t.status !== 'REQUESTED' || t.bookingType !== 'SCHEDULED' || !t.driverUid) return null;
+      if (t.assignmentStatus !== 'RESERVED' && t.assignmentStatus !== 'CONFIRMED') return null;
+      if (isFutureScheduleReservation(t, now)) return null;
+      tx.update(doc.ref, {
         status: 'ACCEPTED',
         assignmentStatus: 'LIVE',
         acceptedAt: typeof t.acceptedAt === 'number' ? t.acceptedAt : now,
@@ -686,15 +1008,27 @@ export async function activateDueScheduledTrips(now = Date.now()): Promise<{
         expiresAt: null,
         updatedAt: now,
       });
+      return t;
+    });
+    if (promoted) {
       if (!tripIds.includes(doc.id)) tripIds.push(doc.id);
       promotedLive += 1;
-      notifyTripAccepted(doc.id, String(t.passengerUid ?? '')).catch(() => {});
+      notifyTripAccepted(doc.id, String(promoted.passengerUid ?? '')).catch(() => {});
     }
   }
+
   return { activated: tripIds.length, promotedLive, tripIds };
 }
 
-export async function acceptTripRequest(tripId: string, driverUid: string) {
+/**
+ * `expected` carries the fare / offer version the driver was shown. If the passenger changed the offer
+ * since, acceptance is refused so a driver never accepts an amount they did not see.
+ */
+export async function acceptTripRequest(
+  tripId: string,
+  driverUid: string,
+  expected?: { fareCents?: number; offerVersion?: number }
+) {
   await assertApprovedOnlineDriver(driverUid);
 
   const preSnap = await db.collection('trips').doc(tripId).get();
@@ -776,8 +1110,27 @@ export async function acceptTripRequest(tripId: string, driverUid: string) {
     if (!openStatuses.includes(String(data.status)) || (data.driverUid != null && data.driverUid !== '')) {
       throw new Error('FAILED_PRECONDITION: Trip is no longer available. It may have been accepted by another driver.');
     }
+    const currentOfferVersion = typeof data.offerVersion === 'number' ? data.offerVersion : 1;
+    if (
+      (typeof expected?.fareCents === 'number' && expected.fareCents !== Number(data.fareEstimateCents)) ||
+      (typeof expected?.offerVersion === 'number' && expected.offerVersion !== currentOfferVersion)
+    ) {
+      throw Object.assign(
+        new Error(
+          `FAILED_PRECONDITION: The passenger changed this offer to R${(Number(data.fareEstimateCents) / 100).toFixed(2)}. Review the new amount before accepting.`
+        ),
+        {
+          status: 409,
+          code: 'OFFER_CHANGED',
+          details: { currentFareCents: Number(data.fareEstimateCents), currentOfferVersion },
+        }
+      );
+    }
 
-    const driverSnap = await transaction.get(db.collection('users').doc(driverUid));
+    const [driverSnap, companySnap] = await Promise.all([
+      transaction.get(db.collection('users').doc(driverUid)),
+      transaction.get(db.collection('company_trip_financials').doc(tripId)),
+    ]);
     const category = categoryEligibility(driverSnap.data(), data.rideCategory);
     if (!category.eligible) {
       throw Object.assign(new Error(`PERMISSION_DENIED: ${category.message}`), {
@@ -807,8 +1160,17 @@ export async function acceptTripRequest(tripId: string, driverUid: string) {
       }
     }
 
+    const acceptedLock = lockAcceptedFinancialsInTx(transaction, {
+      tripId,
+      trip: data,
+      company: companySnap.exists ? companySnap.data()! : null,
+      driverUid,
+      nowMs: now,
+    });
+
     if (reserveFuture) {
       transaction.update(tripRef, {
+        ...acceptedLock,
         driverUid,
         // Keep SCHEDULED (or REQUESTED if already activated but still outside live lead — rare).
         status: data.status === 'REQUESTED' ? 'REQUESTED' : 'SCHEDULED',
@@ -829,6 +1191,7 @@ export async function acceptTripRequest(tripId: string, driverUid: string) {
     }
 
     transaction.update(tripRef, {
+      ...acceptedLock,
       driverUid,
       status: 'ACCEPTED',
       assignmentStatus: 'LIVE',
@@ -836,6 +1199,7 @@ export async function acceptTripRequest(tripId: string, driverUid: string) {
       reservedAt: typeof data.reservedAt === 'number' ? data.reservedAt : now,
       estimatedDurationMs: estDuration,
       updatedAt: now,
+      ...LEGACY_PIN_FIELDS_SCRUB,
       ...shareUpdate
     });
 
@@ -888,7 +1252,11 @@ export async function acceptTripRequest(tripId: string, driverUid: string) {
   });
 }
 
-export async function markDriverArrived(tripId: string, driverUid: string) {
+export async function markDriverArrived(
+  tripId: string,
+  driverUid: string,
+  options: { reportUnverified?: boolean } = {}
+) {
   return db.runTransaction(async (transaction) => {
     const tripRef = db.collection('trips').doc(tripId);
     const tripSnap = await transaction.get(tripRef);
@@ -923,27 +1291,171 @@ export async function markDriverArrived(tripId: string, driverUid: string) {
       });
     }
     const now = Date.now();
+    const verification = evaluateArrival(data, now);
+    const reviewRef = db.collection('tripArrivalReviews').doc(tripId);
+
+    if (verification.verified) {
+      transaction.update(tripRef, {
+        status: 'ARRIVED',
+        assignmentStatus: 'LIVE',
+        arrivedAt: now,
+        updatedAt: now,
+        arrivalState: 'GPS_VERIFIED',
+        arrivalVerification: arrivalVerificationRecord('GPS', verification, now),
+        ...waitingFieldsOnArrive(now),
+      });
+      if (data.arrivalState === 'ARRIVED_GPS_UNVERIFIED') {
+        transaction.set(
+          reviewRef,
+          { status: 'RESOLVED_GPS_VERIFIED', resolvedAt: now, updatedAt: now },
+          { merge: true }
+        );
+      }
+      return {
+        success: true,
+        status: 'ARRIVED',
+        arrivalState: 'GPS_VERIFIED',
+        tripId,
+        passengerUid: data.passengerUid,
+        arrivedAt: now,
+        waitingComplimentaryMs: WAITING_COMPLIMENTARY_MS,
+        waitingRateCentsPerMin: WAITING_RATE_CENTS_PER_MIN,
+        verification,
+      };
+    }
+
+    if (!options.reportUnverified) {
+      throw arrivalNotVerifiedError(verification);
+    }
+
+    // Unverified claim: status stays ACCEPTED, no arrivedAt, no waiting clock.
+    if (data.arrivalState === 'ARRIVED_GPS_UNVERIFIED') {
+      return {
+        success: true,
+        replayed: true,
+        status: String(data.status),
+        arrivalState: 'ARRIVED_GPS_UNVERIFIED',
+        tripId,
+        passengerUid: data.passengerUid,
+        verification,
+        note: 'Unverified arrival already reported — awaiting GPS or passenger confirmation.',
+      };
+    }
+    const claim = {
+      claimedAt: now,
+      driverUid,
+      reason: verification.reason,
+      gpsAvailable: verification.gpsAvailable,
+      distanceMeters: verification.distanceMeters,
+      accuracyMeters: verification.accuracyMeters,
+      locationAgeMs: verification.locationAgeMs,
+    };
+    transaction.update(tripRef, {
+      arrivalState: 'ARRIVED_GPS_UNVERIFIED',
+      arrivalClaim: claim,
+      arrivalReviewRequired: true,
+      updatedAt: now,
+    });
+    transaction.set(reviewRef, {
+      tripId,
+      passengerUid: data.passengerUid ?? null,
+      ...claim,
+      message: verification.message,
+      status: 'OPEN',
+      createdAt: now,
+      updatedAt: now,
+    });
+    return {
+      success: true,
+      status: 'ACCEPTED',
+      arrivalState: 'ARRIVED_GPS_UNVERIFIED',
+      tripId,
+      passengerUid: data.passengerUid,
+      verification,
+    };
+  }).then((result) => {
+    const r = result as { replayed?: boolean; arrivalState?: string; passengerUid?: string };
+    if (!r.replayed && r.passengerUid) {
+      if (r.arrivalState === 'ARRIVED_GPS_UNVERIFIED') {
+        notifyDriverArrivalUnverified(tripId, r.passengerUid).catch(() => {});
+      } else {
+        notifyDriverArrived(tripId, r.passengerUid).catch(() => {});
+      }
+    }
+    return result;
+  });
+}
+
+function arrivalVerificationRecord(
+  method: 'GPS' | 'PASSENGER_CONFIRMATION' | 'PIN',
+  evaluation: ArrivalEvaluation | null,
+  now: number
+) {
+  return {
+    method,
+    verifiedAt: now,
+    distanceMeters: evaluation?.distanceMeters ?? null,
+    accuracyMeters: evaluation?.accuracyMeters ?? null,
+    locationAgeMs: evaluation?.locationAgeMs ?? null,
+    radiusMeters: evaluation?.radiusMeters ?? null,
+  };
+}
+
+/**
+ * Passenger confirms they can see their driver after an unverified arrival claim.
+ * Establishes verified arrival (status ARRIVED) and starts the waiting clock from now —
+ * never from the earlier unverified claim time.
+ */
+export async function confirmDriverArrivalByPassenger(tripId: string, passengerUid: string) {
+  return db.runTransaction(async (transaction) => {
+    const tripRef = db.collection('trips').doc(tripId);
+    const tripSnap = await transaction.get(tripRef);
+    if (!tripSnap.exists) throw new Error('NOT_FOUND: Trip not found.');
+    const data = tripSnap.data()!;
+    if (data.passengerUid !== passengerUid) {
+      throw new Error('PERMISSION_DENIED: Only the trip passenger can confirm driver arrival.');
+    }
+    const status = String(data.status || '');
+    if (status === 'ARRIVED' || status === 'IN_PROGRESS' || status === 'COMPLETED') {
+      return {
+        success: true,
+        replayed: true,
+        status,
+        arrivalState: data.arrivalState ?? null,
+        tripId,
+        note: 'Arrival already established — returning current trip state.',
+      };
+    }
+    if (status !== 'ACCEPTED' || data.arrivalState !== 'ARRIVED_GPS_UNVERIFIED') {
+      throw Object.assign(
+        new Error('FAILED_PRECONDITION: Your driver has not reported arrival yet.'),
+        { status: 409, code: 'NO_ARRIVAL_CLAIM' }
+      );
+    }
+    const now = Date.now();
     transaction.update(tripRef, {
       status: 'ARRIVED',
       assignmentStatus: 'LIVE',
       arrivedAt: now,
       updatedAt: now,
+      arrivalState: 'PASSENGER_CONFIRMED',
+      arrivalVerification: arrivalVerificationRecord('PASSENGER_CONFIRMATION', null, now),
       ...waitingFieldsOnArrive(now),
     });
+    transaction.set(
+      db.collection('tripArrivalReviews').doc(tripId),
+      { status: 'RESOLVED_PASSENGER_CONFIRMED', resolvedAt: now, updatedAt: now },
+      { merge: true }
+    );
     return {
       success: true,
       status: 'ARRIVED',
+      arrivalState: 'PASSENGER_CONFIRMED',
       tripId,
-      passengerUid: data.passengerUid,
       arrivedAt: now,
       waitingComplimentaryMs: WAITING_COMPLIMENTARY_MS,
       waitingRateCentsPerMin: WAITING_RATE_CENTS_PER_MIN,
     };
-  }).then((result) => {
-    if (!(result as { replayed?: boolean }).replayed && result.passengerUid) {
-      notifyDriverArrived(tripId, result.passengerUid as string).catch(() => {});
-    }
-    return result;
   });
 }
 
@@ -955,7 +1467,8 @@ export async function verifyPickupPinTrusted(tripId: string, driverUid: string, 
 
   return db.runTransaction(async (transaction) => {
     const tripRef = db.collection('trips').doc(tripId);
-    const tripSnap = await transaction.get(tripRef);
+    const pinRef = tripRef.collection('secure').doc('pin');
+    const [tripSnap, pinSnap] = await Promise.all([transaction.get(tripRef), transaction.get(pinRef)]);
     if (!tripSnap.exists) throw new Error('NOT_FOUND: Trip not found.');
     const data = tripSnap.data()!;
 
@@ -976,29 +1489,43 @@ export async function verifyPickupPinTrusted(tripId: string, driverUid: string, 
       throw new Error('FAILED_PRECONDITION: Too many invalid PIN attempts. Contact support.');
     }
 
-    const expectedHash = data.pickupPinHash as string | undefined;
-    const legacyPin = data.pickupPin as string | undefined;
-    const matchesHash = expectedHash ? expectedHash === hashPickupPin(trimmedPin) : false;
-    const matchesLegacy = legacyPin ? legacyPin === trimmedPin : false;
-
-    if (!matchesHash && !matchesLegacy) {
+    const securePin = pinSnap.exists ? (pinSnap.data()?.pickupPin as string | undefined) : undefined;
+    if (!pickupPinMatches(trimmedPin, securePin, data)) {
+      // Returned, not thrown: a throw would roll back the attempt counter.
       transaction.update(tripRef, {
         pinAttempts: attempts + 1,
         updatedAt: Date.now()
       });
-      throw new Error('INVALID_ARGUMENT: Incorrect pickup PIN.');
+      return { wrongPin: true as const, attemptsRemaining: Math.max(0, MAX_PIN_ATTEMPTS - attempts - 1) };
     }
 
     const now = Date.now();
     const waitingPause = waitingFieldsOnPause(data, now) ?? {};
+    // Starting straight from ACCEPTED: the PIN is the pickup proof; no waiting was ever billable.
+    const pinEstablishesArrival =
+      data.status === 'ACCEPTED'
+        ? {
+            arrivalState: 'PIN_VERIFIED',
+            arrivalVerification: arrivalVerificationRecord('PIN', null, now),
+          }
+        : {};
     transaction.update(tripRef, {
       status: 'IN_PROGRESS',
       pinVerifiedAt: now,
       startedAt: now,
       updatedAt: now,
       pinAttempts: 0,
+      ...LEGACY_PIN_FIELDS_SCRUB,
       ...waitingPause,
+      ...pinEstablishesArrival,
     });
+    if (data.arrivalState === 'ARRIVED_GPS_UNVERIFIED') {
+      transaction.set(
+        db.collection('tripArrivalReviews').doc(tripId),
+        { status: 'RESOLVED_PIN_VERIFIED', resolvedAt: now, updatedAt: now },
+        { merge: true }
+      );
+    }
 
     const waitingSnap = waitingSnapshotFromTrip(
       { ...data, ...waitingPause, status: 'IN_PROGRESS', startedAt: now, pinVerifiedAt: now },
@@ -1014,6 +1541,13 @@ export async function verifyPickupPinTrusted(tripId: string, driverUid: string, 
       waitingChargesCents: waitingSnap.waitingChargesCents,
     };
   }).then((result) => {
+    if ('wrongPin' in result) {
+      throw new Error(
+        (result.attemptsRemaining ?? 0) > 0
+          ? `INVALID_ARGUMENT: Incorrect pickup PIN. ${result.attemptsRemaining} attempt(s) left.`
+          : 'FAILED_PRECONDITION: Too many invalid PIN attempts. Contact support.'
+      );
+    }
     if (!(result as { replayed?: boolean }).replayed && result.passengerUid) {
       notifyTripStarted(tripId, result.passengerUid as string).catch(() => {});
     }
@@ -1043,9 +1577,14 @@ export async function completeTripTrusted(tripId: string, driverUid: string) {
     }
 
     const baseFareZar = typeof data.fareEstimate === 'number' ? data.fareEstimate : 0;
-    const baseFareCents: number = typeof data.fareEstimateCents === 'number'
+    // Share bookings made before the share fare became the agreed fare still settle at the disclosed share fare.
+    const legacyShareCents =
+      data.rideProduct === 'SHARE' && !Number.isInteger(data.shareFareBp) && typeof data.shareFareEstimateZar === 'number'
+        ? fareToCents(data.shareFareEstimateZar)
+        : null;
+    const baseFareCents: number = legacyShareCents ?? (typeof data.fareEstimateCents === 'number'
       ? data.fareEstimateCents
-      : fareToCents(baseFareZar);
+      : fareToCents(baseFareZar));
     const now = Date.now();
     // Prefer amounts frozen at PIN/cancel; never recompute into a second charge.
     const waiting = resolveWaitingForCompletion(data, now);
@@ -1058,9 +1597,39 @@ export async function completeTripTrusted(tripId: string, driverUid: string) {
       ?? 'STANDARD';
     const lockedRatePercent: number = quoted?.ratePercent
       ?? (typeof data.commissionRatePercent === 'number' ? data.commissionRatePercent : 10);
-    const tripPaymentMethod: 'CASH' | 'ELECTRONIC' = (data.paymentMethod as 'CASH' | 'ELECTRONIC') ?? 'CASH';
+    const tripPaymentMethod: 'CASH' | 'ELECTRONIC' | 'TOKENS' =
+      (data.paymentMethod as 'CASH' | 'ELECTRONIC' | 'TOKENS') ?? 'CASH';
 
-    const commission = calculateCommission(finalFareCents, lockedRatePercent, lockedRateType);
+    const settlement = computeTripFinancials({
+      agreedFareCents: baseFareCents,
+      waitingChargesCents,
+      promoDiscountCents: typeof data.promoDiscountCents === 'number' ? data.promoDiscountCents : 0,
+      promoFundingSource: data.promoFundingSource ?? null,
+      promoSponsorId: data.promoSponsorId ?? null,
+      commissionRatePercent: lockedRatePercent,
+      commissionRateType: lockedRateType,
+      paymentMethod: ridePaymentMethodOf(data),
+    });
+    // Elite Pay: capture the booking hold in this same transaction (all reads here, writes below).
+    const eliteCapture =
+      tripPaymentMethod === 'TOKENS' && settlement.passengerPayableCents > 0
+        ? await prepareEliteCaptureInTx(transaction, {
+            uid: String(data.passengerUid),
+            tripId,
+            finalCents: settlement.passengerPayableCents,
+          })
+        : null;
+    const passengerPaymentStatus =
+      tripPaymentMethod === 'TOKENS'
+        ? eliteCapture && eliteCapture.shortfallCents > 0
+          ? 'TOKEN_SHORTFALL'
+          : 'PAID'
+        : 'UNPAID';
+    const commission = {
+      ...calculateCommission(finalFareCents, lockedRatePercent, lockedRateType),
+      commissionAmountCents: settlement.commissionCents,
+      driverNetCents: settlement.driverNetCents,
+    };
     const pauseAt =
       typeof data.waitingEndedAt === 'number'
         ? data.waitingEndedAt
@@ -1089,7 +1658,14 @@ export async function completeTripTrusted(tripId: string, driverUid: string) {
       updatedAt: now,
       // Stop live passenger tracking — location is only for active trips.
       driverLocation: FieldValue.delete(),
-      paymentStatus: 'UNPAID',
+      paymentStatus: passengerPaymentStatus,
+      ...(eliteCapture
+        ? {
+            elitePayCapturedCents: eliteCapture.consumedCents,
+            elitePayReleasedCents: eliteCapture.releasedCents,
+            elitePayShortfallCents: eliteCapture.shortfallCents,
+          }
+        : {}),
       financialProcessingStatus: 'PENDING',
       electronicSettlementStatus: tripPaymentMethod === 'ELECTRONIC' ? 'PENDING' : 'N_A',
       receipt: {
@@ -1097,6 +1673,19 @@ export async function completeTripTrusted(tripId: string, driverUid: string) {
         tripNumber: tripId,
         estimatedFare: data.fareEstimate ?? baseFareZar,
         baseFareCents,
+        originalFareCents: baseFareCents,
+        promoDiscountCents: settlement.promoDiscountCents,
+        passengerPayableCents: settlement.passengerPayableCents,
+        promoKind: data.promoKind ?? null,
+        promoCode: data.promoCode ?? null,
+        promoName: data.promoName ?? null,
+        promoFundedBy: settlement.promoFunder,
+        ...(data.rideProduct === 'SHARE'
+          ? {
+              shareFareBp: Number.isInteger(data.shareFareBp) ? data.shareFareBp : null,
+              privateFareCents: Number.isInteger(data.privateFareCents) ? data.privateFareCents : null,
+            }
+          : {}),
         finalFare,
         finalFareCents,
         tipCents: typeof data.tipCents === 'number' ? data.tipCents : 0,
@@ -1106,7 +1695,7 @@ export async function completeTripTrusted(tripId: string, driverUid: string) {
         waitingBillableMs: waiting.waitingBillableMs,
         paymentMethod: tripPaymentMethod,
         paymentProvider: data.paymentProvider ?? null,
-        paymentStatus: 'UNPAID',
+        paymentStatus: passengerPaymentStatus,
         distanceKm: typeof data.distanceKm === 'number' ? data.distanceKm : null,
         pickupAddress: data.pickupLocation?.address ?? null,
         destinationAddress: data.destination?.address ?? null,
@@ -1128,9 +1717,21 @@ export async function completeTripTrusted(tripId: string, driverUid: string) {
         paymentMethod: tripPaymentMethod,
         tipsCents: typeof data.tipCents === 'number' ? data.tipCents : 0,
         now,
+        settlement,
       }),
       { merge: true }
     );
+    for (const line of tripLedgerLines(settlement, { passengerUid: data.passengerUid ?? null, driverUid })) {
+      transaction.create(db.collection(PLATFORM_FINANCIAL_LEDGER).doc(`${tripId}_${line.category}`), {
+        ...line,
+        tripId,
+        source: 'TRIP_COMPLETION',
+        currency: 'ZAR',
+        createdAt: now,
+      });
+    }
+
+    eliteCapture?.apply();
 
     return {
       success: true, status: 'COMPLETED', tripId, finalFare, finalFareCents,
@@ -1143,6 +1744,8 @@ export async function completeTripTrusted(tripId: string, driverUid: string) {
       driverUid,
       commission,
       tripPaymentMethod,
+      paymentProvider: (data.paymentProvider as 'CARD' | 'PAYSHAP' | null) ?? null,
+      serviceArea: (data.pickupLocation?.address as string | null) ?? null,
     };
   }).then(async (result) => {
     if ((result as { replayed?: boolean }).replayed) {
@@ -1155,7 +1758,7 @@ export async function completeTripTrusted(tripId: string, driverUid: string) {
       finalFareCents: number;
       commissionAmountCents: number;
       driverNetCents: number;
-      tripPaymentMethod: 'CASH' | 'ELECTRONIC';
+      tripPaymentMethod: 'CASH' | 'ELECTRONIC' | 'TOKENS';
       commission: { commissionRateType: string };
     };
     notifyTripCompleted(
@@ -1164,6 +1767,9 @@ export async function completeTripTrusted(tripId: string, driverUid: string) {
       completed.finalFare,
       completed.driverUid
     ).catch(() => {});
+    import('./elitePay/elitePayNotifications')
+      .then(({ notifyRidePaymentOutcome }) => notifyRidePaymentOutcome(tripId))
+      .catch((err) => console.warn('[Payments] ride payment notification failed', tripId, (err as Error)?.message));
     // Elite Rewards — idempotent points ledger (no cash value until redemption partner).
     awardTripCompletionPoints(
       completed.passengerUid,
@@ -1214,12 +1820,90 @@ export async function completeTripTrusted(tripId: string, driverUid: string) {
     // Referral eligibility re-check for this driver (if they were referred) — never auto-pays
     evaluateReferralEligibility(completed.driverUid).catch(() => {});
 
+    // Growth, Rewards, Loyalty & Month-End Driver Care processing (idempotent per trip)
+    try {
+      const {
+        finalizePassengerPromoAndLoyaltyOnComplete,
+        processDriverTripGrowthOnComplete,
+        processPassengerReferralMilestone,
+      } = await import('./growth/growthProgramService');
+      const provider = (completed as any).paymentProvider ?? null;
+      await finalizePassengerPromoAndLoyaltyOnComplete({
+        tripId,
+        passengerUid: completed.passengerUid,
+        driverUid: completed.driverUid,
+        finalFareCents: completed.finalFareCents,
+        paymentMethod: completed.tripPaymentMethod,
+        paymentProvider: provider,
+      });
+      await processPassengerReferralMilestone({
+        tripId,
+        passengerUid: completed.passengerUid,
+        finalFareCents: completed.finalFareCents,
+        paymentMethod: completed.tripPaymentMethod,
+        paymentProvider: provider,
+        trip: completed as any,
+      });
+      await processDriverTripGrowthOnComplete({
+        tripId,
+        driverUid: completed.driverUid,
+        finalFareCents: completed.finalFareCents,
+        paymentMethod: completed.tripPaymentMethod,
+        paymentProvider: provider,
+        serviceArea: (completed as any).serviceArea ?? null,
+      });
+    } catch (err) {
+      console.error(`[Growth] Post-completion growth hook failed for trip ${tripId}:`, err);
+    }
+
+    // Promo code: mark the redemption used. On cash trips the driver collected only the discounted
+    // amount, so the discount is credited to the driver ledger — promotions never come out of earnings.
+    try {
+      const settled = (await db.collection('company_trip_financials').doc(tripId).get()).data()?.settlement as
+        | { promoDiscountCents: number }
+        | undefined;
+      const discount = settled?.promoDiscountCents ?? 0;
+      const { consumePromoCodeReservation } = await import('./promoCodeService');
+      const consumed = await consumePromoCodeReservation(tripId, discount);
+      if (consumed && discount > 0 && completed.tripPaymentMethod === 'CASH') {
+        const { recordTransaction } = await import('./ledgerService');
+        await recordTransaction(
+          completed.driverUid,
+          'PROMO_REIMBURSEMENT',
+          discount,
+          `Promotion discount reimbursed for cash trip ${tripId}`,
+          { tripId, paymentMethod: 'CASH', idempotencyKey: `PROMO-CODE-CASH-${tripId}` }
+        );
+      }
+    } catch (err) {
+      console.error(`[PromoCode] Post-completion promo hook failed for trip ${tripId}:`, err);
+    }
+
     // Promote next-trip reservation only after current trip is complete (best-effort)
     try {
       const { promoteReservationIfReady } = await import('./driverExcellenceService');
       await promoteReservationIfReady(completed.driverUid);
     } catch (err) {
       console.error(`[Reservation] Promote failed after trip ${tripId}:`, err);
+    }
+
+    // Apply any pending document-expiry restriction now that the active trip has safely ended.
+    try {
+      const driverSnap = await db.collection('users').doc(completed.driverUid).get();
+      const driverData = driverSnap.data() ?? {};
+      if (driverData.documentRestriction?.pendingAfterTrip === true) {
+        const { checkEliteDriverOnlineEligibility, forceOfflineIfIneligible } = await import('./driverOnlineEligibility');
+        const eligibility = await checkEliteDriverOnlineEligibility(completed.driverUid, driverData);
+        if (!eligibility.eligible) {
+          await forceOfflineIfIneligible(completed.driverUid, eligibility, driverData);
+        }
+        await db.collection('users').doc(completed.driverUid).set(
+          { documentRestriction: { ...driverData.documentRestriction, pendingAfterTrip: false } },
+          { merge: true }
+        );
+      }
+    } catch (err) {
+      console.error(`[DocumentRestriction] Post-trip enforcement failed after trip ${tripId}:`, err);
     }
 
     return result;
@@ -1326,6 +2010,9 @@ export async function cancelTripTrusted(
       };
     }
 
+    const { releaseAuthorizationFieldsOnCancel } = await import('./cardPaymentEligibilityService');
+    const authRelease = releaseAuthorizationFieldsOnCancel(data, now);
+
     transaction.update(tripRef, {
       status: 'CANCELLED',
       cancelledAt: now,
@@ -1343,6 +2030,7 @@ export async function cancelTripTrusted(
       updatedAt: now,
       driverLocation: FieldValue.delete(),
       ...waitingPause,
+      ...authRelease,
     });
 
     return {
@@ -1387,10 +2075,9 @@ export async function cancelTripTrusted(
     } else {
       try {
         const t = (await db.collection('trips').doc(tripId).get()).data();
-        const notified = Array.isArray(t?.notifiedDriverUids) ? (t?.notifiedDriverUids as string[]) : [];
         await Promise.all(
-          notified.map((uid) =>
-            notifyTripRequestClosedForDriver(tripId, String(uid), 'cancelled').catch(() => {})
+          requestClosedRecipients(t?.notifiedDriverUids, result.driverUid as string | null).map((uid) =>
+            notifyTripRequestClosedForDriver(tripId, uid, 'cancelled').catch(() => {})
           )
         );
       } catch {
@@ -1402,6 +2089,16 @@ export async function cancelTripTrusted(
         result.passengerUid as string,
         result.driverUid as string | null
       ).catch(() => {});
+      import('./growth/growthProgramService')
+        .then((m) => m.releasePassengerPromoOnCancel(tripId))
+        .catch(() => {});
+      await import('./promoCodeService')
+        .then((m) => m.releasePromoCodeReservation(tripId, `TRIP_CANCELLED_BY_${String(result.cancelledBy || 'UNKNOWN')}`))
+        .catch((err) => console.error(`[PromoCode] Release failed for cancelled trip ${tripId}:`, err));
+      // Elite Pay: free the passenger's held tokens. Idempotent; a failure is logged and self-heals on the next wallet read.
+      await releaseEliteHoldForTrip(tripId, `TRIP_CANCELLED_BY_${String(result.cancelledBy || 'UNKNOWN')}`).catch((err) =>
+        console.error(`[ElitePay] Hold release failed for cancelled trip ${tripId}:`, err)
+      );
     }
     if (result.driverUid) {
       upsertOfferEvent({
@@ -1601,6 +2298,12 @@ export async function expireTripIfNeeded(tripId: string) {
   } catch {
     /* never block expiry */
   }
+  await import('./promoCodeService')
+    .then((m) => m.releasePromoCodeReservation(tripId, 'TRIP_EXPIRED'))
+    .catch(() => {});
+  await releaseEliteHoldForTrip(tripId, 'TRIP_EXPIRED').catch((err) =>
+    console.error(`[ElitePay] Hold release failed for expired trip ${tripId}:`, err)
+  );
   return { success: true, status: 'EXPIRED', expired: true };
 }
 
@@ -1638,6 +2341,10 @@ export async function submitTripTip(
     throw new Error('FAILED_PRECONDITION: Trip has no assigned driver.');
   }
 
+  if (data.paymentMethod === 'TOKENS' && tipCents > 0) {
+    // Elite Pay tips are not in the ledger yet; never record them as cash or as an electronic tip.
+    throw new Error('FAILED_PRECONDITION: Tips are not available for Elite Pay rides yet.');
+  }
   const tripPay = (data.paymentMethod as string) === 'ELECTRONIC' ? 'ELECTRONIC' : 'CASH';
   const method: 'CASH' | 'ELECTRONIC' =
     tipMethod === 'ELECTRONIC' || tipMethod === 'CASH' ? tipMethod : tripPay;
@@ -1837,10 +2544,39 @@ export async function changeTripPickup(
     ...(pickup.pickupNotes ? { pickupNotes: pickup.pickupNotes } : {}),
   };
 
+  // Small curb adjustments keep the agreed fare. A real move is re-priced on the road route and an
+  // increase needs the passenger's explicit approval through the trip edit flow.
+  const movedMeters = previousPickup ? straightLinePathMeters([previousPickup, newPickup]) : Infinity;
+  if (movedMeters > PICKUP_FARE_TOLERANCE_METERS) {
+    const edit = await requestTripEdit(tripId, passengerUid, { pickupLocation: newPickup });
+    if (edit.editStatus === 'AWAITING_PASSENGER_APPROVAL') {
+      const q = edit.revisedQuote!;
+      throw Object.assign(
+        new Error(
+          `FAILED_PRECONDITION: Moving the pickup changes your fare from R${(q.originalFareCents / 100).toFixed(2)} to R${(q.revisedFareCents / 100).toFixed(2)}. Approve the new fare to continue.`
+        ),
+        { status: 409, code: 'FARE_APPROVAL_REQUIRED', details: { revisedQuote: q } }
+      );
+    }
+    return {
+      success: true,
+      tripId,
+      status: data.status,
+      pickupLocation: newPickup,
+      previousPickup,
+      fareNeedsRefresh: false,
+      pickupChangePending: edit.editStatus === 'PENDING_DRIVER_APPROVAL',
+      pickupUpdatedAt: now,
+      fareEstimateCents: edit.fareEstimateCents,
+      editStatus: edit.editStatus,
+    };
+  }
+
   const update: Record<string, unknown> = {
     previousPickup,
     pickupLocation: newPickup,
-    fareNeedsRefresh: true,
+    fareNeedsRefresh: false,
+    pickupRepricing: 'WITHIN_TOLERANCE_FARE_KEPT',
     pickupUpdatedAt: now,
     updatedAt: now,
   };
@@ -1880,7 +2616,7 @@ export async function changeTripPickup(
     status: data.status,
     pickupLocation: newPickup,
     previousPickup,
-    fareNeedsRefresh: true,
+    fareNeedsRefresh: false,
     pickupChangePending: data.status === 'ACCEPTED',
     pickupUpdatedAt: now,
   };
@@ -1892,38 +2628,196 @@ type TripEditPatchInput = {
   scheduledFor?: number;
   passengerCount?: number;
   rideCategory?: string;
+  stops?: Array<{ address: string; latitude: number; longitude: number }>;
+  revisedQuoteId?: string;
   reason?: string;
 };
 
-function haversineKm(aLat: number, aLng: number, bLat: number, bLng: number): number {
-  const toRad = (d: number) => (d * Math.PI) / 180;
-  const R = 6371;
-  const dLat = toRad(bLat - aLat);
-  const dLon = toRad(bLng - aLng);
-  const x =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(toRad(aLat)) * Math.cos(toRad(bLat)) * Math.sin(dLon / 2) ** 2;
-  return R * 2 * Math.atan2(Math.sqrt(x), Math.sqrt(1 - x));
+/** Pickup moves up to this distance (curb / gate adjustments) keep the agreed fare. */
+export const PICKUP_FARE_TOLERANCE_METERS = 300;
+
+const ROUTE_EDIT_FIELDS = ['pickupLocation', 'destination', 'stops', 'rideCategory'] as const;
+
+function routePatchOf(patch: Record<string, any>): RouteEditPatch | null {
+  const out: Record<string, unknown> = {};
+  for (const k of ROUTE_EDIT_FIELDS) if (patch[k] !== undefined) out[k] = patch[k];
+  return Object.keys(out).length ? (out as RouteEditPatch) : null;
 }
 
-function recalcFareForPatch(
-  trip: Record<string, any>,
-  patch: Record<string, any>
-): { fareEstimate: number; fareEstimateCents: number } | null {
-  const pickup = patch.pickupLocation ?? trip.pickupLocation;
-  const destination = patch.destination ?? trip.destination;
-  const cat = String(patch.rideCategory ?? trip.rideCategory ?? '').toLowerCase();
-  const plat = Number(pickup?.latitude);
-  const plng = Number(pickup?.longitude);
-  const dlat = Number(destination?.latitude);
-  const dlng = Number(destination?.longitude);
-  if (!Number.isFinite(plat) || !Number.isFinite(plng) || !Number.isFinite(dlat) || !Number.isFinite(dlng)) {
-    return null;
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    return `{${Object.keys(obj)
+      .filter((k) => obj[k] !== undefined)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${stableJson(obj[k])}`)
+      .join(',')}}`;
   }
-  if (!isRideCategoryId(cat)) return null;
-  const km = haversineKm(plat, plng, dlat, dlng);
-  const fare = Math.round(computeCategoryFareZar(cat, km));
-  return { fareEstimate: fare, fareEstimateCents: fare * 100 };
+  return JSON.stringify(value);
+}
+
+function tripRouteSnapshot(t: Record<string, any>, now: number): Record<string, unknown> {
+  return {
+    pickupLocation: t.pickupLocation ?? null,
+    destination: t.destination ?? null,
+    stops: Array.isArray(t.stops) ? t.stops : [],
+    rideCategory: t.rideCategory ?? null,
+    passengerCount: t.passengerCount ?? null,
+    distanceKm: typeof t.distanceKm === 'number' ? t.distanceKm : null,
+    fareEstimateCents: Number(t.fareEstimateCents) || 0,
+    promoDiscountCents: Number(t.promoDiscountCents) || 0,
+    passengerPayableCents: Number.isInteger(t.passengerPayableCents) ? t.passengerPayableCents : Number(t.fareEstimateCents) || 0,
+    capturedAt: now,
+  };
+}
+
+function editQuoteView(q: Record<string, any>) {
+  return {
+    quoteId: q.quoteId,
+    originalFareCents: q.originalFareCents,
+    revisedFareCents: q.revisedFareCents,
+    fareDifferenceCents: q.fareDifferenceCents,
+    distanceMeters: q.distanceMeters,
+    durationSeconds: q.durationSeconds,
+    routeSource: q.routeSource,
+    pricingRuleVersion: q.pricingRuleVersion,
+    dynamicFactorBp: q.dynamicFactorBp,
+    adjustments: q.adjustments,
+    passengerReasons: q.passengerReasons,
+    shareFareBp: q.shareFareBp ?? null,
+    requiresPassengerApproval: q.requiresPassengerApproval,
+    expiresAt: q.expiresAt,
+    currency: 'ZAR',
+  };
+}
+
+function editConflict(message: string): Error {
+  return Object.assign(new Error(`FAILED_PRECONDITION: ${message}`), { status: 409, code: 'EDIT_CONFLICT' });
+}
+
+/** Validates a passenger-approved revised quote against the current trip (read phase of the transaction). */
+function assertEditQuoteUsable(
+  q: Record<string, any> | undefined,
+  ctx: { tripId: string; passengerUid: string; trip: Record<string, any>; routePatch: RouteEditPatch; now: number; allowConsumedByEditId?: string }
+): void {
+  if (!q) throw new Error('NOT_FOUND: Revised fare quote not found. Request the change again.');
+  if (q.tripId !== ctx.tripId || q.passengerUid !== ctx.passengerUid) {
+    throw new Error('PERMISSION_DENIED: Revised fare quote does not belong to this trip.');
+  }
+  if (q.consumedAt != null && q.consumedByEditId !== ctx.allowConsumedByEditId) {
+    throw editConflict('This revised fare was already used.');
+  }
+  if (ctx.allowConsumedByEditId == null && ctx.now > Number(q.expiresAt)) {
+    throw new Error('FAILED_PRECONDITION: The revised fare expired. Request the change again for a fresh price.');
+  }
+  if ((Number.isInteger(ctx.trip.editVersion) ? ctx.trip.editVersion : 0) !== q.tripEditVersion) {
+    throw editConflict('The trip changed since this fare was quoted. Request the change again.');
+  }
+  if (Number(ctx.trip.fareEstimateCents) !== q.originalFareCents) {
+    throw editConflict('The trip fare changed since this quote. Request the change again.');
+  }
+  if (stableJson(q.patch) !== stableJson(JSON.parse(JSON.stringify(ctx.routePatch)))) {
+    throw new Error('INVALID_ARGUMENT: The requested change does not match the approved revised fare.');
+  }
+}
+
+/**
+ * Write phase shared by passenger-applied and driver-approved edits: applies the route patch, the
+ * revised fare through the single fare-change path, and keeps the original + amended snapshots.
+ */
+function applyTripEditInTx(
+  tx: FirebaseFirestore.Transaction,
+  args: {
+    tripId: string;
+    trip: Record<string, any>;
+    patch: Record<string, any>;
+    quote: Record<string, any> | null;
+    deps: Awaited<ReturnType<typeof readFareChangeDepsInTx>> | null;
+    growthConfig: Awaited<ReturnType<typeof getGrowthConfig>> | null;
+    actorUid: string;
+    by: 'PASSENGER' | 'DRIVER';
+    reason: string | null;
+    editId: string | null;
+    now: number;
+  }
+): Record<string, unknown> {
+  const { trip, patch, quote, now } = args;
+  const ref = db.collection('trips').doc(args.tripId);
+  const before = tripRouteSnapshot(trip, now);
+  const fareFields =
+    quote && args.deps && args.growthConfig && quote.revisedFareCents !== Number(trip.fareEstimateCents)
+      ? applyAgreedFareChangeInTx(tx, args.deps, {
+          tripId: args.tripId,
+          trip,
+          newFareCents: quote.revisedFareCents,
+          kind: 'TRIP_EDIT',
+          actorUid: args.actorUid,
+          reason: args.reason || 'Trip edit',
+          growthConfig: args.growthConfig,
+          offerVersion: typeof trip.offerVersion === 'number' ? trip.offerVersion : 1,
+          nowMs: now,
+          reference: { editQuoteId: quote.quoteId, editId: args.editId },
+        })
+      : {};
+  const routeFields = quote
+    ? {
+        distanceKm: quote.distanceMeters / 1000,
+        estimatedDurationMs: quote.durationSeconds * 1000,
+        rideCategory: quote.categoryId,
+        routeSource: quote.routeSource,
+        fareBasis: 'ROUTE_BASED',
+        ...(Number.isInteger(quote.routeFareCents) ? { routeFareCents: quote.routeFareCents } : {}),
+      }
+    : {};
+  const after = { ...before, ...patch, ...routeFields, ...fareFields };
+  const amended = tripRouteSnapshot(after, now);
+  const editVersion = (Number.isInteger(trip.editVersion) ? trip.editVersion : 0) + 1;
+  if (quote) {
+    tx.update(db.collection(TRIP_EDIT_QUOTES_COL).doc(quote.quoteId), { consumedAt: now, consumedByEditId: args.editId ?? 'DIRECT' });
+  }
+  const acceptedLock =
+    trip.acceptedFinancialSnapshot && fareFields.fareEstimateCents != null
+      ? {
+          acceptedFinancialSnapshot: {
+            ...trip.acceptedFinancialSnapshot,
+            agreedFareCents: amended.fareEstimateCents,
+            promoDiscountCents: amended.promoDiscountCents,
+            passengerPayableCents: amended.passengerPayableCents,
+            amendedAt: now,
+            amendedByEditQuoteId: quote?.quoteId ?? null,
+          },
+        }
+      : {};
+  tx.set(
+    ref,
+    {
+      ...patch,
+      ...routeFields,
+      ...fareFields,
+      ...acceptedLock,
+      fareNeedsRefresh: false,
+      editVersion,
+      originalTripSnapshot: trip.originalTripSnapshot ?? before,
+      amendedTripSnapshot: amended,
+      updatedAt: now,
+      lastEdit: { at: now, by: args.by, actorUid: args.actorUid, patch, reason: args.reason, status: 'APPLIED', editQuoteId: quote?.quoteId ?? null },
+    },
+    { merge: true }
+  );
+  tx.set(ref.collection('revisions').doc(), {
+    at: now,
+    by: args.by,
+    actorUid: args.actorUid,
+    editId: args.editId,
+    editQuoteId: quote?.quoteId ?? null,
+    patch,
+    reason: args.reason,
+    status: 'APPLIED',
+    before,
+    after: amended,
+  });
+  return { ...fareFields, editVersion, amended };
 }
 
 export async function requestTripEdit(
@@ -1945,6 +2839,12 @@ export async function requestTripEdit(
   if (typeof input.scheduledFor === 'number') patch.scheduledFor = input.scheduledFor;
   if (typeof input.passengerCount === 'number') patch.passengerCount = Math.max(1, Math.min(7, Math.floor(input.passengerCount)));
   if (typeof input.rideCategory === 'string' && input.rideCategory.trim()) patch.rideCategory = input.rideCategory.trim().toLowerCase();
+  if (Array.isArray(input.stops)) {
+    patch.stops = input.stops
+      .filter((s) => s && typeof s.address === 'string' && s.address.trim() && Number.isFinite(s.latitude) && Number.isFinite(s.longitude))
+      .slice(0, MAX_INTERMEDIATE_STOPS)
+      .map((s) => ({ address: s.address.trim(), latitude: s.latitude, longitude: s.longitude }));
+  }
 
   const decision = evaluateEditPolicy({
     product,
@@ -1966,68 +2866,136 @@ export async function requestTripEdit(
     throw new Error(`${prefix}: ${decision.message || 'Edit not allowed.'}`);
   }
 
+  const targetCategory = String(patch.rideCategory ?? t.rideCategory ?? 'standard');
+  const targetCount = typeof patch.passengerCount === 'number' ? patch.passengerCount : Number(t.passengerCount || 1);
+  if ((patch.passengerCount !== undefined || patch.rideCategory !== undefined) && targetCount > seatCapacityForCategory(targetCategory)) {
+    throw new Error(
+      `FAILED_PRECONDITION: Passenger count ${targetCount} exceeds vehicle capacity (${seatCapacityForCategory(targetCategory)} seats).`
+    );
+  }
+
   const needsDriverApproval = !!decision.requiresDriverApproval;
-  const now = Date.now();
-  const fare = decision.requiresFareRecalc
-    ? recalcFareForPatch(t as Record<string, any>, patch)
-    : null;
   const reason = String(input.reason || '').slice(0, 240) || null;
+  const routePatch = decision.requiresFareRecalc ? routePatchOf(patch) : null;
+
+  // Route changes are priced on a verified road route (no straight-line fallback). An increase is only
+  // applied after the passenger approves the revised quote by sending its id back.
+  let quoteId: string | null = null;
+  if (routePatch) {
+    if (input.revisedQuoteId) {
+      quoteId = input.revisedQuoteId;
+    } else {
+      const quote = await createTripEditQuote({ tripId, trip: t, patch: routePatch });
+      if (quote.requiresPassengerApproval) {
+        return {
+          success: true,
+          tripId,
+          editStatus: 'AWAITING_PASSENGER_APPROVAL',
+          requiresPassengerApproval: true,
+          requiresDriverApproval: needsDriverApproval,
+          revisedQuote: editQuoteView(quote),
+          fareEstimate: t.fareEstimate ?? null,
+          fareEstimateCents: t.fareEstimateCents ?? null,
+        };
+      }
+      quoteId = quote.quoteId;
+    }
+  }
+  const growthConfig = quoteId ? await getGrowthConfig() : null;
+  const baseEditVersion = Number.isInteger(t.editVersion) ? t.editVersion : 0;
+
+  const loadForWrite = async (tx: FirebaseFirestore.Transaction) => {
+    const fresh = await tx.get(snap.ref);
+    const ft = fresh.data()!;
+    if ((Number.isInteger(ft.editVersion) ? ft.editVersion : 0) !== baseEditVersion || ft.pendingEdit?.status === 'PENDING_DRIVER_APPROVAL') {
+      throw editConflict('Another change to this trip was made at the same time. Refresh and try again.');
+    }
+    if (String(ft.status) !== String(t.status)) {
+      throw editConflict(`The trip status changed to ${ft.status}. Refresh and try again.`);
+    }
+    let quote: Record<string, any> | null = null;
+    if (quoteId) {
+      const qSnap = await tx.get(db.collection(TRIP_EDIT_QUOTES_COL).doc(quoteId));
+      quote = qSnap.data() ?? null;
+      assertEditQuoteUsable(quote ?? undefined, { tripId, passengerUid, trip: ft, routePatch: routePatch!, now: Date.now() });
+    }
+    return { ft, quote };
+  };
 
   if (!needsDriverApproval) {
-    await snap.ref.set(
-      {
-        ...patch,
-        ...(fare || {}),
-        fareNeedsRefresh: !fare,
-        updatedAt: now,
-        lastEdit: { at: now, by: 'PASSENGER', actorUid: passengerUid, patch, reason, status: 'APPLIED' },
-      },
-      { merge: true }
-    );
-    await snap.ref.collection('revisions').add({
-      at: now,
-      by: 'PASSENGER',
-      actorUid: passengerUid,
-      patch,
-      reason,
-      status: 'APPLIED',
+    const applied = await db.runTransaction(async (tx) => {
+      const { ft, quote } = await loadForWrite(tx);
+      const deps = quote ? await readFareChangeDepsInTx(tx, tripId) : null;
+      return applyTripEditInTx(tx, {
+        tripId,
+        trip: ft,
+        patch,
+        quote,
+        deps,
+        growthConfig,
+        actorUid: passengerUid,
+        by: 'PASSENGER',
+        reason,
+        editId: null,
+        now: Date.now(),
+      });
     });
+    const amended = applied.amended as Record<string, any>;
     return {
       success: true,
       tripId,
       editStatus: 'APPLIED',
       requiresDriverApproval: false,
-      fareEstimate: fare?.fareEstimate ?? t.fareEstimate ?? null,
-      fareEstimateCents: fare?.fareEstimateCents ?? t.fareEstimateCents ?? null,
+      editVersion: applied.editVersion,
+      fareEstimate: amended.fareEstimateCents / 100,
+      fareEstimateCents: amended.fareEstimateCents,
+      passengerPayableCents: amended.passengerPayableCents,
+      revisedQuoteId: quoteId,
     };
   }
 
   const editId = crypto.randomBytes(8).toString('hex');
-  await snap.ref.set(
-    {
-      pendingEdit: {
-        editId,
-        status: 'PENDING_DRIVER_APPROVAL',
-        requestedAt: now,
-        requestedBy: passengerUid,
-        reason,
-        patch,
-        farePreview: fare ?? null,
+  const pendingPreview = await db.runTransaction(async (tx) => {
+    const { quote } = await loadForWrite(tx);
+    const now = Date.now();
+    const farePreview = quote
+      ? { fareEstimate: quote.revisedFareCents / 100, fareEstimateCents: quote.revisedFareCents }
+      : null;
+    if (quote) {
+      tx.update(db.collection(TRIP_EDIT_QUOTES_COL).doc(quote.quoteId), { consumedAt: now, consumedByEditId: editId });
+    }
+    tx.set(
+      snap.ref,
+      {
+        pendingEdit: {
+          editId,
+          status: 'PENDING_DRIVER_APPROVAL',
+          requestedAt: now,
+          requestedBy: passengerUid,
+          reason,
+          patch,
+          farePreview,
+          editQuoteId: quote?.quoteId ?? null,
+          baseEditVersion,
+        },
+        updatedAt: now,
+        lastEdit: { at: now, by: 'PASSENGER', actorUid: passengerUid, patch, reason, status: 'PENDING_DRIVER_APPROVAL' },
       },
-      updatedAt: now,
-      lastEdit: { at: now, by: 'PASSENGER', actorUid: passengerUid, patch, reason, status: 'PENDING_DRIVER_APPROVAL' },
-    },
-    { merge: true }
-  );
-  await snap.ref.collection('revisions').add({
-    at: now,
-    by: 'PASSENGER',
-    actorUid: passengerUid,
-    editId,
-    patch,
-    reason,
-    status: 'PENDING_DRIVER_APPROVAL',
+      { merge: true }
+    );
+    tx.set(snap.ref.collection('revisions').doc(), {
+      at: now,
+      by: 'PASSENGER',
+      actorUid: passengerUid,
+      editId,
+      editQuoteId: quote?.quoteId ?? null,
+      patch,
+      reason,
+      status: 'PENDING_DRIVER_APPROVAL',
+    });
+    return farePreview;
   });
+  const fare = pendingPreview;
   try {
     const { sendNotificationToUser } = await import('./notificationService');
     await sendNotificationToUser(
@@ -2064,6 +3032,7 @@ export async function resolveTripEditRequest(
   decision: 'APPROVE' | 'REJECT',
   note?: string
 ) {
+  const growthConfig = decision === 'APPROVE' ? await getGrowthConfig() : null;
   return db.runTransaction(async (tx) => {
     const ref = db.collection('trips').doc(tripId);
     const snap = await tx.get(ref);
@@ -2078,15 +3047,40 @@ export async function resolveTripEditRequest(
     const now = Date.now();
     const resolutionNote = String(note || '').slice(0, 240) || null;
     if (decision === 'APPROVE') {
+      const currentEditVersion = Number.isInteger(t.editVersion) ? t.editVersion : 0;
+      if (pending.baseEditVersion != null && pending.baseEditVersion !== currentEditVersion) {
+        throw editConflict('The trip changed since this edit was requested.');
+      }
+      let quote: Record<string, any> | null = null;
+      let deps: Awaited<ReturnType<typeof readFareChangeDepsInTx>> | null = null;
+      if (pending.editQuoteId) {
+        quote = (await tx.get(db.collection(TRIP_EDIT_QUOTES_COL).doc(String(pending.editQuoteId)))).data() ?? null;
+        assertEditQuoteUsable(quote ?? undefined, {
+          tripId,
+          passengerUid: String(t.passengerUid),
+          trip: t,
+          routePatch: routePatchOf(pending.patch || {})!,
+          now,
+          allowConsumedByEditId: String(pending.editId),
+        });
+        deps = await readFareChangeDepsInTx(tx, tripId);
+      }
+      applyTripEditInTx(tx, {
+        tripId,
+        trip: t,
+        patch: pending.patch || {},
+        quote,
+        deps,
+        growthConfig,
+        actorUid: driverUid,
+        by: 'DRIVER',
+        reason: pending.reason ?? null,
+        editId: String(pending.editId),
+        now,
+      });
       tx.set(
         ref,
-        {
-          ...(pending.patch || {}),
-          ...(pending.farePreview || {}),
-          fareNeedsRefresh: !pending.farePreview,
-          updatedAt: now,
-          pendingEdit: { ...pending, status: 'APPROVED', resolvedAt: now, resolvedBy: driverUid, resolutionNote },
-        },
+        { pendingEdit: { ...pending, status: 'APPROVED', resolvedAt: now, resolvedBy: driverUid, resolutionNote } },
         { merge: true }
       );
     } else {
@@ -2098,16 +3092,16 @@ export async function resolveTripEditRequest(
         },
         { merge: true }
       );
+      tx.set(ref.collection('revisions').doc(), {
+        at: now,
+        by: 'DRIVER',
+        actorUid: driverUid,
+        editId: pending.editId,
+        decision,
+        note: resolutionNote,
+        status: 'REJECTED',
+      });
     }
-    tx.set(ref.collection('revisions').doc(), {
-      at: now,
-      by: 'DRIVER',
-      actorUid: driverUid,
-      editId: pending.editId,
-      decision,
-      note: resolutionNote,
-      status: decision === 'APPROVE' ? 'APPLIED' : 'REJECTED',
-    });
     return {
       success: true,
       tripId,
@@ -2154,75 +3148,102 @@ export async function proposeTripFare(
   proposedFareZar: number
 ) {
   const ref = db.collection('trips').doc(tripId);
-  const snap = await ref.get();
-  if (!snap.exists) throw new Error('NOT_FOUND: Trip not found.');
-  const t = snap.data()!;
-  if (t.passengerUid !== passengerUid) {
-    throw new Error('PERMISSION_DENIED: Trip ownership mismatch.');
-  }
-  const product = resolveBookingProduct({
-    bookingType: t.bookingType,
-    rideProduct: t.rideProduct,
-    status: t.status,
-  });
-  const original =
-    typeof t.fareEstimate === 'number'
-      ? t.fareEstimate
-      : typeof t.pendingFareProposal?.originalFareZar === 'number'
-        ? t.pendingFareProposal.originalFareZar
-        : Number(t.fareEstimateCents || 0) / 100;
-  const decision = evaluateFareProposalPolicy({
-    product,
-    status: String(t.status || ''),
-    originalFareZar: original,
-    proposedFareZar: Number(proposedFareZar),
-    hasAcceptedDriver: !!t.driverUid,
-  });
-  if (!decision.allowed) {
-    const prefix =
-      decision.code === 'FARE_PROPOSAL_UNSUPPORTED' || decision.code === 'FARE_PROPOSAL_STATUS'
-        ? 'FAILED_PRECONDITION'
-        : 'INVALID_ARGUMENT';
-    throw new Error(`${prefix}: ${decision.message || 'Fare proposal rejected.'}`);
-  }
-  if (
-    t.pendingFareProposal?.status === 'PENDING' ||
-    t.pendingFareProposal?.status === 'APPLIED_TO_SEARCH_OFFER'
-  ) {
-    const expiresAt = Number(t.pendingFareProposal?.expiresAt || 0);
-    if (!expiresAt || expiresAt > Date.now()) {
-      throw new Error('FAILED_PRECONDITION: A fare proposal is already active for this search.');
+  const proposedCents = Math.round(Number(proposedFareZar) * 100);
+  const growthConfig = await getGrowthConfig();
+  // Read, validate and write in one transaction so a concurrent accept or offer change can never be
+  // overwritten, and commission/promo records are recomputed from the new amount atomically.
+  const { t, original, proposal, offerVersion } = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw new Error('NOT_FOUND: Trip not found.');
+    const t = snap.data()!;
+    if (t.passengerUid !== passengerUid) {
+      throw new Error('PERMISSION_DENIED: Trip ownership mismatch.');
     }
-  }
-  const now = Date.now();
-  const proposalId = crypto.randomBytes(8).toString('hex');
-  const proposal = {
-    proposalId,
-    status: 'APPLIED_TO_SEARCH_OFFER',
-    originalFareZar: original,
-    proposedFareZar: Number(proposedFareZar),
-    requestedAt: now,
-    requestedBy: passengerUid,
-    expiresAt: now + 5 * 60 * 1000,
-  };
-  await ref.set(
-    {
-      pendingFareProposal: proposal,
-      fareEstimate: Number(proposedFareZar),
-      fareEstimateCents: Math.round(Number(proposedFareZar) * 100),
-      fareProposalAppliedAt: now,
-      updatedAt: now,
-      lastFareProposal: proposal,
-    },
-    { merge: true }
-  );
-  await ref.collection('revisions').add({
-    at: now,
-    by: 'PASSENGER',
-    actorUid: passengerUid,
-    type: 'FARE_PROPOSAL',
-    proposal,
+    const product = resolveBookingProduct({
+      bookingType: t.bookingType,
+      rideProduct: t.rideProduct,
+      status: t.status,
+    });
+    const currentCents = Number(t.fareEstimateCents) || Math.round(Number(t.fareEstimate || 0) * 100);
+    const original = currentCents / 100;
+    // Minimum is anchored to the initial quote so repeated proposals cannot compound downwards.
+    const minFareZar = Math.max(20, Math.ceil(initialFareCentsOf(t) * 0.7) / 100);
+    const decision = evaluateFareProposalPolicy({
+      product,
+      status: String(t.status || ''),
+      originalFareZar: original,
+      proposedFareZar: proposedCents / 100,
+      minFareZar,
+      hasAcceptedDriver: !!t.driverUid,
+    });
+    if (!decision.allowed) {
+      const prefix =
+        decision.code === 'FARE_PROPOSAL_UNSUPPORTED' || decision.code === 'FARE_PROPOSAL_STATUS'
+          ? 'FAILED_PRECONDITION'
+          : 'INVALID_ARGUMENT';
+      throw new Error(`${prefix}: ${decision.message || 'Fare proposal rejected.'}`);
+    }
+    if (t.driverUid) {
+      throw new Error('FAILED_PRECONDITION: A driver already accepted this trip — the agreed fare is locked.');
+    }
+    if (
+      t.pendingFareProposal?.status === 'PENDING' ||
+      t.pendingFareProposal?.status === 'APPLIED_TO_SEARCH_OFFER'
+    ) {
+      const expiresAt = Number(t.pendingFareProposal?.expiresAt || 0);
+      if (!expiresAt || expiresAt > Date.now()) {
+        throw new Error('FAILED_PRECONDITION: A fare proposal is already active for this search.');
+      }
+    }
+    const deps = await readFareChangeDepsInTx(tx, tripId);
+    const now = Date.now();
+    const offerVersion = (typeof t.offerVersion === 'number' ? t.offerVersion : 1) + 1;
+    const proposalId = crypto.randomBytes(8).toString('hex');
+    const proposal = {
+      proposalId,
+      status: 'APPLIED_TO_SEARCH_OFFER',
+      originalFareZar: original,
+      proposedFareZar: proposedCents / 100,
+      originalFareCents: currentCents,
+      proposedFareCents: proposedCents,
+      offerVersion,
+      requestedAt: now,
+      requestedBy: passengerUid,
+      expiresAt: now + 5 * 60 * 1000,
+    };
+    const fareFields = applyAgreedFareChangeInTx(tx, deps, {
+      tripId,
+      trip: t,
+      newFareCents: proposedCents,
+      kind: 'OFFER_PROPOSAL',
+      actorUid: passengerUid,
+      reason: 'Passenger fare proposal while searching',
+      growthConfig,
+      offerVersion,
+      nowMs: now,
+      reference: { proposalId },
+    });
+    tx.set(
+      ref,
+      {
+        ...fareFields,
+        pendingFareProposal: proposal,
+        fareProposalAppliedAt: now,
+        updatedAt: now,
+        lastFareProposal: proposal,
+      },
+      { merge: true }
+    );
+    tx.set(ref.collection('revisions').doc(), {
+      at: now,
+      by: 'PASSENGER',
+      actorUid: passengerUid,
+      type: 'FARE_PROPOSAL',
+      proposal,
+    });
+    return { t, original, proposal, offerVersion };
   });
+  const proposalId = proposal.proposalId;
   try {
     const notified = Array.isArray(t.notifiedDriverUids) ? t.notifiedDriverUids : [];
     const { sendNotificationToUser } = await import('./notificationService');
@@ -2255,7 +3276,8 @@ export async function proposeTripFare(
     proposalId,
     status: 'APPLIED_TO_SEARCH_OFFER',
     originalFareZar: original,
-    proposedFareZar: Number(proposedFareZar),
+    proposedFareZar: proposal.proposedFareZar,
+    offerVersion,
     note: 'Proposal updates the searching offer quote. Accepted trips never change silently.',
   };
 }
@@ -2271,109 +3293,128 @@ export async function increaseTripFare(
   options?: { idempotencyKey?: string; clientOfferVersion?: number }
 ) {
   const ref = db.collection('trips').doc(tripId);
-  const snap = await ref.get();
-  if (!snap.exists) throw new Error('NOT_FOUND: Trip not found.');
-  const t = snap.data()!;
-  if (t.passengerUid !== passengerUid) {
-    throw new Error('PERMISSION_DENIED: Trip ownership mismatch.');
-  }
-  const product = resolveBookingProduct({
-    bookingType: t.bookingType,
-    rideProduct: t.rideProduct,
-    status: t.status,
-  });
-  const current =
-    typeof t.fareEstimate === 'number'
-      ? t.fareEstimate
-      : typeof t.lastFareIncrease?.increasedOfferZar === 'number'
-        ? t.lastFareIncrease.increasedOfferZar
-        : Number(t.fareEstimateCents || 0) / 100;
-  const offerVersion = typeof t.offerVersion === 'number' ? t.offerVersion : 1;
-  const originalBase =
-    typeof t.originalFareEstimate === 'number'
-      ? t.originalFareEstimate
-      : typeof t.lastFareIncrease?.originalFareZar === 'number'
-        ? t.lastFareIncrease.originalFareZar
-        : current;
-
   const idempotencyKey = String(options?.idempotencyKey || '').trim();
-  if (idempotencyKey && t.lastFareIncrease?.idempotencyKey === idempotencyKey) {
+  const increasedCents = Math.round(Number(increasedOfferZar) * 100);
+  const growthConfig = await getGrowthConfig();
+
+  const outcome = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw new Error('NOT_FOUND: Trip not found.');
+    const t = snap.data()!;
+    if (t.passengerUid !== passengerUid) {
+      throw new Error('PERMISSION_DENIED: Trip ownership mismatch.');
+    }
+    const product = resolveBookingProduct({
+      bookingType: t.bookingType,
+      rideProduct: t.rideProduct,
+      status: t.status,
+    });
+    const currentCents = Number(t.fareEstimateCents) || Math.round(Number(t.fareEstimate || 0) * 100);
+    const current = currentCents / 100;
+    const offerVersion = typeof t.offerVersion === 'number' ? t.offerVersion : 1;
+    const originalBase = initialFareCentsOf(t) / 100;
+
+    if (idempotencyKey && t.lastFareIncrease?.idempotencyKey === idempotencyKey) {
+      return { replay: true as const, t, current, offerVersion, originalBase };
+    }
+
+    const decision = evaluateFareIncreasePolicy({
+      product,
+      status: String(t.status || ''),
+      currentOfferZar: current,
+      increasedOfferZar: increasedCents / 100,
+      hasAcceptedDriver: !!t.driverUid,
+      offerVersion,
+      clientOfferVersion: options?.clientOfferVersion,
+    });
+    if (!decision.allowed) {
+      const prefix =
+        decision.code === 'FARE_INCREASE_UNSUPPORTED' ||
+        decision.code === 'FARE_INCREASE_PRODUCT' ||
+        decision.code === 'FARE_INCREASE_STATUS' ||
+        decision.code === 'FARE_INCREASE_STALE_VERSION'
+          ? 'FAILED_PRECONDITION'
+          : 'INVALID_ARGUMENT';
+      throw new Error(`${prefix}: ${decision.message || 'Fare increase rejected.'}`);
+    }
+    if (t.driverUid) {
+      throw new Error('FAILED_PRECONDITION: A driver already accepted this trip — the agreed fare is locked.');
+    }
+
+    const deps = await readFareChangeDepsInTx(tx, tripId);
+    const now = Date.now();
+    const increaseId = crypto.randomBytes(8).toString('hex');
+    const nextVersion = offerVersion + 1;
+    const record = {
+      increaseId,
+      status: 'APPLIED_TO_SEARCH_OFFER',
+      originalFareZar: originalBase,
+      previousOfferZar: current,
+      increasedOfferZar: increasedCents / 100,
+      amountIncreasedZar: (increasedCents - currentCents) / 100,
+      previousOfferCents: currentCents,
+      increasedOfferCents: increasedCents,
+      requestedAt: now,
+      requestedBy: passengerUid,
+      offerVersion: nextVersion,
+      idempotencyKey: idempotencyKey || null,
+    };
+    const history = Array.isArray(t.fareIncreaseHistory) ? [...t.fareIncreaseHistory] : [];
+    history.push(record);
+    const fareFields = applyAgreedFareChangeInTx(tx, deps, {
+      tripId,
+      trip: t,
+      newFareCents: increasedCents,
+      kind: 'OFFER_INCREASE',
+      actorUid: passengerUid,
+      reason: 'Passenger increased offer while searching',
+      growthConfig,
+      offerVersion: nextVersion,
+      nowMs: now,
+      reference: { increaseId, idempotencyKey: idempotencyKey || null },
+    });
+    tx.set(
+      ref,
+      {
+        ...fareFields,
+        originalFareEstimate: originalBase,
+        lastFareIncrease: record,
+        fareIncreaseHistory: history.slice(-20),
+        fareIncreaseAppliedAt: now,
+        updatedAt: now,
+      },
+      { merge: true }
+    );
+    tx.set(ref.collection('revisions').doc(), {
+      at: now,
+      by: 'PASSENGER',
+      actorUid: passengerUid,
+      type: 'FARE_INCREASE',
+      record,
+    });
+    return { replay: false as const, t, current, offerVersion, originalBase, record };
+  });
+
+  const { t, current, originalBase } = outcome;
+  if (outcome.replay) {
+    const last = t.lastFareIncrease;
     return {
       success: true,
       tripId,
-      increaseId: t.lastFareIncrease.increaseId,
+      increaseId: last.increaseId,
       status: 'APPLIED_TO_SEARCH_OFFER',
       originalFareZar: originalBase,
-      previousOfferZar: t.lastFareIncrease.previousOfferZar ?? current,
-      increasedOfferZar: t.lastFareIncrease.increasedOfferZar ?? current,
-      amountIncreasedZar: t.lastFareIncrease.amountIncreasedZar ?? 0,
-      offerVersion: t.lastFareIncrease.offerVersion ?? offerVersion,
-      suggestions: suggestFareIncreaseSteps(t.lastFareIncrease.increasedOfferZar ?? current),
+      previousOfferZar: last.previousOfferZar ?? current,
+      increasedOfferZar: last.increasedOfferZar ?? current,
+      amountIncreasedZar: last.amountIncreasedZar ?? 0,
+      offerVersion: last.offerVersion ?? outcome.offerVersion,
+      suggestions: suggestFareIncreaseSteps(last.increasedOfferZar ?? current),
       idempotentReplay: true,
       note: 'Duplicate increase request replayed safely. Accepted trips never change silently.',
     };
   }
-
-  const decision = evaluateFareIncreasePolicy({
-    product,
-    status: String(t.status || ''),
-    currentOfferZar: current,
-    increasedOfferZar: Number(increasedOfferZar),
-    hasAcceptedDriver: !!t.driverUid,
-    offerVersion,
-    clientOfferVersion: options?.clientOfferVersion,
-  });
-  if (!decision.allowed) {
-    const prefix =
-      decision.code === 'FARE_INCREASE_UNSUPPORTED' ||
-      decision.code === 'FARE_INCREASE_PRODUCT' ||
-      decision.code === 'FARE_INCREASE_STATUS' ||
-      decision.code === 'FARE_INCREASE_STALE_VERSION'
-        ? 'FAILED_PRECONDITION'
-        : 'INVALID_ARGUMENT';
-    throw new Error(`${prefix}: ${decision.message || 'Fare increase rejected.'}`);
-  }
-
-  const now = Date.now();
-  const increaseId = crypto.randomBytes(8).toString('hex');
-  const nextVersion = offerVersion + 1;
-  const increased = Number(increasedOfferZar);
-  const amountIncreased = Math.round((increased - current) * 100) / 100;
-  const record = {
-    increaseId,
-    status: 'APPLIED_TO_SEARCH_OFFER',
-    originalFareZar: originalBase,
-    previousOfferZar: current,
-    increasedOfferZar: increased,
-    amountIncreasedZar: amountIncreased,
-    requestedAt: now,
-    requestedBy: passengerUid,
-    offerVersion: nextVersion,
-    idempotencyKey: idempotencyKey || null,
-  };
-  const history = Array.isArray(t.fareIncreaseHistory) ? [...t.fareIncreaseHistory] : [];
-  history.push(record);
-
-  await ref.set(
-    {
-      fareEstimate: increased,
-      fareEstimateCents: Math.round(increased * 100),
-      originalFareEstimate: originalBase,
-      offerVersion: nextVersion,
-      lastFareIncrease: record,
-      fareIncreaseHistory: history.slice(-20),
-      fareIncreaseAppliedAt: now,
-      updatedAt: now,
-    },
-    { merge: true }
-  );
-  await ref.collection('revisions').add({
-    at: now,
-    by: 'PASSENGER',
-    actorUid: passengerUid,
-    type: 'FARE_INCREASE',
-    record,
-  });
+  const { increaseId, offerVersion: nextVersion, increasedOfferZar: increased, amountIncreasedZar: amountIncreased } =
+    outcome.record;
 
   try {
     const notified = Array.isArray(t.notifiedDriverUids) ? t.notifiedDriverUids : [];
@@ -2646,9 +3687,12 @@ export async function getTripReceipt(tripId: string, requesterUid: string) {
     ? 'UNPAID'
     : paymentStatus.includes('SANDBOX') ||
         paymentStatus === 'PAYSTACK_TEST_SUCCESS' ||
-        data.paymentSandbox === true
+        data.paymentSandbox === true ||
+        // Elite Pay tokens are bought with Paystack test cards until live charging is authorised.
+        (paymentMethod === 'TOKENS' && !LIVE_CHARGING_ENABLED)
       ? 'SANDBOX_PAID'
       : 'PAID';
+  const payment = await receiptPaymentDetails(tripId, data, receipt, finalFareCents, isPassenger);
 
   return {
     tripId,
@@ -2685,6 +3729,7 @@ export async function getTripReceipt(tripId: string, requesterUid: string) {
       : 'Payment not confirmed — this is not a paid receipt.',
     driver: driverInfo,
     receipt,
+    payment,
     shareText: buildReceiptShareText({
       tripId,
       pickup: data.pickupLocation?.address,
@@ -2693,11 +3738,101 @@ export async function getTripReceipt(tripId: string, requesterUid: string) {
       waitingChargesCents,
       tipCents,
       totalCents,
-      paymentMethod: data.paymentMethod ?? 'CASH',
+      paymentMethod: payment.methodLabel,
       paymentStatus: data.paymentStatus ?? 'UNPAID',
       completedAt: data.completedAt,
       receiptKind,
+      discountCents: payment.discountCents,
+      tokensUsed: payment.elitePay?.tokensUsed ?? null,
     }),
+  };
+}
+
+const intOrNull = (v: unknown): number | null => (typeof v === 'number' && Number.isInteger(v) ? v : null);
+
+/**
+ * Receipt payment block, read only from authoritative records: the trip financial snapshot, the
+ * Elite Pay ledger and the verified Paystack record. Token and wallet detail is for the passenger;
+ * the driver sees ZAR only.
+ */
+async function receiptPaymentDetails(
+  tripId: string,
+  data: Record<string, any>,
+  receipt: Record<string, any>,
+  finalFareCents: number,
+  forPassenger: boolean
+) {
+  const rail = paymentRailOf(data);
+  const confirmation = paymentConfirmationOf(data);
+  const originalFareCents = intOrNull(receipt.originalFareCents) ?? intOrNull(receipt.baseFareCents) ?? finalFareCents;
+  const discountCents = intOrNull(receipt.promoDiscountCents) ?? 0;
+  const finalPayableCents =
+    intOrNull(receipt.passengerPayableCents) ?? intOrNull(data.passengerPayableCents) ?? finalFareCents;
+
+  let transactionReference: string | null = null;
+  let elitePay: Record<string, any> | null = null;
+  let cash: Record<string, any> | null = null;
+  let provider: Record<string, any> | null = null;
+
+  if (rail === 'ELITE_PAY') {
+    const capturedCents = intOrNull(data.elitePayCapturedCents) ?? 0;
+    const rows = (await db.collection('elitePayLedger').where('tripId', '==', tripId).get()).docs;
+    const capture = rows.find((d) => d.id === `CAPTURE_${tripId}`);
+    transactionReference = capture ? capture.id : null;
+    const refundedCents = rows
+      .filter((d) => d.data().type === 'TOKEN_REFUND')
+      .reduce((sum, d) => sum + (intOrNull(d.data().balanceDeltaCents) ?? 0), 0);
+    if (forPassenger) {
+      const wallet = await getEliteWallet(String(data.passengerUid)).catch(() => null);
+      elitePay = {
+        tokensUsed: (capturedCents / TOKEN_VALUE_CENTS).toFixed(2),
+        tokenValueCents: TOKEN_VALUE_CENTS,
+        conversionNote: `1 token = R${(TOKEN_VALUE_CENTS / 100).toFixed(2)}`,
+        capturedCents,
+        shortfallCents: intOrNull(data.elitePayShortfallCents) ?? 0,
+        refundedCents,
+        refundedTokens: (refundedCents / TOKEN_VALUE_CENTS).toFixed(2),
+        walletAvailableCents: wallet ? wallet.availableCents : null,
+        walletAvailableTokens: wallet ? wallet.availableTokensDisplay : null,
+        walletBalanceNote: 'Current Elite Pay balance at the time this receipt was opened.',
+      };
+    } else {
+      elitePay = { capturedCents, shortfallCents: intOrNull(data.elitePayShortfallCents) ?? 0, refundedCents };
+    }
+  } else if (rail === 'CASH') {
+    cash = {
+      amountToCollectCents: finalPayableCents,
+      collectionStatus: confirmation.state === 'CASH_COLLECTED' ? 'COLLECTED' : 'DUE',
+    };
+  } else {
+    const reference = typeof data.paymentReference === 'string' ? data.paymentReference.trim() : '';
+    transactionReference = reference || null;
+    if (reference) {
+      const tx = await db.collection('paystack_transactions').doc(reference).get();
+      const t = tx.exists ? tx.data()! : null;
+      provider = {
+        providerReference: reference,
+        providerStatus: t?.status ?? 'UNKNOWN',
+        verifiedAmountCents: t?.status === 'SUCCESS' ? intOrNull(t.amountCents) : null,
+        mode: t?.mode ?? null,
+      };
+    } else {
+      provider = { providerReference: null, providerStatus: 'NOT_STARTED', verifiedAmountCents: null, mode: null };
+    }
+  }
+
+  return {
+    rail,
+    methodLabel: paymentRailLabel(rail),
+    confirmation,
+    currency: 'ZAR',
+    originalFareCents,
+    discountCents,
+    finalPayableCents,
+    transactionReference,
+    elitePay,
+    cash,
+    provider,
   };
 }
 
@@ -2713,6 +3848,8 @@ function buildReceiptShareText(p: {
   paymentStatus: string;
   completedAt?: number;
   receiptKind?: string;
+  discountCents?: number;
+  tokensUsed?: string | null;
 }): string {
   const zar = (c: number) => `R${(c / 100).toFixed(2)}`;
   const when =
@@ -2732,8 +3869,10 @@ function buildReceiptShareText(p: {
     `Base fare: ${zar(p.baseFareCents)}`,
     p.waitingChargesCents > 0 ? `Waiting: ${zar(p.waitingChargesCents)}` : null,
     p.tipCents > 0 ? `Tip: ${zar(p.tipCents)}` : null,
+    p.discountCents && p.discountCents > 0 ? `Discount: -${zar(p.discountCents)}` : null,
     `Total: ${zar(p.totalCents)}`,
     `Payment: ${p.paymentMethod} (${p.paymentStatus})`,
+    p.tokensUsed ? `Tokens used: ${p.tokensUsed} (1 token = R2.50)` : null,
     kindNote,
   ]
     .filter(Boolean)
@@ -2747,6 +3886,7 @@ export function mapApiError(error: any, res: import('express').Response): void {
       error: msg.replace(/^[A-Z_]+: /, ''),
       code: error.code,
       ...(Array.isArray(error.reasons) ? { reasons: error.reasons } : {}),
+      ...(error.details && typeof error.details === 'object' ? error.details : {}),
     });
   } else if (msg.startsWith('NOT_FOUND')) {
     res.status(404).json({ error: msg.replace('NOT_FOUND: ', '') });
@@ -2755,7 +3895,9 @@ export function mapApiError(error: any, res: import('express').Response): void {
   } else if (msg.startsWith('FAILED_PRECONDITION') || msg.startsWith('INVALID_ARGUMENT')) {
     res.status(400).json({ error: msg.replace(/^[A-Z_]+: /, '') });
   } else {
-    res.status(500).json({ error: msg || 'Trip operation failed.' });
+    // Unexpected failures can carry internal detail (Firestore, stack text); log it, never show it.
+    console.error('[trip] Unexpected trip operation failure:', msg || error);
+    res.status(500).json({ error: 'Something went wrong with this trip. Please try again.' });
   }
 }
 

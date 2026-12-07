@@ -10,6 +10,7 @@ import {
   recordOwnIdentity,
   revealIdentity,
 } from '../services/identityService';
+import { welcomeAfterIdentity } from '../services/welcomeEmailService';
 
 export const IDENTITY_VIEW_ROLES = ['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER'];
 
@@ -31,6 +32,7 @@ export const identityRouter = Router();
 identityRouter.post('/', authenticate, sensitiveOperationLimiter, handle(async (req, res) => {
   const result = await recordOwnIdentity(req.uid!, req.body ?? {});
   res.status(result.replayed ? 200 : 201).json(result);
+  if (!result.replayed) void welcomeAfterIdentity(req.uid!, req.body?.purpose);
 }));
 
 identityRouter.get('/me', authenticate, handle(async (req, res) => {

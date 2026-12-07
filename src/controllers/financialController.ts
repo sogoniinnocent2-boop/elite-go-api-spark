@@ -16,7 +16,7 @@ import {
   listWithdrawalsForAdmin,
   payoutProviderReadiness,
 } from '../services/cashOutService';
-import { getDriverStatements, resendStatementEmail } from '../services/statementService';
+import { generateStatement, getAnnualPeriod, getDailyPeriod, getDriverStatements, getMonthlyPeriod, getWeeklyPeriod, resendStatementEmail, type StatementType } from '../services/statementService';
 import {
   buildReconciliationReport,
   retryPendingFinancialEvents,
@@ -167,18 +167,29 @@ export async function confirmSettlement(req: Request, res: Response): Promise<vo
       providerReference,
       providerEventId,
     });
+    try {
+      const { notifyDriverSettlementConfirmed } = await import('../services/elitePay/elitePayNotifications');
+      await notifyDriverSettlementConfirmed(String(driverUid), String(tripId), Number(netReleaseCents));
+    } catch {
+      /* settlement stands even if the notification fails */
+    }
     res.json({ settlement: event });
   } catch (err: any) {
     res.status(400).json({ error: err.message });
   }
 }
 
+const VALID_STATEMENT_TYPES: readonly StatementType[] = ['DAILY', 'WEEKLY', 'MONTHLY', 'ANNUAL', 'CUSTOM'];
+
 // ── GET /api/v1/financial/statements ──────────────────────────────────────────
 export async function getStatements(req: Request, res: Response): Promise<void> {
   const driverUid = (req as any).user?.uid;
   if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
 
-  const type = req.query.type as 'WEEKLY' | 'MONTHLY' | undefined;
+  const rawType = typeof req.query.type === 'string' ? req.query.type.toUpperCase() : undefined;
+  const type = rawType && (VALID_STATEMENT_TYPES as readonly string[]).includes(rawType)
+    ? (rawType as StatementType)
+    : undefined;
   try {
     const statements = await getDriverStatements(driverUid, type);
     // Strip pdfBase64 from list response (bandwidth)
@@ -186,6 +197,49 @@ export async function getStatements(req: Request, res: Response): Promise<void> 
     res.json({ statements: stripped });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
+  }
+}
+
+// ── POST /api/v1/financial/statements/generate ────────────────────────────────
+export async function generateOnDemandStatement(req: Request, res: Response): Promise<void> {
+  const driverUid = (req as any).user?.uid;
+  if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawType = String(body.type ?? 'DAILY').trim().toUpperCase();
+    if (!(VALID_STATEMENT_TYPES as readonly string[]).includes(rawType)) {
+      res.status(400).json({ error: 'type must be DAILY, WEEKLY, MONTHLY, ANNUAL, or CUSTOM.' });
+      return;
+    }
+    const type = rawType as StatementType;
+    const now = Date.now();
+    let start: number;
+    let end: number;
+    if (type === 'CUSTOM') {
+      start = Number(body.periodStart);
+      end = Number(body.periodEnd);
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start || end - start > 366 * 86_400_000) {
+        res.status(400).json({ error: 'Provide a valid periodStart and periodEnd (up to 366 days).' });
+        return;
+      }
+    } else if (type === 'DAILY') {
+      ({ start, end } = getDailyPeriod(now));
+    } else if (type === 'WEEKLY') {
+      ({ start, end } = getWeeklyPeriod(now));
+    } else if (type === 'MONTHLY') {
+      ({ start, end } = getMonthlyPeriod(now));
+    } else {
+      ({ start, end } = getAnnualPeriod(now));
+    }
+    const userSnap = await db.collection('users').doc(driverUid).get();
+    const user = userSnap.data() ?? {};
+    const driverName = String(user.fullName || user.displayName || 'Elite Driver');
+    const driverEmail = typeof user.email === 'string' && user.email.includes('@') && body.sendEmail === true ? user.email : null;
+    const stmt = await generateStatement(driverUid, type, start, end, driverName, driverEmail);
+    const { pdfBase64: _pdf, ...rest } = stmt as any;
+    res.status(201).json({ statement: rest });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message ?? 'Unable to generate statement.' });
   }
 }
 
@@ -323,6 +377,15 @@ export async function reviewAdminWithdrawal(req: Request, res: Response): Promis
   if (!decision) { res.status(400).json({ error: 'decision must be APPROVE or REJECT' }); return; }
   try {
     const result = await reviewWithdrawal(String(req.params.id), adminUid, decision, req.body?.note);
+    const driverUid = (result as { driverUid?: string }).driverUid;
+    if (driverUid) {
+      try {
+        const { notifyDriverPayoutReviewed } = await import('../services/elitePay/elitePayNotifications');
+        await notifyDriverPayoutReviewed(driverUid, String(req.params.id), decision);
+      } catch {
+        /* review stands even if the notification fails */
+      }
+    }
     res.json({
       ...result,
       paid: false,

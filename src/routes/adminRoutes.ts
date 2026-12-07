@@ -1,4 +1,5 @@
 import { db } from '../config/firebase';
+import { tripDisplayReference } from '../services/tripReference';
 import { Router, Request, Response, NextFunction } from 'express';
 import {
   approveDriverApplication,
@@ -13,7 +14,8 @@ import {
   setStaffPermissions,
   updateSupportCaseStatus,
   sendBroadcastNotification,
-  cleanupAccounts
+  cleanupAccounts,
+  getAdminSession
 } from '../controllers/adminController';
 import {
   listPassengerSupportCases,
@@ -83,6 +85,7 @@ function validateBody(schema: any) {
   };
 }
 
+router.get('/session', authenticate, getAdminSession);
 router.post('/cleanup-accounts', authenticate, requireRole(['SUPER_ADMIN']), cleanupAccounts);
 router.post('/drivers/:driverUid/approve', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']), approveDriverApplication);
 router.post('/drivers/:driverUid/reject', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']), validateBody(rejectDriverSchema), rejectDriverApplication);
@@ -292,5 +295,88 @@ router.post('/elite-shield/risk-scan', ...shieldFounderScan, shieldRiskScanHandl
 router.get('/elite-shield/documents', ...shieldAuth, shieldDocumentsHandler);
 router.get('/elite-shield/appeals', ...shieldAuth, shieldAppealsHandler);
 router.get('/elite-shield/trust/:uid', ...shieldAuth, shieldTrustPassportHandler);
+
+const arrivalReviewRoles = ['SUPER_ADMIN', 'FOUNDER', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER'] as const;
+
+router.get(
+  '/arrival-reviews',
+  authenticate,
+  requireRole([...arrivalReviewRoles]),
+  async (req: Request, res: Response): Promise<void> => {
+    try {
+      const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim().toUpperCase() : '';
+      const snap = await db.collection('tripArrivalReviews').orderBy('createdAt', 'desc').limit(60).get();
+      const filtered = snap.docs.filter((doc) => {
+        if (!statusFilter) return true;
+        return String(doc.data()?.status || '').toUpperCase() === statusFilter;
+      });
+      const reviews = await Promise.all(
+        filtered.map(async (doc) => {
+          const d = doc.data() || {};
+          const tripSnap = await db.collection('trips').doc(doc.id).get().catch(() => null);
+          const tripData = tripSnap?.data() || {};
+          return {
+            tripId: doc.id,
+            bookingReference: tripDisplayReference(tripData.bookingReference, doc.id),
+            tripStatus: tripData.status || null,
+            ...d,
+          };
+        })
+      );
+      res.json({ reviews });
+    } catch (err) {
+      console.error('[AdminArrivalReviews] list error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Failed to load arrival reviews.' });
+    }
+  }
+);
+
+router.post(
+  '/arrival-reviews/:tripId/resolve',
+  authenticate,
+  requireRole([...arrivalReviewRoles]),
+  async (req: Request, res: Response): Promise<void> => {
+    try {
+      const tripId = String(req.params.tripId || '').trim();
+      if (!tripId) {
+        res.status(400).json({ error: 'tripId is required.' });
+        return;
+      }
+      const ref = db.collection('tripArrivalReviews').doc(tripId);
+      const snap = await ref.get();
+      if (!snap.exists) {
+        res.status(404).json({ error: 'Arrival review not found.' });
+        return;
+      }
+      const adminUid = (req as Request & { uid?: string }).uid || 'unknown';
+      const resolution = String(req.body?.resolution || 'REVIEWED').toUpperCase();
+      const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 500) : '';
+      const now = Date.now();
+      await ref.set(
+        {
+          status: 'RESOLVED',
+          resolution,
+          resolutionNote: note || null,
+          resolvedBy: adminUid,
+          resolvedAt: now,
+          updatedAt: now,
+        },
+        { merge: true }
+      );
+      await db.collection('admin_audit_logs').add({
+        action: 'ARRIVAL_REVIEW_RESOLVED',
+        tripId,
+        adminUid,
+        resolution,
+        note: note || null,
+        createdAt: now,
+      });
+      res.json({ ok: true, tripId, status: 'RESOLVED', resolution, resolvedAt: now });
+    } catch (err) {
+      console.error('[AdminArrivalReviews] resolve error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Failed to resolve arrival review.' });
+    }
+  }
+);
 
 export default router;

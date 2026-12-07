@@ -5,6 +5,7 @@
 import { db } from '../config/firebase';
 import { deriveLifecycleStage } from './tripLifecycleView';
 import { resolveBookingProduct } from './bookingProductPolicy';
+import { tripDisplayReference } from './tripReference';
 
 export type BookingLifecycleRow = {
   tripId: string;
@@ -64,7 +65,7 @@ function toRow(id: string, t: FirebaseFirestore.DocumentData): BookingLifecycleR
         : null;
   return {
     tripId: id,
-    bookingReference: typeof t.bookingReference === 'string' ? t.bookingReference : null,
+    bookingReference: tripDisplayReference(t.bookingReference, id),
     bookingProduct,
     bookingType: t.bookingType ?? null,
     rideProduct: t.rideProduct ?? null,

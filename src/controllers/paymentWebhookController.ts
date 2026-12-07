@@ -11,6 +11,7 @@ import {
 import { LIVE_CHARGING_ENABLED } from '../platform/liveGates';
 import { verifyPaystackSignature, resolvePaystackMode } from '../platform/paystackProvider';
 import { applyPaystackVerification } from '../services/paystackTransactions';
+import { creditEliteTopUpForReference } from '../services/elitePay/elitePayService';
 
 function rawBody(req: Request): Buffer {
   if (Buffer.isBuffer(req.body)) return req.body;
@@ -138,9 +139,31 @@ export async function handlePaystackPaymentWebhook(req: Request, res: Response):
     source: 'WEBHOOK',
     eventId,
     mode: effectiveMode,
+    currency: data.currency ? String(data.currency) : null,
   });
 
+  // Elite Pay top-up: credit the wallet from the verified record. Idempotent, so every delivery is safe
+  // to repeat. A credit failure returns 500 so Paystack retries the event.
+  let eliteTopUp: Record<string, unknown> = { credited: false };
+  try {
+    eliteTopUp = await creditEliteTopUpForReference(reference);
+  } catch (err) {
+    console.error('[ElitePay] top-up credit failed; Paystack will retry', reference, err);
+    res.status(500).json({ accepted: false, provider: 'PAYSTACK', reference, reason: 'TOPUP_CREDIT_RETRY' });
+    return;
+  }
+  // Decided from the stored record, not the event name: a "charge.success" with the wrong amount is FAILED.
+  if (!eliteTopUp.credited) {
+    try {
+      const { notifyEliteTopUpFailedIfApplicable } = await import('../services/elitePay/elitePayNotifications');
+      await notifyEliteTopUpFailedIfApplicable(reference);
+    } catch {
+      /* a notification never fails the webhook */
+    }
+  }
+
   res.status(200).json({
+    eliteTopUp,
     accepted: true,
     provider: 'PAYSTACK',
     event,

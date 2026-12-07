@@ -28,7 +28,7 @@ export const DEFAULT_WORK_REST_POLICY: WorkRestPolicy = {
   sessionCapHours: 12,
   warningBeforeMinutes: 60,
   mandatoryRestEnabled: false,
-  proposedRestHoursAfterCap: 6,
+  proposedRestHoursAfterCap: 4,
   legalReviewNote:
     'Proposed rest duration is a platform draft only. Legal review of driver classification, vehicle type and applicable SA labour/road rules is required before enabling mandatoryRestEnabled.',
   updatedAt: 0,
@@ -78,6 +78,23 @@ export interface WorkSessionSummary {
   policy: WorkRestPolicy;
 }
 
+/**
+ * Online heartbeats arrive every ~20 s. A longer silence means the app was killed or lost
+ * connectivity while `isOnline` stayed true, so that span must not count as worked time.
+ */
+export const ONLINE_ACCRUAL_MAX_GAP_MS = 5 * 60 * 1000;
+
+export function onlineAccrualMs(lastEventAt: number, now: number): number {
+  if (!(lastEventAt > 0)) return 0;
+  return Math.min(Math.max(0, now - lastEventAt), ONLINE_ACCRUAL_MAX_GAP_MS);
+}
+
+/** No heartbeat or event for at least the policy rest period counts as rest: the next session starts fresh. */
+export function sessionResetByInactivity(lastEventAt: number, now: number, restHours: number): boolean {
+  if (!(lastEventAt > 0) || !(restHours > 0)) return false;
+  return now - lastEventAt >= restHours * 3600 * 1000;
+}
+
 function emptySession(): Omit<WorkSessionSummary, 'warnings' | 'canReceiveNewOffers' | 'blockingReason' | 'policy'> {
   return {
     onlineMs: 0,
@@ -93,28 +110,30 @@ function emptySession(): Omit<WorkSessionSummary, 'warnings' | 'canReceiveNewOff
 export async function getWorkSessionSummary(driverUid: string): Promise<WorkSessionSummary> {
   const policy = await getWorkRestPolicy();
   const snap = await db.collection('users').doc(driverUid).get();
-  const stored = (snap.data()?.workSession ?? emptySession()) as ReturnType<typeof emptySession>;
+  const raw = (snap.data()?.workSession ?? emptySession()) as ReturnType<typeof emptySession>;
   const now = Date.now();
+  const rested = sessionResetByInactivity(raw.lastEventAt, now, policy.proposedRestHoursAfterCap);
+  const stored = rested
+    ? { ...raw, onlineMs: 0, drivingMs: 0, tripMs: 0, sessionStartedAt: null }
+    : raw;
   let onlineMs = stored.onlineMs ?? 0;
   // Accrue online time if currently online since lastEventAt
-  if (snap.data()?.isOnline === true && stored.lastEventAt > 0) {
-    onlineMs += Math.max(0, now - stored.lastEventAt);
+  if (!rested && snap.data()?.isOnline === true) {
+    onlineMs += onlineAccrualMs(stored.lastEventAt, now);
   }
   const capMs = policy.sessionCapHours * 3600 * 1000;
   const warnMs = Math.max(0, capMs - policy.warningBeforeMinutes * 60 * 1000);
   const warnings: string[] = [];
   if (onlineMs >= warnMs && onlineMs < capMs) {
     warnings.push(
-      `Approaching platform session guidance (${policy.sessionCapHours}h). Consider planning a rest break.`
+      `You're close to ${policy.sessionCapHours} hours online. Plan a rest break soon.`
     );
   }
   if (onlineMs >= capMs) {
     warnings.push(
-      `Platform session guidance of ${policy.sessionCapHours}h reached. ${
-        policy.mandatoryRestEnabled
-          ? 'New offers are paused until rest is recorded.'
-          : 'Mandatory pause is not active — legal review pending. Consider resting.'
-      }`
+      policy.mandatoryRestEnabled
+        ? `You've been online for ${policy.sessionCapHours} hours. New trip offers are paused until you've rested for ${policy.proposedRestHoursAfterCap} hours.`
+        : `You've been online for ${policy.sessionCapHours} hours. Please take a rest of about ${policy.proposedRestHoursAfterCap} hours before driving on.`
     );
   }
   const mustBlock = policy.mandatoryRestEnabled && onlineMs >= capMs;
@@ -124,7 +143,7 @@ export async function getWorkSessionSummary(driverUid: string): Promise<WorkSess
     warnings,
     canReceiveNewOffers: !mustBlock,
     blockingReason: mustBlock
-      ? 'Mandatory work/rest policy active: session cap reached. Complete rest before new offers.'
+      ? `You've reached ${policy.sessionCapHours} hours online. Rest for ${policy.proposedRestHoursAfterCap} hours before taking new trips.`
       : null,
     policy,
   };
@@ -147,15 +166,24 @@ export async function recordWorkSessionEvent(
   let restMs = prev.restMs ?? 0;
   let drivingMs = prev.drivingMs ?? 0;
   let tripMs = prev.tripMs ?? 0;
-  if (prev.lastEventAt > 0) {
+  let sessionStartedAt = prev.sessionStartedAt;
+  const policy = await getWorkRestPolicy();
+  if (sessionResetByInactivity(prev.lastEventAt, now, policy.proposedRestHoursAfterCap)) {
+    onlineMs = 0;
+    drivingMs = 0;
+    tripMs = 0;
+    sessionStartedAt = null;
+    if (prev.onRest) restMs += Math.max(0, now - prev.lastEventAt);
+  } else if (prev.lastEventAt > 0) {
     const delta = Math.max(0, now - prev.lastEventAt);
-    if (snap.data()?.isOnline === true && !prev.onBreak && !prev.onRest) onlineMs += delta;
+    if (snap.data()?.isOnline === true && !prev.onBreak && !prev.onRest) {
+      onlineMs += onlineAccrualMs(prev.lastEventAt, now);
+    }
     if (prev.onBreak) breakMs += delta;
     if (prev.onRest) restMs += delta;
   }
   let onBreak = !!prev.onBreak;
   let onRest = !!prev.onRest;
-  let sessionStartedAt = prev.sessionStartedAt;
   if (eventType === 'ONLINE') {
     sessionStartedAt = sessionStartedAt ?? now;
     onBreak = false;

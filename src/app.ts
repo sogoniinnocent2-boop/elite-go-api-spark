@@ -16,6 +16,10 @@ import driverExpansionRoutes from './routes/driverExpansionRoutes';
 import passengerPortalRoutes from './routes/passengerPortalRoutes';
 import taxiRoutes from './routes/taxiRoutes';
 import mapsRoutes from './routes/mapsRoutes';
+import elitePlayRoutes from './routes/elitePlayRoutes';
+import driverAlertsRoutes from './routes/driverAlertsRoutes';
+import adminPlatformRoutes from './routes/adminPlatformRoutes';
+import growthRoutes from './routes/growthRoutes';
 import { identityRouter, adminIdentityRouter } from './routes/identityRoutes';
 import { publicResolverLimiter } from './middleware/rateLimiter';
 import { trackEliteCourier } from './controllers/eliteSendController';
@@ -29,6 +33,8 @@ import {
   initializePaystackPayment,
   verifyPaystackPayment,
   listPaymentMethods,
+  listSavedCards,
+  validateCardPayment,
 } from './controllers/paystackController';
 import { authenticate } from './middleware/auth';
 import { buildHealthPayload } from './platform/healthSnapshot';
@@ -93,6 +99,12 @@ app.get('/api/v1/payments/paystack/status', authenticate, getPaystackStatus);
 app.get('/api/v1/payments/methods', authenticate, (req, res, next) => {
   void listPaymentMethods(req as any, res).catch(next);
 });
+app.get('/api/v1/payments/cards', authenticate, (req, res, next) => {
+  void listSavedCards(req as any, res).catch(next);
+});
+app.post('/api/v1/payments/cards/validate', authenticate, (req, res, next) => {
+  void validateCardPayment(req as any, res).catch(next);
+});
 app.post('/api/v1/payments/paystack/initialize', authenticate, (req, res, next) => {
   void initializePaystackPayment(req as any, res).catch(next);
 });
@@ -106,6 +118,10 @@ app.use('/api/v1/driver', driverExcellenceRoutes);
 app.use('/api/v1/driver', driverExpansionRoutes);
 app.use('/api/v1/taxi', taxiRoutes);
 app.use('/api/v1/maps', mapsRoutes);
+app.use('/api/v1/driver', driverAlertsRoutes);
+app.use('/api/v1/play', elitePlayRoutes);
+app.use('/api/v1/admin/platform', adminPlatformRoutes);
+app.use('/api/v1/growth', growthRoutes);
 app.get('/api/v1/elite-courier/track/:token', publicResolverLimiter, trackEliteCourier);
 
 // 404 handler

@@ -90,7 +90,7 @@ async function fetchText(url: string): Promise<{ status: number; body: string }>
       'User-Agent': mapsUserAgent(),
       Accept: 'application/json'
     },
-    signal: AbortSignal.timeout(10_000)
+    signal: AbortSignal.timeout(12_000)
   });
   const body = await res.text();
   return { status: res.status, body };
@@ -317,10 +317,22 @@ export async function routeDriving(
     `?overview=full&geometries=geojson&steps=true&alternatives=${alternatives}`;
 
   try {
-    const { status, body } = await fetchText(url);
-    if (status !== 200) {
+    let upstream: { status: number; body: string } | null = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        upstream = await fetchText(url);
+        if (upstream.status === 200) break;
+      } catch {
+        upstream = null;
+      }
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    }
+    if (!upstream || upstream.status !== 200) {
       return straightLineFallback(origin, destination);
     }
+    const { body } = upstream;
     const json = JSON.parse(body);
     const routes = json.routes;
     if (!Array.isArray(routes) || !routes.length) {

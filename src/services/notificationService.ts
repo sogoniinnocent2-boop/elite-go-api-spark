@@ -14,7 +14,7 @@ import { admin, db } from '../config/firebase';
 import { FieldValue } from 'firebase-admin/firestore';
 import crypto from 'crypto';
 import { channelForEvent, categoryForEvent, screenHintForEvent } from './alertChannels';
-import { evaluateNotificationGate, getNotificationPreferences } from './notificationPreferences';
+import { evaluateNotificationGate, getNotificationPreferences, nextQuietHoursEndMs } from './notificationPreferences';
 import {
   isPrivacySensitiveEvent,
   privacySafePreview,
@@ -30,6 +30,7 @@ export type NotificationEventType =
   | 'DRIVER_APPROACHING'
   | 'DRIVER_NEARBY'
   | 'DRIVER_ARRIVED'
+  | 'DRIVER_ARRIVAL_UNVERIFIED'
   | 'DRIVER_WAITING'
   | 'TRIP_STARTED'
   | 'TRIP_COMPLETED'
@@ -68,6 +69,11 @@ export type NotificationEventType =
   | 'SAFETY_OPS'
   | 'ACCOUNT_VERIFICATION'
   | 'DOCUMENT_EXPIRY'
+  | 'PICKUP_HOURS_REMINDER'
+  | 'ELITE_PLAY_DAILY_CHALLENGE'
+  | 'GROWTH_REWARD'
+  | 'PROMOTION_UPDATE'
+  | 'DRIVER_CARE_ALERT'
   | 'SUBSCRIPTION_REMINDER'
   | 'INSPECTION_UPDATE'
   | 'SERVICE_FAILURE'
@@ -97,6 +103,7 @@ export type NotificationEventType =
 
 export type NotificationStatus =
   | 'QUEUED'
+  | 'DEFERRED'
   | 'SENT'
   | 'PARTIAL'
   | 'FAILED'
@@ -120,6 +127,8 @@ export interface SendToUserOptions {
   /** Offer expiry epoch ms for ride requests (client cancels repeating alert). */
   offerExpiresAt?: number;
   skipInbox?: boolean;
+  /** Optional clock override for deterministic quiet-hours / scheduling evaluation. */
+  nowMs?: number;
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -257,6 +266,15 @@ export async function sendNotificationToUser(
   payload: NotificationPayload,
   options: SendToUserOptions
 ): Promise<NotificationStatus> {
+  return trackNotificationWork(sendNotificationToUserInternal(uid, recipientRole, payload, options));
+}
+
+async function sendNotificationToUserInternal(
+  uid: string,
+  recipientRole: string,
+  payload: NotificationPayload,
+  options: SendToUserOptions
+): Promise<NotificationStatus> {
   const idempotencyKey =
     options.idempotencyKey ??
     `${options.eventType}-${uid}-${options.tripId ?? options.subjectId ?? 'nosubject'}`;
@@ -288,9 +306,53 @@ export async function sendNotificationToUser(
       },
     };
 
+    const nowMs = options.nowMs ?? Date.now();
+    const gate = await evaluateNotificationGate(uid, options.eventType, nowMs);
+    if (gate === 'DEFER') {
+      const prefs = await getNotificationPreferences(uid);
+      const deliverAfterMs = nextQuietHoursEndMs(prefs, nowMs);
+      const deferRef = db.collection('deferredNotifications').doc(logId);
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(deferRef);
+        if (snap.exists) return;
+        tx.create(deferRef, {
+          deferId: logId,
+          uid,
+          recipientRole,
+          payload: enriched,
+          options: {
+            tripId: options.tripId ?? null,
+            eventType: options.eventType,
+            idempotencyKey,
+            subjectId: options.subjectId ?? null,
+            skipInbox: options.skipInbox === true,
+          },
+          reason: 'QUIET_HOURS',
+          status: 'PENDING',
+          attempts: 0,
+          deliverAfterMs,
+          expiresAtMs: nowMs + 12 * 60 * 60 * 1000,
+          createdAtMs: nowMs,
+          updatedAtMs: nowMs,
+        });
+      });
+      await writeNotificationLog(logId, {
+        eventType: options.eventType,
+        tripId: options.tripId,
+        recipientUid: uid,
+        recipientRole,
+        title: enriched.title,
+        body: enriched.body,
+        status: 'DEFERRED',
+        fcmMessageIds: [],
+        failureReasons: [`Deferred until quiet hours end (${deliverAfterMs})`],
+        tokenCount: 0,
+      });
+      return 'DEFERRED';
+    }
+
     await writeInboxItem(uid, enriched, options, eventId);
 
-    const gate = await evaluateNotificationGate(uid, options.eventType);
     if (gate === 'SUPPRESS') {
       await writeNotificationLog(logId, {
         eventType: options.eventType,
@@ -729,6 +791,26 @@ export async function notifyDriverArrived(
       tripId,
       eventType: 'DRIVER_ARRIVED',
       idempotencyKey: `DRIVER_ARRIVED-${tripId}`,
+    }
+  );
+}
+
+export async function notifyDriverArrivalUnverified(
+  tripId: string,
+  passengerUid: string
+): Promise<void> {
+  await sendNotificationToUser(
+    passengerUid,
+    'PASSENGER',
+    {
+      title: 'Driver reports arrival',
+      body: 'Your driver says they are at pickup, but we could not confirm their location. Check the vehicle and plate before you get in.',
+      data: { screen: 'PassengerHome', tripId },
+    },
+    {
+      tripId,
+      eventType: 'DRIVER_ARRIVAL_UNVERIFIED',
+      idempotencyKey: `DRIVER_ARRIVAL_UNVERIFIED-${tripId}`,
     }
   );
 }
@@ -1337,4 +1419,193 @@ export async function deregisterDeviceToken(uid: string, token: string): Promise
       { isActive: false, deactivatedAt: FieldValue.serverTimestamp() },
       { merge: true }
     );
+}
+
+/**
+ * Enqueue a non-critical notification for later delivery when a driver is currently
+ * driving or on an active trip (prevents distraction while preserving idempotency).
+ */
+/** Returns true when a driver is currently on an active trip OR moving at driving speed. */
+export async function isDriverActivelyDriving(
+  uid: string,
+  userData?: Record<string, any> | null,
+  nowMs = Date.now()
+): Promise<boolean> {
+  const { ACTIVE_DRIVER_STATUSES } = await import('./tripLifecycle');
+  const { isDrivingNow } = await import('./pickupHoursPolicy');
+  const u = userData ?? (await db.collection('users').doc(uid).get()).data() ?? {};
+  if (isDrivingNow(u.lastKnownLocation, nowMs)) return true;
+  const activeTripSnap = await db
+    .collection('trips')
+    .where('driverUid', '==', uid)
+    .where('status', 'in', ACTIVE_DRIVER_STATUSES)
+    .limit(1)
+    .get();
+  return !activeTripSnap.empty;
+}
+
+export async function deferNotificationForDriving(params: {
+  uid: string;
+  recipientRole: string;
+  payload: NotificationPayload;
+  options: SendToUserOptions;
+  deliverAfterMs?: number;
+  reason?: string;
+}): Promise<'DEFERRED'> {
+  const nowMs = params.options.nowMs ?? Date.now();
+  const idempotencyKey =
+    params.options.idempotencyKey ??
+    `${params.options.eventType}-${params.uid}-${params.options.tripId ?? params.options.subjectId ?? 'nosubject'}`;
+  const logId = crypto.createHash('sha256').update(idempotencyKey).digest('hex').slice(0, 20);
+  const deliverAfterMs = Math.max(nowMs + 60_000, params.deliverAfterMs ?? nowMs + 15 * 60 * 1000);
+  const deferRef = db.collection('deferredNotifications').doc(logId);
+
+  const created = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(deferRef);
+    if (snap.exists) return false;
+    tx.create(deferRef, {
+      deferId: logId,
+      uid: params.uid,
+      recipientRole: params.recipientRole,
+      payload: params.payload,
+      options: {
+        tripId: params.options.tripId ?? null,
+        eventType: params.options.eventType,
+        idempotencyKey,
+        subjectId: params.options.subjectId ?? null,
+        skipInbox: params.options.skipInbox === true,
+      },
+      reason: params.reason ?? 'ACTIVE_DRIVING',
+      status: 'PENDING',
+      attempts: 0,
+      deliverAfterMs,
+      expiresAtMs: nowMs + 12 * 60 * 60 * 1000,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+    });
+    return true;
+  });
+
+  if (created) {
+    await writeNotificationLog(logId, {
+      eventType: params.options.eventType,
+      tripId: params.options.tripId,
+      recipientUid: params.uid,
+      recipientRole: params.recipientRole,
+      title: params.payload.title,
+      body: params.payload.body,
+      status: 'DEFERRED',
+      fcmMessageIds: [],
+      failureReasons: [`Deferred (${params.reason ?? 'ACTIVE_DRIVING'})`],
+      tokenCount: 0,
+    });
+  }
+  return 'DEFERRED';
+}
+
+export async function processDeferredNotificationsTick(nowMs = Date.now()): Promise<{
+  checked: number;
+  delivered: number;
+  reDeferred: number;
+  expired: number;
+}> {
+  const summary = { checked: 0, delivered: 0, reDeferred: 0, expired: 0 };
+  const snap = await db
+    .collection('deferredNotifications')
+    .where('status', '==', 'PENDING')
+    .where('deliverAfterMs', '<=', nowMs)
+    .orderBy('deliverAfterMs', 'asc')
+    .limit(100)
+    .get()
+    .catch(async () =>
+      db.collection('deferredNotifications').where('status', '==', 'PENDING').limit(100).get()
+    );
+
+  const { ACTIVE_DRIVER_STATUSES } = await import('./tripLifecycle');
+  const { isDrivingNow } = await import('./pickupHoursPolicy');
+
+  for (const doc of snap.docs) {
+    const preview = doc.data() ?? {};
+    if (Number(preview.deliverAfterMs ?? 0) > nowMs) continue;
+    summary.checked += 1;
+
+    const claimed = await db.runTransaction(async (tx) => {
+      const fresh = await tx.get(doc.ref);
+      if (!fresh.exists) return null;
+      const d = fresh.data()!;
+      if (d.status !== 'PENDING' || Number(d.deliverAfterMs ?? 0) > nowMs) return null;
+      tx.update(doc.ref, { status: 'PROCESSING', processingStartedAtMs: nowMs });
+      return d;
+    });
+    if (!claimed) continue;
+
+    if (Number(claimed.expiresAtMs ?? 0) > 0 && nowMs > Number(claimed.expiresAtMs)) {
+      await doc.ref.set({ status: 'EXPIRED', updatedAtMs: nowMs }, { merge: true });
+      summary.expired += 1;
+      continue;
+    }
+
+    const uid = String(claimed.uid);
+    const recipientRole = String(claimed.recipientRole ?? 'PASSENGER');
+    const eventType = String(claimed.options?.eventType ?? 'BROADCAST_ANNOUNCEMENT') as NotificationEventType;
+    const attempts = Number(claimed.attempts ?? 0) + 1;
+
+    // For drivers, verify they are neither actively driving nor on an active trip before flushing.
+    if (recipientRole === 'DRIVER') {
+      const [userSnap, activeTripSnap] = await Promise.all([
+        db.collection('users').doc(uid).get(),
+        db.collection('trips').where('driverUid', '==', uid).where('status', 'in', ACTIVE_DRIVER_STATUSES).limit(1).get(),
+      ]);
+      const user = userSnap.data() ?? {};
+      const driving = !activeTripSnap.empty || isDrivingNow(user.lastKnownLocation, nowMs);
+      if (driving) {
+        if (attempts >= 12) {
+          await doc.ref.set({ status: 'EXPIRED', reason: 'DRIVING_EXPIRED', updatedAtMs: nowMs }, { merge: true });
+          summary.expired += 1;
+        } else {
+          await doc.ref.set(
+            { status: 'PENDING', attempts, deliverAfterMs: nowMs + 15 * 60 * 1000, updatedAtMs: nowMs },
+            { merge: true }
+          );
+          summary.reDeferred += 1;
+        }
+        continue;
+      }
+    }
+
+    const gate = await evaluateNotificationGate(uid, eventType, nowMs);
+    if (gate === 'DEFER') {
+      const prefs = await getNotificationPreferences(uid);
+      const nextMs = nextQuietHoursEndMs(prefs, nowMs);
+      if (attempts >= 12) {
+        await doc.ref.set({ status: 'EXPIRED', reason: 'QUIET_HOURS_EXPIRED', updatedAtMs: nowMs }, { merge: true });
+        summary.expired += 1;
+      } else {
+        await doc.ref.set({ status: 'PENDING', attempts, deliverAfterMs: nextMs, updatedAtMs: nowMs }, { merge: true });
+        summary.reDeferred += 1;
+      }
+      continue;
+    }
+
+    const sendStatus = await sendNotificationToUser(
+      uid,
+      recipientRole,
+      claimed.payload as NotificationPayload,
+      {
+        tripId: claimed.options?.tripId ?? undefined,
+        eventType,
+        idempotencyKey: claimed.options?.idempotencyKey ?? undefined,
+        subjectId: claimed.options?.subjectId ?? undefined,
+        skipInbox: claimed.options?.skipInbox === true,
+        nowMs,
+      }
+    );
+    await doc.ref.set(
+      { status: 'DELIVERED', pushStatus: sendStatus, deliveredAtMs: nowMs, updatedAtMs: nowMs },
+      { merge: true }
+    );
+    summary.delivered += 1;
+  }
+
+  return summary;
 }

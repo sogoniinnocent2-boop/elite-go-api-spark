@@ -70,6 +70,19 @@ export async function authenticate(req: AuthenticatedRequest, res: Response, nex
       });
       return;
     }
+    const code = String(error?.code || '');
+    if (
+      code === 'auth/id-token-revoked' ||
+      code === 'auth/user-disabled' ||
+      code === 'auth/user-not-found'
+    ) {
+      console.warn(`[auth] Session ended: ${code}`);
+      res.status(401).json({
+        error: 'Your session has ended. Please sign in again.',
+        code: 'SESSION_REVOKED',
+      });
+      return;
+    }
     console.warn(`[auth] Invalid ID token: ${message}`);
     res.status(401).json({ error: 'Unauthenticated: Invalid ID token.', code: 'INVALID_ID_TOKEN' });
     return;

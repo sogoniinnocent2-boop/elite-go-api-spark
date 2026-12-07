@@ -10,6 +10,7 @@ import {
   REQUEST_TTL_MS
 } from '../src/services/tripLifecycle';
 import { seedCompliantEliteDriver } from './fixtures/eliteDriver';
+import { setRoadRouteProviderForTests } from '../src/services/pricing/pricingRuntime';
 
 let firestoreReady = false;
 
@@ -88,6 +89,13 @@ describe('Trip API happy/unhappy paths with mock tokens', () => {
   const driver = 'driver-stage3';
   const otherDriver = 'driver-stage3-other';
 
+  // Trip edits are re-priced on a verified road route only; a short fixed route keeps these
+  // policy tests on the no-increase path (increases are covered in stage3TripEditRepricing.test.ts).
+  beforeAll(() =>
+    setRoadRouteProviderForTests(async () => ({ verifiedRoadRoute: true, distanceMeters: 1000, durationSeconds: 120 }))
+  );
+  afterAll(() => setRoadRouteProviderForTests(null));
+
   beforeAll(async () => {
     try {
       await Promise.race([
@@ -159,7 +167,7 @@ describe('Trip API happy/unhappy paths with mock tokens', () => {
       .send({
         pickupLocation: { address: 'Sandton City', latitude: -26.1076, longitude: 28.0567 },
         destination: { address: 'OR Tambo', latitude: -26.1367, longitude: 28.2411 },
-        fareEstimate: 180,
+        fareEstimate: 300,
         routeIsEstimated: true,
         idempotencyKey: `stage3-${Date.now()}`
       });
@@ -210,18 +218,29 @@ describe('Trip API happy/unhappy paths with mock tokens', () => {
       .send({});
     expect([400, 403, 409]).toContain(race.status);
 
+    // Arrival is GPS-verified server-side: publish a fresh, accurate fix at pickup first.
+    const ping = await request(app)
+      .post(`/api/v1/trips/${tripId}/driver-location`)
+      .set('Authorization', `Bearer mock-token-${driver}`)
+      .send({ latitude: -26.1077, longitude: 28.0568, accuracy: 10, clientTimestampMs: Date.now() });
+    expect(ping.status).toBe(200);
+
     const arrive = await request(app)
       .post(`/api/v1/trips/${tripId}/arrive`)
       .set('Authorization', `Bearer mock-token-${driver}`)
       .send({});
     expect(arrive.status).toBe(200);
     expect(arrive.body.status).toBe('ARRIVED');
+    expect(arrive.body.arrivalState).toBe('GPS_VERIFIED');
 
     const badPin = await request(app)
       .post('/api/v1/trips/verify-pin')
       .set('Authorization', `Bearer mock-token-${driver}`)
       .send({ tripId, pin: '0000' });
     expect(badPin.status).toBe(400);
+    expect(badPin.body.error ?? badPin.body.message).toMatch(/4 attempt\(s\) left/);
+    const afterBadPin = await db.collection('trips').doc(tripId).get();
+    expect(afterBadPin.data()?.pinAttempts).toBe(1);
 
     const goodPin = await request(app)
       .post('/api/v1/trips/verify-pin')
@@ -236,12 +255,14 @@ describe('Trip API happy/unhappy paths with mock tokens', () => {
       .send({});
     expect(complete.status).toBe(200);
     expect(complete.body.status).toBe('COMPLETED');
-    expect(complete.body.finalFare).toBe(180);
+    expect(complete.body.finalFare).toBe(300);
     expect(complete.body.currency).toBe('ZAR');
 
     const tripSnap = await db.collection('trips').doc(tripId).get();
-    expect(tripSnap.data()?.pickupPinHash).toBeTruthy();
-    expect(tripSnap.data()?.receipt?.finalFare).toBe(180);
+    expect(tripSnap.data()).not.toHaveProperty('pickupPinHash');
+    expect(tripSnap.data()).not.toHaveProperty('pickupPin');
+    expect(tripSnap.data()?.pinAttempts).toBe(0);
+    expect(tripSnap.data()?.receipt?.finalFare).toBe(300);
   });
 
   test('idempotency key returns same trip for owner and isolates other passengers', async () => {

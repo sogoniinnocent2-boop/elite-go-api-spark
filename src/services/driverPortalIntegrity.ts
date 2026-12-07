@@ -909,6 +909,7 @@ export async function adminReviewDriverDocument(params: {
   documentType: DriverReviewDocumentType | string;
   decision: DriverReviewDecision | string;
   notes?: string;
+  expiryDate?: string;
 }): Promise<{ documentReview: any; verificationStatus: string; message: string }> {
   const documentType = String(params.documentType ?? '').toUpperCase() as DriverReviewDocumentType;
   const decision = String(params.decision ?? '').toUpperCase() as DriverReviewDecision;
@@ -955,13 +956,35 @@ export async function adminReviewDriverDocument(params: {
   const review: Record<string, any> = { ...(user.documentReview ?? {}) };
   const status = decision === 'APPROVED' ? 'APPROVED' : 'REJECTED';
   for (const key of keys) {
+    const existing = review[key] ?? {};
+    const renHist = Array.isArray(existing.renewalHistory) ? existing.renewalHistory : [];
+    const nextRenHist = existing.renewalStatus
+      ? [
+          ...renHist,
+          {
+            submissionId: existing.renewalSubmissionId ?? null,
+            status,
+            reviewedByUid: params.adminUid,
+            reviewedAtMs: now,
+            notes: reason || null,
+          },
+        ].slice(-25)
+      : renHist;
     review[key] = {
-      ...(review[key] ?? {}),
+      ...existing,
       status,
       reviewedAt: now,
       reviewedByUid: params.adminUid,
       notes: reason,
       rejectionReason: decision === 'REJECTED' ? reason : null,
+      ...(existing.renewalStatus
+        ? {
+            renewalStatus: status,
+            renewalReviewedAtMs: now,
+            renewalReviewedByUid: params.adminUid,
+            renewalHistory: nextRenHist,
+          }
+        : {}),
     };
   }
   const history = Array.isArray(review.history) ? review.history : [];
@@ -987,12 +1010,39 @@ export async function adminReviewDriverDocument(params: {
   // NEVER flip verificationStatus solely because docs were approved.
   const update: Record<string, any> = { documentReview: review };
   const licenceSync: Record<string, string> = {};
-  if (keys.includes('licence')) licenceSync.licenceReviewStatus = status;
-  if (keys.includes('prdp')) licenceSync.prdpReviewStatus = status;
+  const validExpiry =
+    typeof params.expiryDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(params.expiryDate.trim())
+      ? params.expiryDate.trim()
+      : null;
+  if (keys.includes('licence')) {
+    licenceSync.licenceReviewStatus = status;
+    if (decision === 'APPROVED' && validExpiry) licenceSync.expiryDate = validExpiry;
+  }
+  if (keys.includes('prdp')) {
+    licenceSync.prdpReviewStatus = status;
+    if (decision === 'APPROVED' && validExpiry) licenceSync.prdpExpiryDate = validExpiry;
+  }
   if (Object.keys(licenceSync).length) update.licenceInfo = licenceSync;
   if (keys.includes('vehicle') && user.vehicleInfo) update.vehicleInfo = { vehicleApprovalStatus: status };
   if (keys.includes('identity')) update.identityVerificationStatus = status;
   await userRef.set(update, { merge: true });
+
+  // Re-evaluate mandatory document expiry so documentRestriction is cleared ONLY when all mandatory docs are valid.
+  if (decision === 'APPROVED' && user.documentRestriction) {
+    const freshSnap = await userRef.get();
+    const freshUser = (freshSnap.data() ?? {}) as Record<string, any>;
+    const { buildDocumentSnapshots, johannesburgDate } = await import('./documentExpiryService');
+    const { planDocumentAlert, DEFAULT_REMINDER_INTERVALS_DAYS } = await import('./documentExpiryPolicy');
+    const { loadDriverDiscs } = await import('./driverOnlineEligibility');
+    const discs = await loadDriverDiscs(params.driverUid);
+    const today = johannesburgDate(now);
+    const stillRestricted = buildDocumentSnapshots(freshUser, discs).some(
+      (s) => planDocumentAlert(s, today, DEFAULT_REMINDER_INTERVALS_DAYS).action === 'RESTRICT'
+    );
+    if (!stillRestricted) {
+      await userRef.set({ documentRestriction: FieldValue.delete(), assignmentBlocked: false }, { merge: true });
+    }
+  }
 
   if (keys.includes('identity')) {
     await db.collection('identity_private').doc(params.driverUid).set(

@@ -11,9 +11,12 @@ const ACTIVE = new Set(['ACCEPTED', 'ARRIVED', 'IN_PROGRESS']);
 const MAX_ACCURACY_M = 75;
 const MAX_FIX_AGE_MS = 20_000;
 const MAX_JUMP_METERS = 2_500;
+const JUMP_CAP_WINDOW_MS = 60_000;
 const MAX_IMPLIED_SPEED_MPS = 55; // ~198 km/h hard cap against teleport spoofing
 /** Reject samples whose client clock is older than the last accepted sample (clock skew tolerance). */
 const OUTDATED_TOLERANCE_MS = 250;
+/** A publisher process restart (launch + location registration + first fix) takes longer than this. */
+const PUBLISHER_RESTART_MIN_GAP_MS = 2_000;
 
 export class DriverTripLocationError extends Error {
   status: number;
@@ -112,14 +115,17 @@ export function assertNoTeleportJump(
 ) {
   if (!previous || !Number.isFinite(previous.latitude) || !Number.isFinite(previous.longitude)) return;
   const dist = haversineMeters(previous, next);
-  if (dist > MAX_JUMP_METERS) {
+  const prevAt = typeof previous.updatedAt === 'number' ? previous.updatedAt : 0;
+  // The distance cap only applies against a recent fix. After a signal gap the driver has
+  // genuinely moved; rejecting that forever would freeze tracking and arrival verification.
+  const previousIsRecent = prevAt > 0 && next.updatedAt - prevAt <= JUMP_CAP_WINDOW_MS;
+  if (previousIsRecent && dist > MAX_JUMP_METERS) {
     throw new DriverTripLocationError(
       400,
       'GPS_JUMP_REJECTED',
       `Implausible GPS jump of ${Math.round(dist)}m rejected.`
     );
   }
-  const prevAt = typeof previous.updatedAt === 'number' ? previous.updatedAt : 0;
   const dtSec = Math.max(0.001, (next.updatedAt - prevAt) / 1000);
   const speed = dist / dtSec;
   if (dist > 200 && speed > MAX_IMPLIED_SPEED_MPS) {
@@ -134,6 +140,8 @@ export function assertNoTeleportJump(
 /**
  * Prevents a delayed/out-of-order sample from overwriting a newer accepted fix.
  * Prefer monotonic sequence when both sides provide it; else compare clientTimestampMs.
+ * The sequence counter restarts with the publishing process, so a lower sequence carrying a
+ * newer device timestamp is a restarted publisher, not a delayed sample.
  */
 export function assertNotOutdatedSample(
   previous:
@@ -148,9 +156,20 @@ export function assertNotOutdatedSample(
 ) {
   if (!previous) return;
 
+  const prevClient =
+    typeof previous.clientTimestampMs === 'number' && Number.isFinite(previous.clientTimestampMs)
+      ? previous.clientTimestampMs
+      : typeof previous.updatedAt === 'number'
+        ? previous.updatedAt
+        : undefined;
   const prevSeq = typeof previous.sequence === 'number' ? previous.sequence : undefined;
   const nextSeq = typeof next.sequence === 'number' ? next.sequence : undefined;
   if (prevSeq !== undefined && nextSeq !== undefined) {
+    const restartedPublisher =
+      nextSeq <= prevSeq &&
+      prevClient !== undefined &&
+      next.clientTimestampMs >= prevClient + PUBLISHER_RESTART_MIN_GAP_MS;
+    if (restartedPublisher) return;
     if (nextSeq < prevSeq) {
       throw new DriverTripLocationError(
         409,
@@ -168,12 +187,6 @@ export function assertNotOutdatedSample(
     return;
   }
 
-  const prevClient =
-    typeof previous.clientTimestampMs === 'number' && Number.isFinite(previous.clientTimestampMs)
-      ? previous.clientTimestampMs
-      : typeof previous.updatedAt === 'number'
-        ? previous.updatedAt
-        : undefined;
   if (prevClient === undefined) return;
 
   if (next.clientTimestampMs + OUTDATED_TOLERANCE_MS < prevClient) {
@@ -211,7 +224,13 @@ export async function publishDriverTripLocation(
       );
     }
     assertNotOutdatedSample(data.driverLocation, validated);
-    assertNoTeleportJump(data.driverLocation, validated);
+    const server = data.driverLocationServer;
+    assertNoTeleportJump(
+      server && typeof server.receivedAt === 'number'
+        ? { latitude: server.latitude, longitude: server.longitude, updatedAt: server.receivedAt }
+        : data.driverLocation,
+      validated
+    );
 
     const driverLocation: Record<string, number> = {
       latitude: validated.latitude,
@@ -230,6 +249,14 @@ export async function publishDriverTripLocation(
       driverLocation,
       // Do not bump trip.updatedAt for GPS — preserves stuck-trip status timestamps.
       driverLocationUpdatedAt: validated.updatedAt,
+      // Client rules cannot write this field; arrival verification reads only this copy.
+      driverLocationServer: {
+        latitude: validated.latitude,
+        longitude: validated.longitude,
+        accuracy: validated.accuracy,
+        clientTimestampMs: validated.clientTimestampMs,
+        receivedAt: validated.updatedAt,
+      },
     });
 
     return {

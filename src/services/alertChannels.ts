@@ -33,6 +33,7 @@ export function channelForEvent(eventType: string): AndroidChannelId {
     case 'DRIVER_APPROACHING':
     case 'DRIVER_NEARBY':
     case 'DRIVER_ARRIVED':
+    case 'DRIVER_ARRIVAL_UNVERIFIED':
     case 'DRIVER_WAITING':
     case 'TRIP_STARTED':
     case 'TRIP_COMPLETED':
@@ -96,6 +97,12 @@ export function channelForEvent(eventType: string): AndroidChannelId {
     case 'SUBSCRIPTION_REMINDER':
     case 'INSPECTION_UPDATE':
       return 'eg_account_verification_v2';
+    case 'GROWTH_REWARD':
+    case 'DRIVER_CARE_ALERT':
+      return 'eg_payments_v2';
+    case 'PICKUP_HOURS_REMINDER':
+    case 'ELITE_PLAY_DAILY_CHALLENGE':
+    case 'PROMOTION_UPDATE':
     case 'SUPPORT_CASE_CREATED':
     case 'SUPPORT_CASE_UPDATED':
     case 'SUPPORT_CASE_RESOLVED':
@@ -147,6 +154,12 @@ export function screenHintForEvent(eventType: string, role: string): string {
   ) {
     return 'Support';
   }
+  if (eventType === 'ELITE_PLAY_DAILY_CHALLENGE') return 'ElitePlay';
+  if (eventType === 'PICKUP_HOURS_REMINDER') return 'PickupHours';
+  if (eventType === 'DOCUMENT_EXPIRY') return 'DriverDocuments';
+  if (eventType === 'DRIVER_CARE_ALERT') return 'DriverCare';
+  if (eventType === 'GROWTH_REWARD') return role === 'DRIVER' ? 'DriverGrowth' : 'PassengerRewards';
+  if (eventType === 'PROMOTION_UPDATE') return 'PassengerPromotions';
   if (eventType === 'TRIP_REQUESTED') return 'DriverHome';
   if (eventType.startsWith('ELITE_SEND_') || eventType.startsWith('ELITE_COURIER_')) {
     return role === 'DRIVER' ? 'DriverHome' : 'PassengerHome';
@@ -157,4 +170,16 @@ export function screenHintForEvent(eventType: string, role: string): string {
 
 export function isCriticalSafetyEvent(eventType: string): boolean {
   return eventType === 'SAFETY_SOS' || eventType === 'SAFETY_OPS';
+}
+
+/** Non-real-time updates that should defer cleanly during quiet hours / active driving rather than buzzing silently or dropping. */
+export function isDeferrableEvent(eventType: string): boolean {
+  return (
+    eventType === 'PICKUP_HOURS_REMINDER' ||
+    eventType === 'ELITE_PLAY_DAILY_CHALLENGE' ||
+    eventType === 'PROMOTION_UPDATE' ||
+    eventType === 'GROWTH_REWARD' ||
+    eventType === 'DRIVER_CARE_ALERT' ||
+    eventType === 'BROADCAST_ANNOUNCEMENT'
+  );
 }

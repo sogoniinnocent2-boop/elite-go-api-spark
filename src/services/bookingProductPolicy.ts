@@ -17,6 +17,7 @@ export type BookingActorRole = 'PASSENGER' | 'DRIVER' | 'ADMIN';
 export type TripEditField =
   | 'pickupLocation'
   | 'destination'
+  | 'stops'
   | 'scheduledFor'
   | 'passengerCount'
   | 'rideCategory'
@@ -104,7 +105,7 @@ function baseRideEditableFields(product: BookingProduct, status: string): TripEd
   const st = status.toUpperCase();
   if (st === 'ARRIVED') return ['pickupLocation'];
   if (st === 'ACCEPTED') {
-    const fields: TripEditField[] = ['pickupLocation', 'destination', 'passengerCount', 'specialTravelInstructions'];
+    const fields: TripEditField[] = ['pickupLocation', 'destination', 'stops', 'passengerCount', 'specialTravelInstructions'];
     if (product === 'SHARE') fields.push('seatsRequested');
     if (product === 'CITY_TO_CITY' || product === 'SCHEDULED') {
       fields.push('luggageCount', 'luggageNotes');
@@ -115,6 +116,7 @@ function baseRideEditableFields(product: BookingProduct, status: string): TripEd
   const open: TripEditField[] = [
     'pickupLocation',
     'destination',
+    'stops',
     'passengerCount',
     'rideCategory',
     'specialTravelInstructions',
@@ -145,7 +147,7 @@ function parcelEditableFields(status: string): TripEditField[] {
 
 function materialRideFields(fields: string[]): boolean {
   return fields.some((f) =>
-    ['destination', 'scheduledFor', 'rideCategory', 'passengerCount', 'seatsRequested', 'luggageCount'].includes(f)
+    ['destination', 'stops', 'scheduledFor', 'rideCategory', 'passengerCount', 'seatsRequested', 'luggageCount'].includes(f)
   );
 }
 

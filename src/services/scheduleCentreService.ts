@@ -11,6 +11,7 @@ import {
 } from './scheduleReservation';
 import { runJourneyGuardScan } from './journeyGuardService';
 import { deriveLifecycleStage } from './tripLifecycleView';
+import { tripDisplayReference } from './tripReference';
 
 function publicTrip(id: string, t: FirebaseFirestore.DocumentData) {
   const scheduledFor = typeof t.scheduledFor === 'number' ? t.scheduledFor : null;
@@ -28,7 +29,7 @@ function publicTrip(id: string, t: FirebaseFirestore.DocumentData) {
   });
   return {
     tripId: id,
-    bookingReference: t.bookingReference || null,
+    bookingReference: tripDisplayReference(t.bookingReference, id),
     status: t.status || null,
     assignmentStatus: t.assignmentStatus || (t.driverUid ? 'LEGACY' : 'NONE'),
     bookingType: t.bookingType || null,
@@ -46,7 +47,10 @@ function publicTrip(id: string, t: FirebaseFirestore.DocumentData) {
     fareEstimateCents: typeof t.fareEstimateCents === 'number' ? t.fareEstimateCents : null,
     privateFareEstimateZar: t.privateFareEstimateZar ?? null,
     currency: 'ZAR',
-    paymentMethod: t.paymentMethod === 'CASH' || t.paymentMethod === 'ELECTRONIC' ? t.paymentMethod : 'CASH',
+    paymentMethod:
+      t.paymentMethod === 'CASH' || t.paymentMethod === 'ELECTRONIC' || t.paymentMethod === 'TOKENS'
+        ? t.paymentMethod
+        : 'CASH',
     paymentStatus: typeof t.paymentStatus === 'string' ? t.paymentStatus : 'UNPAID',
     paymentProvider:
       t.paymentProvider === 'PAYSHAP' || t.paymentProvider === 'CARD' ? t.paymentProvider : null,

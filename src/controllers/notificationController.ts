@@ -68,6 +68,7 @@ export async function putPrefs(req: AuthenticatedRequest, res: Response): Promis
       categories: body.categories && typeof body.categories === 'object' ? body.categories : undefined,
       soundEnabled: typeof body.soundEnabled === 'boolean' ? body.soundEnabled : undefined,
       vibrationEnabled: typeof body.vibrationEnabled === 'boolean' ? body.vibrationEnabled : undefined,
+      quietHoursEnabled: typeof body.quietHoursEnabled === 'boolean' ? body.quietHoursEnabled : undefined,
       quietHoursStartMin:
         body.quietHoursStartMin === null || typeof body.quietHoursStartMin === 'number'
           ? body.quietHoursStartMin
@@ -76,6 +77,11 @@ export async function putPrefs(req: AuthenticatedRequest, res: Response): Promis
         body.quietHoursEndMin === null || typeof body.quietHoursEndMin === 'number'
           ? body.quietHoursEndMin
           : undefined,
+      quietHoursMode:
+        body.quietHoursMode === 'SILENT' || body.quietHoursMode === 'DEFER_NON_CRITICAL'
+          ? body.quietHoursMode
+          : undefined,
+      timezone: typeof body.timezone === 'string' ? body.timezone : undefined,
       lockScreenPreview:
         body.lockScreenPreview === 'FULL' || body.lockScreenPreview === 'HIDDEN'
           ? body.lockScreenPreview

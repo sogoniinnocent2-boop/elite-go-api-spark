@@ -595,6 +595,8 @@ export async function fleetDashboard(db: TaxiDb, uid: string) {
   };
 }
 
+import { classifyVehicleClass } from '../services/vehiclePolicy';
+
 function registrationKey(value: unknown): string {
   return String(value || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 20);
 }
@@ -634,6 +636,8 @@ export async function addVehicle(db: TaxiDb, uid: string, body: Record<string, a
     year: String(body.year || ''),
     colour: String(body.colour || ''),
     capacity,
+    vehicleClass: classifyVehicleClass({ capacity, vehicleClass: body.vehicleClass }),
+    taxiCategoryApproved: capacity >= 7 || body.taxiCategoryApproved === true,
     serviceType: ['LOCAL', 'LONG_DISTANCE', 'BOTH'].includes(body.serviceType) ? body.serviceType : 'LOCAL',
     servicesEligible: Array.isArray(body.servicesEligible)
       ? body.servicesEligible.filter((item: string) => TAXI_SERVICES.includes(item))

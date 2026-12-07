@@ -9,6 +9,7 @@ import {
   acceptTrip,
   declineTrip,
   markArrived,
+  confirmDriverArrival,
   completeTrip,
   cancelTrip,
   expireTrip,
@@ -140,6 +141,13 @@ router.post(
 router.post('/:tripId/accept', authenticate, requireDriver(), sensitiveOperationLimiter, acceptTrip);
 router.post('/:tripId/decline', authenticate, requireDriver(), sensitiveOperationLimiter, declineTrip);
 router.post('/:tripId/arrive', authenticate, requireDriver(), sensitiveOperationLimiter, markArrived);
+router.post(
+  '/:tripId/confirm-arrival',
+  authenticate,
+  requirePassenger(),
+  sensitiveOperationLimiter,
+  confirmDriverArrival
+);
 router.get('/:tripId/quick-messages', authenticate, tripQuickMessages);
 router.get('/:tripId/chat-access', authenticate, tripChatAccess);
 router.post('/:tripId/messages', authenticate, sensitiveOperationLimiter, postTripMessage);

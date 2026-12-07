@@ -7,6 +7,7 @@ import * as c from '../controllers/passengerPortalController';
 import * as eliteSend from '../controllers/eliteSendController';
 import * as eliteRides from '../controllers/driverJourneyController';
 import * as bookingChat from '../controllers/bookingConversationController';
+import * as elitePay from '../controllers/elitePayController';
 import { requestSeatBookingSchema } from '../validation/schemas';
 import { getPassengerScheduleCentre, consentSolo, passengerReady } from '../controllers/tripController';
 
@@ -35,6 +36,9 @@ router.post(
   validateBody(fareQuoteSchema),
   c.fareQuote
 );
+router.get('/elite-pay/wallet', ...authPassenger, elitePay.getWallet);
+router.get('/elite-pay/transactions', ...authPassenger, elitePay.getTransactions);
+router.post('/elite-pay/top-ups', ...authPassenger, sensitiveOperationLimiter, elitePay.createTopUp);
 router.get('/trips/:tripId/driver-card', ...authPassenger, c.driverCard);
 router.get('/trips/:tripId/driver-media', ...authPassenger, c.driverMedia);
 router.get('/trips/:tripId/pin', ...authPassenger, c.pinCentre);
@@ -46,6 +50,9 @@ router.post('/safety/check-in', ...authPassenger, sensitiveOperationLimiter, c.s
 router.get('/rewards', ...authPassenger, c.rewards);
 router.get('/membership', ...authPassenger, c.membership);
 router.get('/promotions', ...authPassenger, c.promotions);
+router.get('/promotions/account', ...authPassenger, c.accountPromotions);
+router.post('/promotions/codes', ...authPassenger, sensitiveOperationLimiter, c.savePromoCode);
+router.delete('/promotions/codes/:promotionId', ...authPassenger, sensitiveOperationLimiter, c.removeSavedPromoCode);
 router.post('/vouchers/validate', ...authPassenger, sensitiveOperationLimiter, c.validateVoucher);
 router.post('/ratings', ...authPassenger, sensitiveOperationLimiter, c.rateTrip);
 router.get('/insights', ...authPassenger, c.insights);

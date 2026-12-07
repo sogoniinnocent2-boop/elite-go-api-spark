@@ -197,3 +197,83 @@ export async function listNearbyEligibleDrivers(input: {
         : 'Eligible online drivers with fresh GPS only. Presence does not guarantee acceptance.',
   };
 }
+
+export interface NearbyCategorySupply {
+  availableDrivers: number;
+  nearestKm: number | null;
+}
+
+/**
+ * One online-driver scan, then per-category eligibility counts for Ride Now pickup estimates.
+ * Does not return driver identities or exact coordinates.
+ */
+export async function nearbySupplyByCategory(input: {
+  latitude: number;
+  longitude: number;
+  categoryIds: string[];
+  radiusKm?: number;
+  now?: number;
+}): Promise<Record<string, NearbyCategorySupply>> {
+  const now = input.now ?? Date.now();
+  const empty: NearbyCategorySupply = { availableDrivers: 0, nearestKm: null };
+  const out: Record<string, NearbyCategorySupply> = {};
+  for (const id of input.categoryIds) out[id] = { ...empty };
+
+  if (!isValidLatLng(input.latitude, input.longitude) || !input.categoryIds.length) return out;
+
+  const requestedRadius = Number(input.radiusKm);
+  const baseRadius =
+    Number.isFinite(requestedRadius) && requestedRadius > 0
+      ? requestedRadius
+      : NEARBY_DRIVERS_DEFAULT_RADIUS_KM;
+  const maxRadius = Math.min(baseRadius, NEARBY_DRIVERS_MAX_RADIUS_KM);
+
+  const driversSnap = await db
+    .collection('users')
+    .where('role', '==', 'DRIVER')
+    .where('isOnline', '==', true)
+    .where('verificationStatus', '==', 'APPROVED')
+    .get();
+
+  const activeStatuses = ['ACCEPTED', 'ARRIVED', 'IN_PROGRESS'];
+  const busyUids = new Set<string>();
+  for (const status of activeStatuses) {
+    const snap = await db.collection('trips').where('status', '==', status).limit(200).get();
+    for (const doc of snap.docs) {
+      const uid = String(doc.data().driverUid || '');
+      if (uid) busyUids.add(uid);
+    }
+  }
+
+  type Candidate = { data: Record<string, any>; distanceKm: number; uid: string };
+  const candidates: Candidate[] = [];
+  for (const doc of driversSnap.docs) {
+    if (busyUids.has(doc.id)) continue;
+    const data = doc.data() || {};
+    if (data.status === 'SUSPENDED' || data.accountStatus === 'SUSPENDED') continue;
+    const coords = resolveDriverCoords(data);
+    if (!coords) continue;
+    const distanceKm = haversineKm(input.latitude, input.longitude, coords.latitude, coords.longitude);
+    if (distanceKm > maxRadius) continue;
+    const discs = await loadDriverDiscs(doc.id);
+    if (!evaluateEliteDriverEligibility(data, discs, now).eligible) continue;
+    candidates.push({ data, distanceKm, uid: doc.id });
+  }
+
+  for (const categoryId of input.categoryIds) {
+    const radiusKm = dispatchRadiusKm({
+      pickupRadiusKm: maxRadius,
+      categoryId,
+    });
+    let availableDrivers = 0;
+    let nearestKm: number | null = null;
+    for (const c of candidates) {
+      if (c.distanceKm > radiusKm) continue;
+      if (!isCategoryEligible(c.data, categoryId)) continue;
+      availableDrivers += 1;
+      if (nearestKm == null || c.distanceKm < nearestKm) nearestKm = Math.round(c.distanceKm * 100) / 100;
+    }
+    out[categoryId] = { availableDrivers, nearestKm };
+  }
+  return out;
+}

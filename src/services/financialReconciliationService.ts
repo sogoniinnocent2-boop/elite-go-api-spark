@@ -266,6 +266,7 @@ export async function buildReconciliationReport(): Promise<ReconciliationReport>
   const stmts = await db.collection('driverStatements').orderBy('createdAt', 'desc').limit(40).get();
   for (const s of stmts.docs) {
     const stmt = s.data();
+    if (stmt.supersededBy) continue;
     const txs = await db
       .collection('driverTransactions')
       .where('driverUid', '==', stmt.driverUid)

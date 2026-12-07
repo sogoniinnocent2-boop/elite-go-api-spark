@@ -62,6 +62,7 @@ export async function createPaystackIntent(input: {
       provider: 'PAYSTACK',
       collectedLive: false,
       liveChargingEnabledAtInit: LIVE_CHARGING_ENABLED,
+      createdAtMs: Date.now(),
       createdAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
       verifiedAt: null,
@@ -83,6 +84,7 @@ export async function applyPaystackVerification(input: {
   source: 'VERIFY_API' | 'WEBHOOK';
   eventId?: string | null;
   mode: 'TEST' | 'LIVE';
+  currency?: string | null;
 }): Promise<{ applied: boolean; replayed: boolean; status: PaystackTxStatus; reason?: string }> {
   const ref = db.collection(COL).doc(input.reference);
 
@@ -156,6 +158,19 @@ export async function applyPaystackVerification(input: {
         lastError: `expected ${data.amountCents} got ${input.amountCents}`,
       });
       return { applied: true, replayed: false, status: 'FAILED', reason: 'AMOUNT_MISMATCH' };
+    }
+
+    const expectedCurrency = String(data.currency || 'ZAR').toUpperCase();
+    const reportedCurrency = input.currency ? String(input.currency).trim().toUpperCase() : null;
+    if (input.paid && reportedCurrency && reportedCurrency !== expectedCurrency) {
+      tx.update(ref, {
+        status: 'FAILED',
+        providerStatus: input.providerStatus,
+        gatewayResponse: 'CURRENCY_MISMATCH',
+        updatedAt: FieldValue.serverTimestamp(),
+        lastError: `expected ${expectedCurrency} got ${reportedCurrency}`,
+      });
+      return { applied: true, replayed: false, status: 'FAILED', reason: 'CURRENCY_MISMATCH' };
     }
 
     const next: PaystackTxStatus = input.paid

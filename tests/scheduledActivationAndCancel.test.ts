@@ -7,13 +7,24 @@ import {
   cancelTripTrusted,
   SCHEDULED_ACTIVATION_LEAD_MS,
 } from '../src/services/tripLifecycle';
+import { drainPendingNotifications } from '../src/services/notificationService';
 import { db } from '../src/config/firebase';
 
-const PREFIX = `sched-${Date.now()}`;
+const PREFIX = `sched-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
 describe('Scheduled activation + cancel', () => {
   const passenger = `${PREFIX}-p`;
   const driver = `${PREFIX}-d`;
+
+  afterAll(async () => {
+    await drainPendingNotifications();
+    await Promise.all([
+      db.collection('trips').doc(`${PREFIX}-act`).delete().catch(() => {}),
+      db.collection('trips').doc(`${PREFIX}-can`).delete().catch(() => {}),
+      db.collection('users').doc(passenger).delete().catch(() => {}),
+      db.collection('users').doc(driver).delete().catch(() => {}),
+    ]);
+  });
 
   beforeAll(async () => {
     await db.collection('users').doc(passenger).set({
@@ -46,7 +57,7 @@ describe('Scheduled activation + cancel', () => {
       createdAt: Date.now(),
     });
 
-    const result = await activateDueScheduledTrips(Date.now());
+    const result = await activateDueScheduledTrips(Date.now(), { passengerUid: passenger });
     expect(result.tripIds).toContain(tripId);
 
     const after = (await db.collection('trips').doc(tripId).get()).data()!;

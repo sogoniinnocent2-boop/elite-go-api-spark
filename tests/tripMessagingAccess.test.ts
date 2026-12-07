@@ -1,4 +1,30 @@
-import { resolveTripChatAccess } from '../src/services/tripMessagingService';
+import {
+  DRIVER_QUICK_MESSAGES,
+  PASSENGER_QUICK_MESSAGES,
+  resolveTripChatAccess
+} from '../src/services/tripMessagingService';
+
+describe('trip chat quick messages', () => {
+  it('serves the approved passenger replies', () => {
+    expect(PASSENGER_QUICK_MESSAGES).toEqual([
+      "I'm outside",
+      "I'm coming",
+      'Please wait',
+      "I can't see your car",
+      'Where are you?'
+    ]);
+  });
+
+  it('serves the approved driver replies', () => {
+    expect(DRIVER_QUICK_MESSAGES).toEqual([
+      "I'm arriving",
+      "I've arrived",
+      'Please share your PIN',
+      'Where exactly are you?',
+      "I'm waiting at the pickup point"
+    ]);
+  });
+});
 
 describe('resolveTripChatAccess', () => {
   it('allows send on active trip statuses', () => {

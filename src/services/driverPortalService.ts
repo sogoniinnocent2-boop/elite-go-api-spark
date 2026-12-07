@@ -11,6 +11,7 @@ import { db } from '../config/firebase';
 import { dispatchRadiusKm } from './dispatchRadius';
 import { getDriverBalance, getDriverTransactions } from './ledgerService';
 import { isExcludedFromBusinessReporting } from './ledgerReporting';
+import { tripDisplayReference } from './tripReference';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -393,8 +394,10 @@ export interface MatchedOffer {
   paymentSandboxNote?: string | null;
   /** Safe public first name only — never phone or email. */
   passengerDisplayName?: string | null;
-  /** Cash the driver should collect when paymentMethod=CASH (passenger fare estimate). */
+  /** Cash the driver should collect when paymentMethod=CASH (passenger payable after any promotion). */
   cashCollectZar?: number | null;
+  /** Offer version the driver sees; sent back on accept so a changed offer is never accepted blindly. */
+  offerVersion?: number;
 }
 
 export async function getMatchedOffers(driverUid: string): Promise<{
@@ -403,13 +406,8 @@ export async function getMatchedOffers(driverUid: string): Promise<{
   matchingNote: string;
   onlineEligibility?: import('./driverOnlineEligibility').OnlineEligibility;
 }> {
-  // Best-effort: promote due scheduled rides into the matching pool.
-  try {
-    const { activateDueScheduledTrips } = await import('./tripLifecycle');
-    await activateDueScheduledTrips();
-  } catch {
-    /* non-blocking */
-  }
+  // Scheduled rides are promoted by the lease-protected scheduler in server.ts,
+  // avoiding global collection mutations and cross-instance contention on every offer poll.
 
   const userSnap = await db.collection('users').doc(driverUid).get();
   if (!userSnap.exists) throw new Error('Driver not found.');
@@ -455,8 +453,22 @@ export async function getMatchedOffers(driverUid: string): Promise<{
   const rejected = await db.collection('users').doc(driverUid).collection('rejectedTrips').get();
   const rejectedIds = new Set(rejected.docs.map((d) => d.id));
   const now = Date.now();
-  const requestedSnap = await db.collection('trips').where('status', '==', 'REQUESTED').limit(100).get();
-  const scheduledSnap = await db.collection('trips').where('status', '==', 'SCHEDULED').limit(50).get();
+  // Newest requests first (index: status ASC, createdAt DESC). An unordered limit returned an arbitrary
+  // 100 of the open requests, so a fresh nearby request could be missing once more than 100 were open.
+  const requestedSnap = await db
+    .collection('trips')
+    .where('status', '==', 'REQUESTED')
+    .orderBy('createdAt', 'desc')
+    .limit(150)
+    .get();
+  // Soonest upcoming scheduled rides first (index: status ASC, scheduledFor ASC).
+  const scheduledSnap = await db
+    .collection('trips')
+    .where('status', '==', 'SCHEDULED')
+    .where('scheduledFor', '>=', now - 60 * 60 * 1000)
+    .orderBy('scheduledFor', 'asc')
+    .limit(50)
+    .get();
   const candidateDocs = [...requestedSnap.docs, ...scheduledSnap.docs];
 
   const offers: MatchedOffer[] = [];
@@ -544,8 +556,13 @@ export async function getMatchedOffers(driverUid: string): Promise<{
         : typeof t.fareEstimate === 'number'
           ? t.fareEstimate
           : 0;
+    // Elite Pay (TOKENS) is settled electronically to the driver in ZAR — never shown as cash.
     const paymentMethod =
-      t.paymentMethod === 'CASH' || t.paymentMethod === 'ELECTRONIC' ? t.paymentMethod : 'CASH';
+      t.paymentMethod === 'CASH'
+        ? 'CASH'
+        : t.paymentMethod === 'ELECTRONIC' || t.paymentMethod === 'TOKENS'
+          ? 'ELECTRONIC'
+          : 'CASH';
     offers.push({
       tripId: doc.id,
       pickupAddress: String(pickup.address ?? ''),
@@ -579,7 +596,7 @@ export async function getMatchedOffers(driverUid: string): Promise<{
       departureCity: typeof t.departureCity === 'string' ? t.departureCity : null,
       destinationCity: typeof t.destinationCity === 'string' ? t.destinationCity : null,
       luggageCount: typeof t.luggageCount === 'number' ? t.luggageCount : null,
-      bookingReference: typeof t.bookingReference === 'string' ? t.bookingReference : null,
+      bookingReference: tripDisplayReference(t.bookingReference, doc.id),
       serviceType,
       assignmentStatus: typeof t.assignmentStatus === 'string' ? t.assignmentStatus : null,
       estimatedDurationMs: typeof t.estimatedDurationMs === 'number' ? t.estimatedDurationMs : null,
@@ -600,7 +617,14 @@ export async function getMatchedOffers(driverUid: string): Promise<{
             : null,
       // Filled after batch user lookup — never phone/email.
       passengerDisplayName: null,
-      cashCollectZar: paymentMethod === 'CASH' ? fareEstimate : null,
+      // A promotion lowers what the passenger hands over; Elite Go reimburses the driver the difference.
+      cashCollectZar:
+        paymentMethod === 'CASH'
+          ? Number.isInteger(t.passengerPayableCents)
+            ? t.passengerPayableCents / 100
+            : fareEstimate
+          : null,
+      offerVersion: typeof t.offerVersion === 'number' ? t.offerVersion : 1,
       // Internal only for name hydration (stripped before response if needed — kept null-safe).
       ...(typeof t.passengerUid === 'string' ? { passengerUid: t.passengerUid } : {}),
     } as MatchedOffer & { passengerUid?: string });
@@ -1323,4 +1347,175 @@ export async function adminPatchSupportCase(
     timestamp: FieldValue.serverTimestamp(),
   });
   return (await ref.get()).data();
+}
+
+export interface PublicPassengerTripCard {
+  tripId: string;
+  bookingReference: string | null;
+  status: string;
+  displayName: string;
+  photoUrl: string | null;
+  hasPhoto: boolean;
+  verified: boolean;
+  ratingAverage: number | null;
+  ratingCount: number;
+  completedTripsCount: number;
+  paymentMethod: 'CASH' | 'CARD' | 'PAYSHAP' | 'ELITE_PAY';
+  fareEstimateZar: number | null;
+  distanceKm: number | null;
+  passengerCount: number;
+  pickupAddress: string;
+  destinationAddress: string;
+  pickupInstructions: string | null;
+  accessibilityRequirements: string | null;
+  restrictedAfterCompletion: boolean;
+  communicationPolicy: string;
+}
+
+/**
+ * Privacy-scoped passenger card shown ONLY to the assigned driver on that trip.
+ * Never exposes card numbers, CVV, bank details, private phone numbers, IDs, or fraud signals.
+ * Never invents missing fields. Restricts personal details after trip ends.
+ */
+export async function getPublicPassengerCardForTrip(
+  driverUid: string,
+  tripId: string
+): Promise<PublicPassengerTripCard> {
+  const tripSnap = await db.collection('trips').doc(tripId).get();
+  if (!tripSnap.exists) {
+    throw Object.assign(new Error('Trip not found.'), { status: 404, code: 'TRIP_NOT_FOUND' });
+  }
+  const trip = tripSnap.data()!;
+  if (trip.driverUid !== driverUid) {
+    throw Object.assign(new Error('Only the assigned driver may inspect this passenger card.'), {
+      status: 403,
+      code: 'TRIP_NOT_ASSIGNED_TO_DRIVER',
+    });
+  }
+
+  const status = String(trip.status || 'UNKNOWN');
+  const active = ['ACCEPTED', 'ARRIVED', 'IN_PROGRESS'].includes(status);
+
+  const passengerUid = typeof trip.passengerUid === 'string' ? trip.passengerUid : null;
+  const paxSnap = passengerUid ? await db.collection('users').doc(passengerUid).get() : null;
+  const pax = paxSnap && paxSnap.exists ? paxSnap.data()! : null;
+
+  const rawFullName = pax
+    ? String(pax.fullName || pax.displayName || pax.firstName || '').trim()
+    : '';
+  const firstName = rawFullName ? rawFullName.split(/\s+/)[0] : '';
+  const displayName = active
+    ? rawFullName || 'Passenger'
+    : firstName
+      ? `${firstName} (ended)`
+      : 'Passenger';
+
+  const photoUrl =
+    active && pax
+      ? typeof pax.photoUrl === 'string' && pax.photoUrl.trim().length > 0
+        ? pax.photoUrl.trim()
+        : typeof pax.profilePhotoUrl === 'string' && pax.profilePhotoUrl.trim().length > 0
+          ? pax.profilePhotoUrl.trim()
+          : null
+      : null;
+
+  const verified = Boolean(
+    pax &&
+      (pax.passengerVerified === true ||
+        pax.identityVerified === true ||
+        pax.emailVerified === true ||
+        pax.phoneVerified === true ||
+        String(pax.verificationStatus || '').toUpperCase() === 'APPROVED')
+  );
+
+  const ratingAverage =
+    pax && typeof pax.ratingAverage === 'number' && Number.isFinite(pax.ratingAverage)
+      ? Math.round(pax.ratingAverage * 100) / 100
+      : pax && typeof pax.passengerRating === 'number' && Number.isFinite(pax.passengerRating)
+        ? Math.round(pax.passengerRating * 100) / 100
+        : null;
+  const ratingCount =
+    pax && typeof pax.ratingCount === 'number' && Number.isFinite(pax.ratingCount)
+      ? Math.max(0, Math.trunc(pax.ratingCount))
+      : 0;
+  const completedTripsCount =
+    pax && typeof pax.completedTripsCount === 'number' && Number.isFinite(pax.completedTripsCount)
+      ? Math.max(0, Math.trunc(pax.completedTripsCount))
+      : 0;
+
+  const pmRaw = String(trip.paymentMethod || 'CASH').toUpperCase();
+  const ppRaw = String(trip.paymentProvider || '').toUpperCase();
+  const paymentMethod: 'CASH' | 'CARD' | 'PAYSHAP' | 'ELITE_PAY' =
+    pmRaw === 'TOKENS'
+      ? 'ELITE_PAY'
+      : pmRaw === 'ELECTRONIC'
+        ? ppRaw === 'PAYSHAP'
+          ? 'PAYSHAP'
+          : 'CARD'
+        : 'CASH';
+
+  const fareEstimateZar =
+    typeof trip.fareEstimate === 'number' && Number.isFinite(trip.fareEstimate)
+      ? Math.round(trip.fareEstimate * 100) / 100
+      : typeof trip.fareEstimateCents === 'number' && Number.isFinite(trip.fareEstimateCents)
+        ? Math.round(trip.fareEstimateCents) / 100
+        : null;
+
+  const distanceKm =
+    typeof trip.distanceKm === 'number' && Number.isFinite(trip.distanceKm)
+      ? Math.round(trip.distanceKm * 10) / 10
+      : typeof trip.journeyDistanceKm === 'number' && Number.isFinite(trip.journeyDistanceKm)
+        ? Math.round(trip.journeyDistanceKm * 10) / 10
+        : null;
+
+  const passengerCount =
+    typeof trip.passengerCount === 'number' && Number.isFinite(trip.passengerCount)
+      ? Math.max(1, Math.trunc(trip.passengerCount))
+      : 1;
+
+  const pickupNotes =
+    active && typeof trip.pickupLocation?.pickupNotes === 'string' && trip.pickupLocation.pickupNotes.trim()
+      ? trip.pickupLocation.pickupNotes.trim().slice(0, 240)
+      : null;
+  const specialNotes =
+    active &&
+    typeof trip.specialTravelInstructions === 'string' &&
+    trip.specialTravelInstructions.trim()
+      ? trip.specialTravelInstructions.trim().slice(0, 300)
+      : null;
+  const pickupInstructions = [pickupNotes, specialNotes].filter(Boolean).join(' · ') || null;
+
+  const accessibility =
+    active &&
+    typeof (trip.accessibilityRequirements || pax?.accessibilityRequirements) === 'string' &&
+    String(trip.accessibilityRequirements || pax?.accessibilityRequirements).trim().length > 0
+      ? String(trip.accessibilityRequirements || pax?.accessibilityRequirements)
+          .trim()
+          .slice(0, 240)
+      : null;
+
+  return {
+    tripId,
+    bookingReference: typeof trip.bookingReference === 'string' ? trip.bookingReference : null,
+    status,
+    displayName,
+    photoUrl,
+    hasPhoto: !!photoUrl,
+    verified,
+    ratingAverage,
+    ratingCount,
+    completedTripsCount,
+    paymentMethod,
+    fareEstimateZar,
+    distanceKm,
+    passengerCount,
+    pickupAddress: String(trip.pickupLocation?.address || '').slice(0, 300),
+    destinationAddress: String(trip.destination?.address || '').slice(0, 300),
+    pickupInstructions,
+    accessibilityRequirements: accessibility,
+    restrictedAfterCompletion: !active,
+    communicationPolicy: active
+      ? 'Use Elite Go in-app chat or masked calling only. Private contact numbers are never exposed.'
+      : 'Trip ended — passenger personal details are restricted.',
+  };
 }

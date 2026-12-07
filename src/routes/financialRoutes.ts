@@ -7,6 +7,7 @@ import {
   getTransactionHistory,
   withdrawFunds,
   getStatements,
+  generateOnDemandStatement,
   getStatementPDF,
   emailStatement,
   getAdminFinancialSummary,
@@ -23,6 +24,7 @@ import {
   listStuckTrips,
 } from '../controllers/financialController';
 import { getPaymentProviderReadiness } from '../controllers/paymentWebhookController';
+import * as paymentCentre from '../controllers/paymentCentreController';
 
 const router = Router();
 const asDriver = requireDriver();
@@ -32,6 +34,7 @@ router.get('/balance', authenticate, asDriver, getBalance);
 router.get('/history', authenticate, asDriver, getTransactionHistory);
 router.post('/withdraw', authenticate, asDriver, withdrawFunds);
 router.get('/statements', authenticate, asDriver, getStatements);
+router.post('/statements/generate', authenticate, asDriver, generateOnDemandStatement);
 router.get('/statements/:id/pdf', authenticate, asDriver, getStatementPDF);
 router.post('/statements/:id/email', authenticate, asDriver, emailStatement);
 
@@ -49,5 +52,14 @@ router.get('/admin/stuck-trips', authenticate, financeAdmin, listStuckTrips);
 router.get('/admin/refunds', authenticate, financeAdmin, listAdminTripRefunds);
 router.post('/admin/refunds', authenticate, financeAdmin, requestAdminTripRefund);
 router.post('/admin/refunds/:id/confirm', authenticate, financeAdmin, confirmAdminTripRefund);
+
+// M22.11 Payment Centre — read-only ledgers plus the audited Elite Pay wallet adjustment.
+router.get('/admin/payment-centre/summary', authenticate, financeAdmin, paymentCentre.getSummary);
+router.get('/admin/payment-centre/payments', authenticate, financeAdmin, paymentCentre.getPayments);
+router.get('/admin/payment-centre/payments/:tripId', authenticate, financeAdmin, paymentCentre.getPayment);
+router.get('/admin/payment-centre/reconciliation', authenticate, financeAdmin, paymentCentre.getReconciliation);
+router.get('/admin/payment-centre/wallets', authenticate, financeAdmin, paymentCentre.getWallets);
+router.get('/admin/payment-centre/wallets/:uid', authenticate, financeAdmin, paymentCentre.getWallet);
+router.post('/admin/payment-centre/wallets/:uid/adjustments', authenticate, financeAdmin, paymentCentre.postWalletAdjustment);
 
 export default router;
