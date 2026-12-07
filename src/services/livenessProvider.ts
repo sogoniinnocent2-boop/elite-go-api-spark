@@ -63,6 +63,30 @@ export function livenessLiveAuthorized(): boolean {
   return true;
 }
 
+/**
+ * Two supported operating modes (mutually exclusive for VERIFIED automation):
+ * - PROVIDER_LIVE: LIVE_LIVENESS authorized + provider configured
+ * - ADMIN_REVIEW_ONLY: default — selfies require human Admin decision; never auto-VERIFIED
+ */
+export function identityVerificationMode(): {
+  mode: 'PROVIDER_LIVE' | 'ADMIN_REVIEW_ONLY';
+  liveAuthorized: boolean;
+  credentialsPresent: boolean;
+  webhookHttpsPresent: boolean;
+  note: string;
+} {
+  const live = livenessLiveAuthorized();
+  return {
+    mode: live ? 'PROVIDER_LIVE' : 'ADMIN_REVIEW_ONLY',
+    liveAuthorized: live,
+    credentialsPresent: livenessCredentialsPresent(),
+    webhookHttpsPresent: livenessWebhookUrlPresent(),
+    note: live
+      ? 'Provider-backed liveness authorized. Outcomes still require valid provider/webhook evidence.'
+      : 'Admin-review-only identity verification. Distinct from automated liveness — not evidence of provider VERIFIED.',
+  };
+}
+
 export function mapProviderDecision(raw: unknown): LivenessDecision {
   const v = String(raw || '').toUpperCase().trim();
   if (['VERIFIED', 'MATCH', 'PASS', 'APPROVED'].includes(v)) return 'VERIFIED';

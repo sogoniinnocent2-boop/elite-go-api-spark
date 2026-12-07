@@ -4,12 +4,22 @@ import { taxiNotificationProviders } from '../taxi/notify';
 import { buildMapProvidersDocument, mapsUpstreamMode } from '../services/maps/mapProviderConfig';
 import { resolveEliteEnv, usingEmulatorHosts } from './eliteEnvironment';
 import { resolveCorsAllowlist } from './corsPolicy';
+import {
+  EXPECTED_LOCAL_EMULATOR_PROJECT_ID,
+  EXPECTED_STAGING_ANDROID_APP_ID,
+  EXPECTED_STAGING_FIREBASE_PROJECT_ID,
+  EXPECTED_STAGING_PROJECT_NUMBER,
+  PRODUCTION_FIREBASE_PROJECT_ID,
+} from '../config/projectIds';
+import { identityVerificationMode } from '../services/livenessProvider';
+import { liveSendAuthorized } from '../taxi/deliveryProviders';
 
 /** Public /health body. No secrets. Does not claim FCM, SMS, email, or payment delivery. */
 export function buildHealthPayload(now = new Date()) {
   const emulator = usingEmulatorHosts();
   const eliteEnv = resolveEliteEnv();
   const providers = taxiNotificationProviders();
+  const identityMode = identityVerificationMode();
   return {
     status: 'healthy' as const,
     timestamp: now.toISOString(),
@@ -17,6 +27,23 @@ export function buildHealthPayload(now = new Date()) {
     legacyEnvironmentLabel: emulator ? ('EMULATOR_PILOT' as const) : ('NON_EMULATOR' as const),
     projectId: process.env.FIREBASE_PROJECT_ID || null,
     stagingProjectIdConfigured: !!process.env.STAGING_FIREBASE_PROJECT_ID,
+    projectExpectations: {
+      emulatorProjectId: EXPECTED_LOCAL_EMULATOR_PROJECT_ID,
+      stagingProjectId: EXPECTED_STAGING_FIREBASE_PROJECT_ID,
+      stagingProjectNumber: EXPECTED_STAGING_PROJECT_NUMBER,
+      stagingAndroidAppId: EXPECTED_STAGING_ANDROID_APP_ID,
+      legacyCloudProjectId: PRODUCTION_FIREBASE_PROJECT_ID,
+      note: 'Emulator pilots use szengo-3c533 + emulator hosts. Staging cloud uses elitego-staging. Do not confuse Firebase Console "Production" Auth label with Elite Go production customers.',
+    },
+    authenticationArchitecture: {
+      accountIdentity: 'Firebase Auth email/password (Android + Admin). Google Sign-In may be enabled in Console but is not required for Driver OTP.',
+      driverStepUpOtp: 'Custom Elite Go API OTP (hashed at rest). SMS via Twilio only when OTP_LIVE_SEND authorized; email via EMAIL_PROVIDER when live email gate authorized.',
+      firebasePhoneAuthInApp: false,
+      firebasePhoneAuthConsoleMayBeEnabled: true,
+      note: 'Firebase Phone Auth SMS quota (Spark 10/day) does not power Driver OTP. Do not run Firebase Phone OTP and Twilio Driver OTP as competing sign-in paths.',
+      otpLiveSendAuthorized: liveSendAuthorized('OTP'),
+    },
+    identityVerification: identityMode,
     emulators: emulator
       ? {
           auth: process.env.FIREBASE_AUTH_EMULATOR_HOST || null,

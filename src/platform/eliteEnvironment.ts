@@ -4,6 +4,7 @@
  */
 import {
   EXPECTED_LOCAL_EMULATOR_PROJECT_ID,
+  EXPECTED_STAGING_FIREBASE_PROJECT_ID,
   PRODUCTION_FIREBASE_PROJECT_ID,
 } from '../config/projectIds';
 import { LIVE_CHARGING_ENABLED } from './liveGates';
@@ -108,7 +109,15 @@ export function validateEliteEnvironment(envVars: NodeJS.ProcessEnv = process.en
     }
     if (stagingProjectId && stagingProjectId === PRODUCTION_FIREBASE_PROJECT_ID) {
       errors.push(
-        'STAGING_FIREBASE_PROJECT_ID must not equal the production Firebase project. Provision a dedicated staging project.'
+        'STAGING_FIREBASE_PROJECT_ID must not equal the legacy/production Firebase project szengo-3c533. Use dedicated staging project elitego-staging.'
+      );
+    }
+    if (
+      stagingProjectId &&
+      stagingProjectId !== EXPECTED_STAGING_FIREBASE_PROJECT_ID
+    ) {
+      errors.push(
+        `STAGING_FIREBASE_PROJECT_ID must be '${EXPECTED_STAGING_FIREBASE_PROJECT_ID}' (owner-intended). Got '${stagingProjectId}'.`
       );
     }
     if (!String(envVars.CORS_ALLOWED_ORIGINS || '').trim()) {
