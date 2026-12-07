@@ -11,6 +11,16 @@ export function compliantEliteDriver(overrides: Record<string, any> = {}): Recor
     identityDocumentType: 'SA_ID',
     idNumberLast4: '0086',
     idNumberMasked: '•••• 0086',
+    // Individual document approvals — account approval alone is not enough.
+    selfiePath: 'driver_documents/test-driver/selfie.jpg',
+    idDocumentPath: 'driver_documents/test-driver/id.jpg',
+    documentReview: {
+      selfie: { status: 'APPROVED' },
+      identity: { status: 'APPROVED' },
+      licence: { status: 'APPROVED' },
+      prdp: { status: 'APPROVED' },
+      overallStatus: 'APPROVED',
+    },
     licenceInfo: {
       licenceNumber: 'LIC-TEST-001',
       expiryDate: '2035-01-01',
@@ -18,6 +28,7 @@ export function compliantEliteDriver(overrides: Record<string, any> = {}): Recor
       prdpExpiryDate: '2035-01-01',
       licenceReviewStatus: 'APPROVED',
       prdpReviewStatus: 'APPROVED',
+      licenceDocumentPath: 'driver_documents/test-driver/licence.jpg',
     },
     vehicleInfo: {
       make: 'Toyota',
@@ -45,8 +56,38 @@ export async function seedActiveDisc(driverUid: string, overrides: Record<string
   return id;
 }
 
-/** Writes a compliant driver profile and an active disc. */
+/** Writes a compliant driver profile, approved mandatory document slots, and an active disc. */
 export async function seedCompliantEliteDriver(uid: string, overrides: Record<string, any> = {}): Promise<void> {
-  await db.collection('users').doc(uid).set(compliantEliteDriver(overrides));
+  const base = compliantEliteDriver({
+    selfiePath: `driver_documents/${uid}/selfie.jpg`,
+    idDocumentPath: `driver_documents/${uid}/id.jpg`,
+    licenceInfo: {
+      ...compliantEliteDriver().licenceInfo,
+      licenceDocumentPath: `driver_documents/${uid}/licence.jpg`,
+    },
+  });
+  const mergedLicence = {
+    ...(base.licenceInfo || {}),
+    ...((overrides.licenceInfo as Record<string, any>) || {}),
+  };
+  await db.collection('users').doc(uid).set({
+    ...base,
+    ...overrides,
+    licenceInfo: mergedLicence,
+    documentReview: {
+      ...(base.documentReview || {}),
+      ...((overrides.documentReview as Record<string, any>) || {}),
+    },
+  });
+  // Explicit studio approvals — account approval never substitutes for these.
+  for (const slot of ['SELFIE', 'IDENTITY_DOCUMENT', 'LICENCE'] as const) {
+    await db.collection('users').doc(uid).collection('verificationStudio').doc(slot).set({
+      slot,
+      status: 'UPLOADED',
+      reviewStatus: 'APPROVED',
+      uploadedAt: Date.now(),
+      source: 'TEST_SEED',
+    });
+  }
   await seedActiveDisc(uid);
 }

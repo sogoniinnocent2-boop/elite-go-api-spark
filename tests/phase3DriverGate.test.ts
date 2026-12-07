@@ -43,21 +43,88 @@ describe('Elite Driver online eligibility (pure)', () => {
   });
 
   it('blocks identity, licence and PrDP problems with precise codes', () => {
-    expect(codes(compliantEliteDriver({ identityVerificationStatus: 'PENDING_REVIEW' }))).toEqual(['IDENTITY_PENDING']);
-    expect(codes(compliantEliteDriver({ identityVerificationStatus: undefined }))).toEqual(['IDENTITY_MISSING']);
+    expect(
+      codes(
+        compliantEliteDriver({
+          documentReview: { selfie: { status: 'APPROVED' }, identity: { status: 'PENDING_REVIEW' }, licence: { status: 'APPROVED' }, prdp: { status: 'APPROVED' } },
+          identityVerificationStatus: 'PENDING_REVIEW',
+        })
+      )
+    ).toEqual(['DOCUMENTS_NOT_APPROVED']);
+    expect(
+      codes(
+        compliantEliteDriver({
+          documentReview: { selfie: { status: 'APPROVED' }, licence: { status: 'APPROVED' }, prdp: { status: 'APPROVED' } },
+          identityVerificationStatus: undefined,
+        })
+      )
+    ).toEqual(['IDENTITY_MISSING']);
     expect(
       codes(compliantEliteDriver({ identityDocumentType: 'PASSPORT', identityExpiryDate: '2026-11-08' }))
     ).toEqual(['IDENTITY_DOCUMENT_EXPIRED']);
     const lic = compliantEliteDriver().licenceInfo;
     expect(codes(compliantEliteDriver({ licenceInfo: { ...lic, expiryDate: '2026-01-01' } }))).toEqual(['LICENCE_EXPIRED']);
-    expect(codes(compliantEliteDriver({ licenceInfo: { ...lic, prdpReviewStatus: 'REJECTED' } }))).toEqual(['PRDP_REJECTED']);
+    expect(codes(compliantEliteDriver({ licenceInfo: { ...lic, prdpReviewStatus: 'REJECTED' }, documentReview: { ...compliantEliteDriver().documentReview, prdp: { status: 'REJECTED' } } }))).toEqual(['PRDP_REJECTED']);
     expect(codes(compliantEliteDriver({ licenceInfo: { ...lic, prdpNumber: '' } }))).toEqual(['PRDP_MISSING']);
   });
 
   it('prefers the admin documentReview over the profile field', () => {
     expect(
-      codes(compliantEliteDriver({ documentReview: { licence: { status: 'REJECTED' } } }))
+      codes(
+        compliantEliteDriver({
+          documentReview: {
+            selfie: { status: 'APPROVED' },
+            identity: { status: 'APPROVED' },
+            licence: { status: 'REJECTED' },
+            prdp: { status: 'APPROVED' },
+          },
+        })
+      )
     ).toEqual(['LICENCE_REJECTED']);
+  });
+
+  it('blocks when selfie / identity / licence are uploaded but not approved', () => {
+    const { evaluateMandatoryDocumentSlots } = require('../src/services/driverOnlineEligibility');
+    expect(
+      evaluateMandatoryDocumentSlots([
+        { slot: 'SELFIE', status: 'UPLOADED', reviewStatus: 'PENDING_REVIEW' },
+        { slot: 'IDENTITY_DOCUMENT', status: 'UPLOADED', reviewStatus: 'APPROVED' },
+        { slot: 'LICENCE', status: 'UPLOADED', reviewStatus: 'APPROVED' },
+      ]).map((r: any) => r.code)
+    ).toEqual(['DOCUMENTS_NOT_APPROVED']);
+    expect(
+      evaluateEliteDriverEligibility(
+        compliantEliteDriver({ documentReview: { selfie: { status: 'PENDING_REVIEW' }, identity: { status: 'APPROVED' }, licence: { status: 'APPROVED' }, prdp: { status: 'APPROVED' } } }),
+        activeDisc,
+        NOW
+      ).eligible
+    ).toBe(false);
+  });
+
+  it('blocks missing mandatory studio slots even when account is approved', () => {
+    const slots = [
+      { slot: 'SELFIE', status: 'MISSING', reviewStatus: null },
+      { slot: 'IDENTITY_DOCUMENT', status: 'UPLOADED', reviewStatus: 'APPROVED' },
+      { slot: 'LICENCE', status: 'UPLOADED', reviewStatus: 'APPROVED' },
+    ];
+    const result = evaluateEliteDriverEligibility(compliantEliteDriver(), activeDisc, NOW, slots);
+    expect(result.eligible).toBe(false);
+    expect(result.reasons.some((r) => r.code === 'DOCUMENTS_SELFIE_MISSING' || r.requirement === 'SELFIE')).toBe(true);
+  });
+
+  it('account approval alone never unlocks go-online without approved documents', () => {
+    const result = evaluateEliteDriverEligibility(
+      compliantEliteDriver({
+        verificationStatus: 'APPROVED',
+        selfiePath: 'driver_documents/x/selfie.jpg',
+        documentReview: {},
+        identityVerificationStatus: 'APPROVED',
+      }),
+      activeDisc,
+      NOW
+    );
+    expect(result.eligible).toBe(false);
+    expect(result.reasons.some((r) => r.requirement === 'SELFIE' || r.code === 'DOCUMENTS_NOT_APPROVED')).toBe(true);
   });
 
   it('blocks unapproved or too-old vehicles and suspended accounts', () => {
@@ -142,7 +209,7 @@ describe('Phase 3 server gates over the API (emulator)', () => {
 
   it('reports eligibility and refuses to go online with an expired disc (forced offline)', async () => {
     const uid = `${run}-expired`;
-    await db.collection('users').doc(uid).set(compliantEliteDriver({ isOnline: true }));
+    await seedCompliantEliteDriver(uid, { isOnline: true });
     await seedActiveDisc(uid, { status: 'EXPIRED', expiresAt: Date.now() - DAY });
 
     const check = await request(app).get('/api/v1/driver/online-eligibility').set(auth(uid));
@@ -179,7 +246,8 @@ describe('Phase 3 server gates over the API (emulator)', () => {
 
   it('blocks accept for a driver whose isOnline flag was set without passing the gate', async () => {
     const uid = `${run}-bypass`;
-    await db.collection('users').doc(uid).set(compliantEliteDriver({ isOnline: true }));
+    await seedCompliantEliteDriver(uid, { isOnline: true });
+    await db.collection('operatingDiscs').doc(`disc-${uid}`).delete();
     const tripId = `${run}-trip-bypass`;
     await seedTrip(tripId, 'standard');
     const res = await request(app).post(`/api/v1/trips/${tripId}/accept`).set(auth(uid)).send({});
@@ -188,6 +256,26 @@ describe('Phase 3 server gates over the API (emulator)', () => {
     expect(res.body.reasons.map((r: any) => r.code)).toEqual(['DISC_MISSING']);
     expect((await db.collection('users').doc(uid).get()).data()!.isOnline).toBe(false);
     expect((await db.collection('trips').doc(tripId).get()).data()!.status).toBe('REQUESTED');
+  });
+
+  it('blocks online when mandatory documents are only uploaded, not approved', async () => {
+    const uid = `${run}-docs-pending`;
+    await seedCompliantEliteDriver(uid);
+    for (const slot of ['SELFIE', 'IDENTITY_DOCUMENT', 'LICENCE']) {
+      await db.collection('users').doc(uid).collection('verificationStudio').doc(slot).set({
+        slot,
+        status: 'UPLOADED',
+        reviewStatus: 'PENDING_REVIEW',
+        uploadedAt: Date.now(),
+      });
+    }
+    const check = await request(app).get('/api/v1/driver/online-eligibility').set(auth(uid));
+    expect(check.status).toBe(200);
+    expect(check.body.eligible).toBe(false);
+    expect(check.body.reasons.every((r: any) => r.code === 'DOCUMENTS_NOT_APPROVED')).toBe(true);
+    const hb = await request(app).post('/api/v1/driver/heartbeat').set(auth(uid)).send({ isOnline: true });
+    expect(hb.status).toBe(403);
+    expect(hb.body.code).toBe('ONLINE_NOT_ELIGIBLE');
   });
 
   it('rechecks Female Only at accept', async () => {

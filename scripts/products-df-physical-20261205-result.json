@@ -1,0 +1,207 @@
+{
+  "meta": {
+    "api": "https://maximum-expressions-modification-hazards.trycloudflare.com/api/v1",
+    "runAt": "2026-12-05T07:30:39.552Z",
+    "health": {
+      "status": "healthy",
+      "timestamp": "2026-12-05T07:30:39.772Z",
+      "environment": "STAGING",
+      "legacyEnvironmentLabel": "NON_EMULATOR",
+      "projectId": "elitego-staging",
+      "stagingProjectIdConfigured": true,
+      "emulators": null,
+      "cors": {
+        "allowlistCount": 4,
+        "note": "Origins are not listed in health to reduce reconnaissance surface."
+      },
+      "payments": "SANDBOX_ONLY",
+      "liveChargingEnabled": false,
+      "paymentProviders": {
+        "liveChargingEnabled": false,
+        "globalMode": "SANDBOX_ONLY",
+        "rails": {
+          "CARD": {
+            "mode": "SANDBOX_ONLY",
+            "sandbox": {
+              "available": true,
+              "paths": [
+                "POST /taxi/membership/payments/initiate",
+                "POST /taxi/membership/payments/:id/confirm-sandbox",
+                "Elite Courier SANDBOX_AUTHORIZED → SANDBOX_CAPTURED"
+              ],
+              "note": "Sandbox IDs are prefixed sandbox_* — never treat as bank settlement."
+            },
+            "live": {
+              "credentialsPresent": false,
+              "env": [
+                "CARD_MERCHANT_ID",
+                "CARD_API_KEY",
+                "CARD_WEBHOOK_SECRET"
+              ],
+              "enabled": false,
+              "blockedReason": "LIVE_CHARGING_ENABLED=false (code gate)"
+            },
+            "webhookVerification": "HMAC-SHA256 via CARD_WEBHOOK_SECRET; reject if missing",
+            "idempotency": "Client idempotencyKey min 8 chars on initiate / cash-out / safety paths",
+            "reconciliation": "companyTripFinancials.markCompanyRevenueReconciled after provider settlement only",
+            "refunds": "Courier: requestCourierRefund → confirmCourierRefund (sandbox). Live refunds require PSP approval.",
+            "audit": "Payment status transitions written on delivery / membership docs; admin confirm required for refunds"
+          },
+          "PAYSHAP": {
+            "mode": "SANDBOX_ONLY",
+            "sandbox": {
+              "available": true,
+              "paths": [
+                "Membership / journey ELECTRONIC marked paymentSandbox — not a live PayShap rail"
+              ],
+              "note": "PayShap live is not activated. Sandbox labels only until PSP credentials + gate."
+            },
+            "live": {
+              "credentialsPresent": false,
+              "env": [
+                "PAYSHAP_CLIENT_ID",
+                "PAYSHAP_CLIENT_SECRET",
+                "PAYSHAP_WEBHOOK_SECRET"
+              ],
+              "enabled": false,
+              "blockedReason": "LIVE_CHARGING_ENABLED=false (code gate)"
+            },
+            "webhookVerification": "HMAC-SHA256 via PAYSHAP_WEBHOOK_SECRET; reject if missing",
+            "idempotency": "Same idempotency contracts as CARD where electronic checkout is used",
+            "reconciliation": "Do not mark RECONCILED without PSP confirmation",
+            "refunds": "Not live — do not invent PayShap refunds",
+            "audit": "paymentSandbox / paymentSandboxNote required on electronic trip docs"
+          },
+          "PAYSTACK": {
+            "provider": "PAYSTACK",
+            "mode": "DISABLED",
+            "secretConfigured": false,
+            "publicKeyConfigured": false,
+            "liveChargingEnabled": false,
+            "webhookPath": "/api/v1/payments/webhooks/paystack",
+            "note": "Set PAYSTACK_SECRET_KEY=sk_test_… for TEST MODE.",
+            "env": [
+              "PAYSTACK_SECRET_KEY",
+              "PAYSTACK_PUBLIC_KEY",
+              "PAYSTACK_CALLBACK_URL"
+            ]
+          }
+        },
+        "failedPaymentHandling": "Sandbox confirm failures return honest codes (INVALID_CHECKOUT_SECRET, EXPIRED, FAILED). Live paths must not silently succeed.",
+        "distinction": "Sandbox transactions use SANDBOX_* statuses and sandbox_* ids. Live requires LIVE_CHARGING_ENABLED + provider credentials + webhook verification.",
+        "note": "Real payments must not be enabled without provider approval and credentials. This module never flips the live gate."
+      },
+      "notifications": {
+        "sms": "UNAVAILABLE",
+        "push": "CREDENTIALS_PRESENT",
+        "email": "UNAVAILABLE",
+        "whatsapp": "UNAVAILABLE",
+        "deliveryClaimed": false,
+        "note": "SMS OTP BLOCKED: TWILIO env not configured. Do not fake SMS delivery. Email UNAVAILABLE: SMTP env not configured. WhatsApp UNAVAILABLE: WA_PHONE_NUMBER_ID / WA_ACCESS_TOKEN / WA_WEBHOOK_VERIFY_TOKEN not configured. Firebase project id or credentials are present. Delivery is not claimed until FCM returns a message id."
+      },
+      "maps": {
+        "mode": "PILOT_PUBLIC",
+        "phase": "PHASE_0_PROXY",
+        "paidProvidersActivated": false,
+        "mapLibreStatus": "EVALUATED_NOT_MIGRATED",
+        "placesEnabled": true,
+        "note": "Clients must call Elite Go API — not public Nominatim directly in release. HERE/Geoapify keys optional and not activated without founder approval."
+      }
+    },
+    "passengerAuth": {
+      "method": "password",
+      "localId": "e1sGppSDSjdqWbTB9RvRVWJkELH3"
+    },
+    "driverAuth": {
+      "method": "password",
+      "localId": "drqYky0cN1SpJb8Kj9YWVtDxMQX2"
+    },
+    "driverHeartbeat": {
+      "http": 500,
+      "json": {
+        "error": "Driver authorization error: 8 RESOURCE_EXHAUSTED: Quota exceeded."
+      }
+    },
+    "driverGps": {
+      "profileHttp": 404
+    }
+  },
+  "existingBefore": {
+    "D": {
+      "driverUid": null
+    },
+    "E1": {
+      "driverUid": null
+    },
+    "E2": {
+      "driverUid": null
+    },
+    "F1_cancelled": {
+      "driverUid": null
+    },
+    "F2_cancelled": {
+      "driverUid": null
+    }
+  },
+  "tests": {
+    "D_existing": {
+      "tripId": "9A9Qm9I7cKl8YsEyaL2J",
+      "before": {
+        "driverUid": null
+      },
+      "label": "D existing SCHEDULED +3h",
+      "listedInOffers": false,
+      "acceptHttp": 500,
+      "acceptError": {
+        "error": "Driver authorization error: 8 RESOURCE_EXHAUSTED: Quota exceeded."
+      }
+    },
+    "D_activate_create": {
+      "label": "D-activate test STANDARD scheduledFor=now+16min",
+      "createHttp": 0,
+      "scheduledFor": 1796456900792
+    },
+    "E1": {
+      "tripId": "6y46FIW8mG09Mf8FG8D1",
+      "label": "E1 SHARE",
+      "listedInOffers": false,
+      "acceptHttp": 500,
+      "acceptError": {
+        "error": "Driver authorization error: 8 RESOURCE_EXHAUSTED: Quota exceeded."
+      }
+    },
+    "E2": {
+      "tripId": "P3arPatP8B0cAPVCmUc8",
+      "before": {
+        "driverUid": null
+      },
+      "label": "E2 CITY_TO_CITY",
+      "listedInOffers": false,
+      "acceptHttp": 500,
+      "acceptError": {
+        "error": "Driver authorization error: 8 RESOURCE_EXHAUSTED: Quota exceeded."
+      }
+    },
+    "F1": {
+      "createHttp": 403,
+      "pinFlow": {
+        "error": {
+          "error": "8 RESOURCE_EXHAUSTED: Quota exceeded."
+        }
+      }
+    },
+    "F2": {
+      "createHttp": 403,
+      "pinFlow": {
+        "error": {
+          "error": "8 RESOURCE_EXHAUSTED: Quota exceeded."
+        }
+      }
+    }
+  },
+  "notificationLogs": {},
+  "dActivateLifecycleMeta": {
+    "waitedMs": 0,
+    "note": ""
+  }
+}

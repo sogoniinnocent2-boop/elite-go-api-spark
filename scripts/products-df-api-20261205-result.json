@@ -1,0 +1,210 @@
+{
+  "meta": {
+    "api": "https://maximum-expressions-modification-hazards.trycloudflare.com/api/v1",
+    "project": "elitego-staging",
+    "runAt": "2026-12-05T07:26:09.183Z",
+    "passengerAuth": {
+      "method": "password",
+      "localId": "e1sGppSDSjdqWbTB9RvRVWJkELH3"
+    },
+    "driverAuth": {
+      "method": "password",
+      "localId": "drqYky0cN1SpJb8Kj9YWVtDxMQX2"
+    },
+    "health": {
+      "status": "healthy",
+      "timestamp": "2026-12-05T07:26:12.920Z",
+      "environment": "STAGING",
+      "legacyEnvironmentLabel": "NON_EMULATOR",
+      "projectId": "elitego-staging",
+      "stagingProjectIdConfigured": true,
+      "emulators": null,
+      "cors": {
+        "allowlistCount": 4,
+        "note": "Origins are not listed in health to reduce reconnaissance surface."
+      },
+      "payments": "SANDBOX_ONLY",
+      "liveChargingEnabled": false,
+      "paymentProviders": {
+        "liveChargingEnabled": false,
+        "globalMode": "SANDBOX_ONLY",
+        "rails": {
+          "CARD": {
+            "mode": "SANDBOX_ONLY",
+            "sandbox": {
+              "available": true,
+              "paths": [
+                "POST /taxi/membership/payments/initiate",
+                "POST /taxi/membership/payments/:id/confirm-sandbox",
+                "Elite Courier SANDBOX_AUTHORIZED → SANDBOX_CAPTURED"
+              ],
+              "note": "Sandbox IDs are prefixed sandbox_* — never treat as bank settlement."
+            },
+            "live": {
+              "credentialsPresent": false,
+              "env": [
+                "CARD_MERCHANT_ID",
+                "CARD_API_KEY",
+                "CARD_WEBHOOK_SECRET"
+              ],
+              "enabled": false,
+              "blockedReason": "LIVE_CHARGING_ENABLED=false (code gate)"
+            },
+            "webhookVerification": "HMAC-SHA256 via CARD_WEBHOOK_SECRET; reject if missing",
+            "idempotency": "Client idempotencyKey min 8 chars on initiate / cash-out / safety paths",
+            "reconciliation": "companyTripFinancials.markCompanyRevenueReconciled after provider settlement only",
+            "refunds": "Courier: requestCourierRefund → confirmCourierRefund (sandbox). Live refunds require PSP approval.",
+            "audit": "Payment status transitions written on delivery / membership docs; admin confirm required for refunds"
+          },
+          "PAYSHAP": {
+            "mode": "SANDBOX_ONLY",
+            "sandbox": {
+              "available": true,
+              "paths": [
+                "Membership / journey ELECTRONIC marked paymentSandbox — not a live PayShap rail"
+              ],
+              "note": "PayShap live is not activated. Sandbox labels only until PSP credentials + gate."
+            },
+            "live": {
+              "credentialsPresent": false,
+              "env": [
+                "PAYSHAP_CLIENT_ID",
+                "PAYSHAP_CLIENT_SECRET",
+                "PAYSHAP_WEBHOOK_SECRET"
+              ],
+              "enabled": false,
+              "blockedReason": "LIVE_CHARGING_ENABLED=false (code gate)"
+            },
+            "webhookVerification": "HMAC-SHA256 via PAYSHAP_WEBHOOK_SECRET; reject if missing",
+            "idempotency": "Same idempotency contracts as CARD where electronic checkout is used",
+            "reconciliation": "Do not mark RECONCILED without PSP confirmation",
+            "refunds": "Not live — do not invent PayShap refunds",
+            "audit": "paymentSandbox / paymentSandboxNote required on electronic trip docs"
+          },
+          "PAYSTACK": {
+            "provider": "PAYSTACK",
+            "mode": "DISABLED",
+            "secretConfigured": false,
+            "publicKeyConfigured": false,
+            "liveChargingEnabled": false,
+            "webhookPath": "/api/v1/payments/webhooks/paystack",
+            "note": "Set PAYSTACK_SECRET_KEY=sk_test_… for TEST MODE.",
+            "env": [
+              "PAYSTACK_SECRET_KEY",
+              "PAYSTACK_PUBLIC_KEY",
+              "PAYSTACK_CALLBACK_URL"
+            ]
+          }
+        },
+        "failedPaymentHandling": "Sandbox confirm failures return honest codes (INVALID_CHECKOUT_SECRET, EXPIRED, FAILED). Live paths must not silently succeed.",
+        "distinction": "Sandbox transactions use SANDBOX_* statuses and sandbox_* ids. Live requires LIVE_CHARGING_ENABLED + provider credentials + webhook verification.",
+        "note": "Real payments must not be enabled without provider approval and credentials. This module never flips the live gate."
+      },
+      "notifications": {
+        "sms": "UNAVAILABLE",
+        "push": "CREDENTIALS_PRESENT",
+        "email": "UNAVAILABLE",
+        "whatsapp": "UNAVAILABLE",
+        "deliveryClaimed": false,
+        "note": "SMS OTP BLOCKED: TWILIO env not configured. Do not fake SMS delivery. Email UNAVAILABLE: SMTP env not configured. WhatsApp UNAVAILABLE: WA_PHONE_NUMBER_ID / WA_ACCESS_TOKEN / WA_WEBHOOK_VERIFY_TOKEN not configured. Firebase project id or credentials are present. Delivery is not claimed until FCM returns a message id."
+      },
+      "maps": {
+        "mode": "PILOT_PUBLIC",
+        "phase": "PHASE_0_PROXY",
+        "paidProvidersActivated": false,
+        "mapLibreStatus": "EVALUATED_NOT_MIGRATED",
+        "placesEnabled": true,
+        "note": "Clients must call Elite Go API — not public Nominatim directly in release. HERE/Geoapify keys optional and not activated without founder approval."
+      }
+    }
+  },
+  "tests": {
+    "D": {
+      "label": "Scheduled STANDARD Sandton→Rosebank ~+3h",
+      "fareQuoteStatus": 201,
+      "createStatus": 201,
+      "tripId": "JjIaVwUMSmHiDQEpYMeT",
+      "bookingReference": "EG-JJIAVWUM",
+      "apiStatusOnCreate": "SCHEDULED",
+      "getTripStatus": "SCHEDULED",
+      "firestoreStatus": "SCHEDULED",
+      "driverOfferListed": true,
+      "driverOffersCount": 1,
+      "matchingNote": "Radius is pickup distance from your location, not trip length. Priority offers use 1.5× your radius and Fast 1.25× versus Standard. Arrival time is not guaranteed.",
+      "nearbyStatus": 200,
+      "nearbyDriverCount": 0,
+      "driverGps": {
+        "lastKnownLocation": {
+          "speedMps": null,
+          "headingDegrees": 26.0365047454834,
+          "latitude": -25.5930617,
+          "longitude": 27.1674217,
+          "accuracyMeters": 2.299999952316284,
+          "receivedAt": 1796455596540,
+          "clientUpdatedAt": 1796455595873,
+          "updatedAt": 1796455596540
+        },
+        "matchingLocation": {
+          "latitude": -26.1076,
+          "longitude": 28.0567,
+          "receivedAt": 1796455573520,
+          "clientUpdatedAt": 1796455573010,
+          "updatedAt": 1796455573520
+        },
+        "isOnline": true
+      }
+    },
+    "E1": {
+      "label": "Scheduled SHARE seatsRequested=2",
+      "createStatus": 201,
+      "tripId": "wNVNtfJhRUGAOtfO16pM",
+      "apiStatusOnCreate": "SCHEDULED",
+      "rideProduct": "SHARE",
+      "shareStatus": "SEEKING_MATCH",
+      "firestoreStatus": "SCHEDULED"
+    },
+    "E2": {
+      "label": "Scheduled CITY_TO_CITY JHB→PTA",
+      "distanceKm": 52.84,
+      "createStatus": 201,
+      "tripId": "3C80i6zyB5CqLo8Fksj2",
+      "firestoreStatus": "SCHEDULED",
+      "departureCity": "Johannesburg",
+      "destinationCity": "Pretoria",
+      "tripCategory": "CITY_TO_CITY",
+      "driverOfferListed": true
+    },
+    "F1": {
+      "label": "Elite Send POST /passenger/elite-send",
+      "createStatus": 201,
+      "deliveryId": "TuQM6VXZKoFtO67IFC6z",
+      "bookingReference": "ES-E178D251",
+      "status": "SEARCHING_FOR_DRIVER",
+      "pinsOnCreate": {
+        "collectionPin": "6086",
+        "deliveryPin": "8304"
+      },
+      "pinsOnGet1": {
+        "collectionPin": "6086",
+        "deliveryPin": "8304"
+      },
+      "pinsOnGet2": {
+        "collectionPin": "6086",
+        "deliveryPin": "8304"
+      }
+    },
+    "F2": {
+      "label": "Elite Courier CARD + photoRefs path",
+      "createStatus": 201,
+      "deliveryId": "uGMWQ17hcNuuJYuGCGDi",
+      "status": "SEARCHING_FOR_DRIVER",
+      "paymentStatus": "SANDBOX_AUTHORIZED"
+    }
+  },
+  "driverHeartbeat": {
+    "status": 200,
+    "json": {
+      "ok": true
+    }
+  }
+}

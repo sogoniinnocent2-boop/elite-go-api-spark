@@ -821,7 +821,27 @@ export async function listVerificationStudio(driverUid: string) {
   const bySlot: Record<string, any> = {};
   for (const d of snap.docs) bySlot[d.id] = d.data();
   const registration = registrationDocuments(driverUid, user);
-  const approved = user.verificationStatus === 'APPROVED';
+  const review = user.documentReview ?? {};
+  const licence = user.licenceInfo ?? {};
+  /** Account approval must never auto-approve individual documents. */
+  const registrationReviewStatus = (slot: string): string => {
+    const fromReview =
+      slot === 'IDENTITY_DOCUMENT'
+        ? review.identity?.status
+        : slot === 'SELFIE'
+          ? review.selfie?.status
+          : slot === 'LICENCE'
+            ? review.licence?.status ?? licence.licenceReviewStatus
+            : slot === 'PRDP'
+              ? review.prdp?.status ?? licence.prdpReviewStatus
+              : null;
+    const raw = String(fromReview ?? '').toUpperCase();
+    if (raw === 'APPROVED' || raw === 'VERIFIED') return 'APPROVED';
+    if (raw === 'REJECTED' || raw === 'DOCS_REJECTED') return 'REJECTED';
+    if (raw === 'EXPIRED') return 'EXPIRED';
+    // Has a registration file but no individual approval → still pending.
+    return 'PENDING_REVIEW';
+  };
   return {
     slots: VERIFICATION_SLOTS.map((slot) => {
       const studio = bySlot[slot];
@@ -841,13 +861,13 @@ export async function listVerificationStudio(driverUid: string) {
           status: 'UPLOADED',
           storagePath: registration[slot],
           uploadedAt: null,
-          reviewStatus: approved ? 'APPROVED' : 'PENDING_REVIEW',
+          reviewStatus: registrationReviewStatus(slot),
           source: 'REGISTRATION',
         };
       }
       return { slot, status: 'MISSING', storagePath: null, uploadedAt: null, reviewStatus: null, source: null };
     }),
-    note: 'Uploads require Admin review. Confirmation does not auto-approve the driver.',
+    note: 'Uploads require Admin review. Confirmation does not auto-approve the driver. Account approval is not document approval.',
     consentRequired: true,
   };
 }

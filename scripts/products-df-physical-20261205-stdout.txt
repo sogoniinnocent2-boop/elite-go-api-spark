@@ -1,0 +1,65 @@
+﻿node : Error: 8 RESOURCE_EXHAUSTED: Quota exceeded.
+At C:\Users\cash\AppData\Local\Temp\ps-script-67dd48fd-4d50-47b4-9ebb-6926fbf71ae2.ps1:605 char:183
++ ... te-go-api"; node scripts/products-df-physical-20261205.cjs 2>&1 | Out ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Error: 8 RESOUR...Quota exceeded.:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+    at callErrorFromStatus 
+(C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@grpc\grpc-js\build\src\call.js:32:19)
+    at Object.onReceiveStatus (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@grpc\grp
+c-js\build\src\client.js:359:73)
+    at Object.onReceiveStatus (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@grpc\grp
+c-js\build\src\client-interceptors.js:327:181)
+    at C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@grpc\grpc-js\build\src\resolving
+-call.js:155:78
+    at process.processTicksAndRejections (node:internal/process/task_queues:85:11)
+for call at
+    at ServiceClientImpl.makeServerStreamRequest (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\nod
+e_modules\@grpc\grpc-js\build\src\client.js:342:32)
+    at ServiceClientImpl.<anonymous> (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@g
+rpc\grpc-js\build\src\make-client.js:105:19)
+    at C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src
+\v1\firestore_client.js:242:33
+    at C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\google-gax\build\src\streamingCal
+ls\streamingApiCaller.js:38:28
+    at C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\google-gax\build\src\normalCalls\
+timeout.js:44:16
+    at Object.request (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\google-gax\build\
+src\streamingCalls\streaming.js:234:40)
+    at makeRequest 
+(C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\retry-request\index.js:159:28)
+    at retryRequest 
+(C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\retry-request\index.js:119:5)
+    at StreamProxy.setStream (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\google-gax
+\build\src\streamingCalls\streaming.js:225:37)
+    at StreamingApiCaller.call (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\google-g
+ax\build\src\streamingCalls\streamingApiCaller.js:54:16)
+Caused by: Error
+    at C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src
+\index.js:1040:27
+    at C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src
+\telemetry\enabled-trace-util.js:110:30
+    at NoopContextManager.with (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentel
+emetry\api\dist\context\NoopContextManager.cjs:8:13)
+    at ContextAPI.with (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@opentelemetry\a
+pi\dist\api\context.cjs:46:40)
+    at NoopTracer.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@open
+telemetry\api\dist\trace\NoopTracer.cjs:35:25)
+    at ProxyTracer.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@ope
+ntelemetry\api\dist\trace\ProxyTracer.cjs:20:18)
+    at EnabledTraceUtil.startActiveSpan (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules
+\@google-cloud\firestore\build\src\telemetry\enabled-trace-util.js:102:28)
+    at Firestore.getAll (C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\f
+irestore\build\src\index.js:1031:32)
+    at C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src
+\reference\document-reference.js:182:36
+    at C:\Users\cash\OneDrive\Desktop\AndroidStudioProjects\elite-go-api\node_modules\@google-cloud\firestore\build\src
+\telemetry\enabled-trace-util.js:110:30 {
+  code: 8,
+  details: 'Quota exceeded.',
+  metadata: Metadata {
+    internalRepr: Map(1) { 'x-debug-tracking-id' => [Array] },
+    options: {}
+  }
+}
