@@ -11,8 +11,11 @@ export const BRAND = {
   product: 'Elite Go',
   company: 'The Elite Crew (Pty) Ltd',
   shortMark: 'Elite Go (TEC)',
-  /** Approved founder identity. Never expand this to the full legal name in templates. */
-  founderName: 'I.M Sogoni',
+  /**
+ * Approved personal introduction — initials only. Never expand to a full legal name
+ * in emails, PDFs, receipts, statements or public documents.
+ */
+  founderName: 'Mr I.M. Sogoni',
   founderTitle: 'Founder',
   passengerTagline: 'Your Journey, Our Priority.',
   driverTagline: 'Your Journey, Our Priority.',
@@ -20,20 +23,33 @@ export const BRAND = {
 } as const;
 
 /**
- * Approved founder signature block (Section 3.1). Identical across every Elite Go template,
- * welcome email, statement and PDF so the founder identity never drifts.
+ * Default customer-facing signature (M30). Company brand only — no personal name.
+ */
+export function companySignatureLines(): string[] {
+  return [
+    'Kind regards,',
+    '',
+    BRAND.product,
+    BRAND.company,
+    'The Elite Crew',
+    '',
+    'Official Elite Go communication.',
+  ];
+}
+
+/**
+ * Use only when a personal introduction is specifically required.
+ * Always initials form: Mr I.M. Sogoni — never a full legal name.
  */
 export function founderSignatureLines(): string[] {
   return [
     'Kind regards,',
     '',
     BRAND.founderName,
-    BRAND.founderTitle,
+    BRAND.product,
     BRAND.company,
-    'Elite Go',
     '',
-    BRAND.shortMark,
-    BRAND.passengerTagline,
+    'Official Elite Go communication.',
   ];
 }
 

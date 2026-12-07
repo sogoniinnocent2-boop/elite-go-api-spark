@@ -7,20 +7,29 @@ import { evaluateEliteDriverEligibility } from '../src/services/driverOnlineElig
 import { findMallEntrances, SA_MALL_ENTRANCES } from '../src/services/maps/placesCategories';
 import { getAnnualPeriod, getDailyPeriod } from '../src/services/statementService';
 
-describe('Vehicle class eligibility (Small car, Seven-seater, Minibus)', () => {
-  test('classifies small cars, 7-seaters, and minibuses accurately', () => {
+describe('Vehicle class eligibility (Small car, Six-seater, Seven-seater, Minibus)', () => {
+  test('classifies small cars, 6-seaters, 7-seaters, and minibuses accurately', () => {
     expect(classifyVehicleClass({ seatCapacity: 4 })).toBe('SMALL_CAR');
+    expect(classifyVehicleClass({ seatCapacity: 5 })).toBe('SMALL_CAR');
+    expect(classifyVehicleClass({ seatCapacity: 6 })).toBe('SIX_SEATER');
+    expect(classifyVehicleClass({ vehicleClass: 'SIX_SEATER' })).toBe('SIX_SEATER');
     expect(classifyVehicleClass({ seatCapacity: 7 })).toBe('SEVEN_SEATER');
     expect(classifyVehicleClass({ vehicleClass: 'SEVEN_SEATER' })).toBe('SEVEN_SEATER');
     expect(classifyVehicleClass({ seatCapacity: 15 })).toBe('MINIBUS');
+    expect(classifyVehicleClass({ vehicleClass: 'QUANTUM' })).toBe('MINIBUS');
     expect(classifyVehicleClass({ vehicleClass: 'MINIBUS' })).toBe('MINIBUS');
   });
 
-  test('7-seaters are eligible for BOTH Driver and Taxi; minibuses are Taxi-only', () => {
+  test('6-seaters and 7-seaters are eligible for BOTH Driver and Taxi; small cars taxi=NO; minibuses Taxi-only', () => {
     expect(vehicleEligibilityForService('SMALL_CAR')).toEqual({
       vehicleClass: 'SMALL_CAR',
       driverEligible: true,
       taxiEligible: false,
+    });
+    expect(vehicleEligibilityForService('SIX_SEATER')).toEqual({
+      vehicleClass: 'SIX_SEATER',
+      driverEligible: true,
+      taxiEligible: true,
     });
     expect(vehicleEligibilityForService('SEVEN_SEATER')).toEqual({
       vehicleClass: 'SEVEN_SEATER',
@@ -39,6 +48,13 @@ describe('Vehicle class eligibility (Small car, Seven-seater, Minibus)', () => {
       role: 'DRIVER',
       verificationStatus: 'APPROVED',
       identityVerificationStatus: 'APPROVED',
+      selfiePath: 'drivers/test/selfie.jpg',
+      documentReview: {
+        selfie: { status: 'APPROVED' },
+        identity: { status: 'APPROVED' },
+        licence: { status: 'APPROVED' },
+        prdp: { status: 'APPROVED' },
+      },
       licenceInfo: {
         licenceNumber: 'L12345',
         expiryDate: '2030-01-01',
@@ -61,6 +77,12 @@ describe('Vehicle class eligibility (Small car, Seven-seater, Minibus)', () => {
       discs
     );
     expect(sevenSeater.eligible).toBe(true);
+
+    const sixSeater = evaluateEliteDriverEligibility(
+      { ...baseDriver, vehicleSeatCapacity: 6 },
+      discs
+    );
+    expect(sixSeater.eligible).toBe(true);
 
     const minibus = evaluateEliteDriverEligibility(
       { ...baseDriver, vehicleSeatCapacity: 15 },

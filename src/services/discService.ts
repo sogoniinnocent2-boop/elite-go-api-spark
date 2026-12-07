@@ -469,6 +469,65 @@ export async function generateDiscPDF(disc: OperatingDisc): Promise<Buffer> {
          22, 365, { width: 550, align: 'left' }
        );
 
+    // ── Page 2: circular printable Operating Disc artwork (with cutting guide) ──
+    doc.addPage({ size: 'A4', margins: { top: 36, left: 36, right: 36, bottom: 36 } });
+    const pageW = doc.page.width;
+    const pageH = doc.page.height;
+    doc.rect(0, 0, pageW, pageH).fill('#FFFFFF');
+
+    doc.fillColor(EG_BLACK).fontSize(14).font('Helvetica-Bold')
+      .text('Elite Go Operating Disc — Print & Cut', 36, 40, { width: pageW - 72, align: 'center' });
+    doc.fillColor('#4B5563').fontSize(9).font('Helvetica')
+      .text(
+        'Circular Elite Go platform identifier. Not a government operating permit. Cut along the outer dashed circle.',
+        48,
+        62,
+        { width: pageW - 96, align: 'center' }
+      );
+
+    const cx = pageW / 2;
+    const cy = pageH / 2 + 10;
+    const outerR = 190; // ~67mm radius — printable sticker size with white margin
+    const cutR = 175;
+    const innerR = 155;
+
+    // White margin / cutting guide
+    doc.save();
+    doc.circle(cx, cy, outerR).lineWidth(0.8).dash(4, { space: 3 }).strokeColor('#9CA3AF').stroke();
+    doc.restore();
+
+    // Disc face
+    doc.circle(cx, cy, cutR).fill(EG_BLACK);
+    doc.circle(cx, cy, cutR).lineWidth(3).strokeColor(EG_GREEN).stroke();
+    doc.circle(cx, cy, innerR).lineWidth(1).strokeColor('#1F2933').stroke();
+
+    doc.fillColor(EG_GREEN).fontSize(22).font('Helvetica-Bold')
+      .text('ELITE GO', cx - 90, cy - 70, { width: 180, align: 'center' });
+    doc.fillColor('#9DB0A5').fontSize(8).font('Helvetica')
+      .text('THE ELITE CREW (PTY) LTD', cx - 100, cy - 44, { width: 200, align: 'center' });
+    doc.fillColor('#F0F5F2').fontSize(16).font('Helvetica-Bold')
+      .text(disc.discNumber, cx - 110, cy - 18, { width: 220, align: 'center' });
+    doc.fillColor('#9DB0A5').fontSize(9).font('Helvetica')
+      .text(disc.vehicleRegNumber, cx - 100, cy + 8, { width: 200, align: 'center' });
+    doc.fillColor('#687C70').fontSize(8).font('Helvetica')
+      .text(
+        `Valid to ${new Date(disc.expiresAt).toLocaleDateString('en-ZA', { timeZone: 'Africa/Johannesburg' })} · ${disc.status}`,
+        cx - 120,
+        cy + 28,
+        { width: 240, align: 'center' }
+      );
+    doc.fillColor('#4B5563').fontSize(7).font('Helvetica')
+      .text('Platform identification only — not a regulatory permit',
+        cx - 130, cy + 52, { width: 260, align: 'center' });
+
+    doc.fillColor('#6B7280').fontSize(8).font('Helvetica')
+      .text(
+        `Ref ${disc.discNumber} · Issued ${new Date(disc.issuedAt).toLocaleDateString('en-ZA', { timeZone: 'Africa/Johannesburg' })} · Page 2 of 2`,
+        36,
+        pageH - 48,
+        { width: pageW - 72, align: 'center' }
+      );
+
     doc.end();
   });
 }

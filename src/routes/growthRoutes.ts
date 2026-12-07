@@ -18,6 +18,11 @@ router.post('/driver/care/assistance', authenticate, requireDriver(), growthMuta
 router.get('/passenger/dashboard', authenticate, requirePassenger(), ctrl.getPassengerDashboard);
 router.post('/passenger/promo-preview', authenticate, requirePassenger(), ctrl.postPassengerPromoPreview);
 
+// M28 hourly campaign announcement (role-aware; at most one)
+router.get('/announcements/eligible', authenticate, ctrl.getEligibleAnnouncement);
+router.get('/driver/announcements/eligible', authenticate, requireDriver(), ctrl.getEligibleAnnouncement);
+router.get('/passenger/announcements/eligible', authenticate, requirePassenger(), ctrl.getEligibleAnnouncement);
+
 // Shared Referral Claim & POPIA Marketing Consent
 router.post('/referrals/validate', referralValidateLimiter, ctrl.postValidateReferral);
 router.post('/referrals/claim', authenticate, growthMutationLimiter, ctrl.postClaimReferral);
@@ -30,6 +35,7 @@ router.post('/marketing/unsubscribe', authenticate, (req, res) => {
 // Admin Growth & Financial Controls (Part 7)
 router.get('/admin/config', authenticate, growthAdmin, ctrl.adminGetGrowthConfig);
 router.put('/admin/config', authenticate, growthAdmin, growthMutationLimiter, ctrl.adminPutGrowthConfig);
+router.get('/admin/campaign-templates', authenticate, growthAdmin, ctrl.adminGetGrowthCampaignTemplates);
 router.get('/admin/campaigns', authenticate, growthAdmin, ctrl.adminGetGrowthCampaigns);
 router.post('/admin/campaigns', authenticate, growthAdmin, growthMutationLimiter, ctrl.adminPostGrowthCampaign);
 router.patch('/admin/campaigns/:campaignId', authenticate, growthAdmin, growthMutationLimiter, ctrl.adminPatchGrowthCampaign);

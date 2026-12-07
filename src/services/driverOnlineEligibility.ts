@@ -321,11 +321,19 @@ export async function checkEliteDriverOnlineEligibility(
   if (!profile || profile.role !== 'DRIVER') {
     return evaluateEliteDriverEligibility(profile, []);
   }
-  const [discs, studioSlots] = await Promise.all([
+  const [discs, studioSlots, identityChallengeReason] = await Promise.all([
     loadDriverDiscs(driverUid),
     loadMandatoryDocumentSlots(driverUid),
+    import('./identityChallengeService')
+      .then((m) => m.loadIdentityChallengeEligibilityReason(driverUid))
+      .catch(() => null),
   ]);
-  return evaluateEliteDriverEligibility(profile, discs, Date.now(), studioSlots);
+  const base = evaluateEliteDriverEligibility(profile, discs, Date.now(), studioSlots);
+  if (identityChallengeReason) {
+    base.reasons.push(identityChallengeReason);
+    base.eligible = false;
+  }
+  return base;
 }
 
 /** Server-side offline switch used when a requirement lapses while a driver is online. */

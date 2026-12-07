@@ -20,6 +20,8 @@ import elitePlayRoutes from './routes/elitePlayRoutes';
 import driverAlertsRoutes from './routes/driverAlertsRoutes';
 import adminPlatformRoutes from './routes/adminPlatformRoutes';
 import growthRoutes from './routes/growthRoutes';
+import driverOtpRoutes from './routes/driverOtpRoutes';
+import identityChallengeRoutes from './routes/identityChallengeRoutes';
 import { identityRouter, adminIdentityRouter } from './routes/identityRoutes';
 import { publicResolverLimiter } from './middleware/rateLimiter';
 import { trackEliteCourier } from './controllers/eliteSendController';
@@ -116,12 +118,14 @@ app.use('/api/v1/driver', driverPortalRoutes);
 app.use('/api/v1/driver', driverExperienceRoutes);
 app.use('/api/v1/driver', driverExcellenceRoutes);
 app.use('/api/v1/driver', driverExpansionRoutes);
+app.use('/api/v1/driver/identity-shield', identityChallengeRoutes);
 app.use('/api/v1/taxi', taxiRoutes);
 app.use('/api/v1/maps', mapsRoutes);
 app.use('/api/v1/driver', driverAlertsRoutes);
 app.use('/api/v1/play', elitePlayRoutes);
 app.use('/api/v1/admin/platform', adminPlatformRoutes);
 app.use('/api/v1/growth', growthRoutes);
+app.use('/api/v1/auth/otp', driverOtpRoutes);
 app.get('/api/v1/elite-courier/track/:token', publicResolverLimiter, trackEliteCourier);
 
 // 404 handler

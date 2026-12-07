@@ -1,12 +1,24 @@
 /**
- * Provider-independent SMS / email adapters for taxi invites.
+ * Provider-independent SMS / email adapters for taxi invites and OTP.
  *
  * Honesty rules:
  * - Never claim DELIVERED without a provider confirmation field.
  * - Missing TWILIO_* / SMTP_* → Unavailable*Provider → UNAVAILABLE.
- * - Credentials present still do NOT send paid traffic in this module;
- *   DryRun* adapters return QUEUED with evidence DRY_RUN_NO_NETWORK.
+ * - Credentials present still use DryRun* unless LIVE_SEND (or OTP_LIVE_SEND) is explicitly "1".
+ * - EMULATOR_PILOT never live-sends unless OTP_LIVE_SEND_FORCE=1.
  */
+
+export function liveSendAuthorized(purpose: 'OTP' | 'INVITE' | 'GENERAL' = 'GENERAL'): boolean {
+  const eliteEnv = String(process.env.ELITE_ENV || '').toUpperCase();
+  const live =
+    process.env.LIVE_SEND === '1' ||
+    (purpose === 'OTP' && process.env.OTP_LIVE_SEND === '1');
+  if (!live) return false;
+  if (eliteEnv === 'EMULATOR_PILOT' && process.env.OTP_LIVE_SEND_FORCE !== '1') {
+    return false;
+  }
+  return true;
+}
 
 export type DeliveryChannelStatus = 'UNAVAILABLE' | 'QUEUED' | 'FAILED';
 
@@ -138,15 +150,99 @@ export class DryRunEmailProvider implements EmailProvider {
   }
 }
 
-export function resolveSmsProvider(): SmsProvider {
-  if (!twilioEnvPresent()) return new UnavailableSmsProvider();
-  // Paid Twilio send remains BLOCKED until explicitly activated in a later task.
-  return new DryRunSmsProvider();
+/** Twilio Messages API via HTTPS — used only when LIVE_SEND authorised. */
+export class LiveTwilioSmsProvider implements SmsProvider {
+  readonly name = 'twilio-live';
+  private readonly timeoutMs: number;
+
+  constructor(timeoutMs = Number(process.env.TWILIO_TIMEOUT_MS || 12_000)) {
+    this.timeoutMs = Math.max(3_000, Math.min(60_000, timeoutMs || 12_000));
+  }
+
+  async send(message: SmsMessage): Promise<DeliveryResult> {
+    const sid = String(process.env.TWILIO_ACCOUNT_SID || '').trim();
+    const token = String(process.env.TWILIO_AUTH_TOKEN || '').trim();
+    const from = String(process.env.TWILIO_FROM_NUMBER || '').trim();
+    if (!sid || !token || !from) {
+      return {
+        status: 'UNAVAILABLE',
+        provider: this.name,
+        providerConfirmation: null,
+        evidence: 'TWILIO_ENV_MISSING',
+        errorMessage: 'Twilio credentials incomplete.',
+      };
+    }
+    const url = `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Messages.json`;
+    const body = new URLSearchParams({
+      To: message.to,
+      From: from,
+      Body: message.body,
+    });
+    const auth = Buffer.from(`${sid}:${token}`).toString('base64');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${auth}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body,
+        signal: controller.signal,
+      });
+      const text = await res.text();
+      let json: any = null;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        /* non-json */
+      }
+      if (!res.ok) {
+        return {
+          status: 'FAILED',
+          provider: this.name,
+          providerConfirmation: null,
+          evidence: `TWILIO_HTTP_${res.status}`,
+          errorMessage: String(json?.message || `Twilio HTTP ${res.status}`).slice(0, 200),
+        };
+      }
+      const confirmation = String(json?.sid || '').trim() || null;
+      return {
+        status: 'QUEUED',
+        provider: this.name,
+        providerConfirmation: confirmation,
+        evidence: confirmation
+          ? `TWILIO_ACCEPTED sid=${confirmation.slice(0, 8)}… to=${maskPhone(message.to)}`
+          : `TWILIO_ACCEPTED to=${maskPhone(message.to)}`,
+        errorMessage: null,
+      };
+    } catch (err: any) {
+      const aborted = err?.name === 'AbortError';
+      return {
+        status: 'FAILED',
+        provider: this.name,
+        providerConfirmation: null,
+        evidence: aborted ? 'TWILIO_TIMEOUT' : 'TWILIO_NETWORK_ERROR',
+        errorMessage: aborted ? 'Twilio request timed out.' : 'Twilio network error.',
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 }
 
-export function resolveEmailProvider(): EmailProvider {
+export function resolveSmsProvider(purpose: 'OTP' | 'INVITE' | 'GENERAL' = 'GENERAL'): SmsProvider {
+  if (!twilioEnvPresent()) return new UnavailableSmsProvider();
+  if (!liveSendAuthorized(purpose)) return new DryRunSmsProvider();
+  return new LiveTwilioSmsProvider();
+}
+
+export function resolveEmailProvider(purpose: 'OTP' | 'INVITE' | 'GENERAL' = 'GENERAL'): EmailProvider {
   if (!smtpEnvPresent()) return new UnavailableEmailProvider();
-  // Paid SMTP send remains BLOCKED until explicitly activated in a later task.
+  if (!liveSendAuthorized(purpose)) return new DryRunEmailProvider();
+  // SMTP live transport remains via emailService Resend/SendGrid when EMAIL_PROVIDER is set.
+  // This taxi adapter stays dry-run for invite SMTP unless a dedicated live SMTP is added.
   return new DryRunEmailProvider();
 }
 

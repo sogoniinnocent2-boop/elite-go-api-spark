@@ -1,6 +1,7 @@
 /**
  * Admin-configurable rules and Growth / Month-End campaigns (Firestore backed).
  * Never hardcodes Week 3/4 dates — admin configures explicit startsAt/endsAt windows & budgets.
+ * M29: cash welcome cannot be activated until cashWelcomePolicyConflictResolved=true.
  */
 
 import crypto from 'crypto';
@@ -8,19 +9,43 @@ import { FieldValue } from 'firebase-admin/firestore';
 import { db } from '../../config/firebase';
 import {
   DEFAULT_GROWTH_CONFIG,
+  DEFAULT_MID_MONTH_MOMENTUM,
+  GROWTH_CAMPAIGN_TEMPLATES,
   GrowthCampaign,
   GrowthCampaignKind,
   GrowthProgramConfig,
+  MidMonthMomentumTiers,
 } from './growthPolicy';
 
 const CONFIG_COLLECTION = 'growthConfig';
 const CONFIG_DOC_ID = 'programs';
 const CAMPAIGNS_COLLECTION = 'growthCampaigns';
 
+function normalizeMidMonth(raw: unknown): MidMonthMomentumTiers {
+  const base = { ...DEFAULT_MID_MONTH_MOMENTUM };
+  if (!raw || typeof raw !== 'object') return base;
+  const o = raw as Record<string, unknown>;
+  const intOr = (v: unknown, fallback: number) =>
+    Number.isInteger(v) && (v as number) >= 0 ? (v as number) : fallback;
+  return {
+    bronzeTrips: intOr(o.bronzeTrips, base.bronzeTrips),
+    silverTrips: intOr(o.silverTrips, base.silverTrips),
+    goldTrips: intOr(o.goldTrips, base.goldTrips),
+    bronzeRewardCents: intOr(o.bronzeRewardCents, base.bronzeRewardCents),
+    silverRewardCents: intOr(o.silverRewardCents, base.silverRewardCents),
+    goldRewardCents: intOr(o.goldRewardCents, base.goldRewardCents),
+  };
+}
+
 export async function getGrowthConfig(): Promise<GrowthProgramConfig> {
   const snap = await db.collection(CONFIG_COLLECTION).doc(CONFIG_DOC_ID).get();
-  if (!snap.exists) return { ...DEFAULT_GROWTH_CONFIG };
-  return { ...DEFAULT_GROWTH_CONFIG, ...(snap.data() as Partial<GrowthProgramConfig>) };
+  if (!snap.exists) return { ...DEFAULT_GROWTH_CONFIG, midMonthMomentum: { ...DEFAULT_MID_MONTH_MOMENTUM } };
+  const data = snap.data() as Partial<GrowthProgramConfig>;
+  return {
+    ...DEFAULT_GROWTH_CONFIG,
+    ...data,
+    midMonthMomentum: normalizeMidMonth(data.midMonthMomentum ?? DEFAULT_MID_MONTH_MOMENTUM),
+  };
 }
 
 export async function updateGrowthConfig(
@@ -28,6 +53,25 @@ export async function updateGrowthConfig(
   patch: Partial<GrowthProgramConfig>
 ): Promise<GrowthProgramConfig> {
   const current = await getGrowthConfig();
+
+  // Cash welcome protection: cannot enable cash welcome until conflict flag is true.
+  const nextCashConflictResolved =
+    typeof patch.cashWelcomePolicyConflictResolved === 'boolean'
+      ? patch.cashWelcomePolicyConflictResolved
+      : current.cashWelcomePolicyConflictResolved;
+  let nextCashEnabled =
+    typeof patch.passengerWelcomeCashEnabled === 'boolean'
+      ? patch.passengerWelcomeCashEnabled
+      : current.passengerWelcomeCashEnabled;
+  if (nextCashEnabled && !nextCashConflictResolved) {
+    throw Object.assign(
+      new Error(
+        'Cash welcome cannot be activated until cashWelcomePolicyConflictResolved=true (policy conflict unresolved).'
+      ),
+      { status: 400, code: 'CASH_WELCOME_POLICY_BLOCKED' }
+    );
+  }
+
   const next: GrowthProgramConfig = {
     ...current,
     ...(typeof patch.newDriverEnabled === 'boolean' ? { newDriverEnabled: patch.newDriverEnabled } : {}),
@@ -38,6 +82,12 @@ export async function updateGrowthConfig(
     patch.newDriverCardRewardPercent >= 0 &&
     patch.newDriverCardRewardPercent <= 50
       ? { newDriverCardRewardPercent: patch.newDriverCardRewardPercent }
+      : {}),
+    ...(typeof patch.newDriverCountCardTripsOnly === 'boolean'
+      ? { newDriverCountCardTripsOnly: patch.newDriverCountCardTripsOnly }
+      : {}),
+    ...(patch.newDriverBonusBase === 'GROSS_FARE' || patch.newDriverBonusBase === 'DRIVER_NET'
+      ? { newDriverBonusBase: patch.newDriverBonusBase }
       : {}),
     ...(Number.isInteger(patch.newDriverMaxRewardPerTripCents) && (patch.newDriverMaxRewardPerTripCents ?? 0) >= 0
       ? { newDriverMaxRewardPerTripCents: patch.newDriverMaxRewardPerTripCents! }
@@ -50,6 +100,28 @@ export async function updateGrowthConfig(
       : {}),
     ...(typeof patch.newDriverRequireVerified === 'boolean'
       ? { newDriverRequireVerified: patch.newDriverRequireVerified }
+      : {}),
+
+    ...(typeof patch.elitePayChampionEnabled === 'boolean'
+      ? { elitePayChampionEnabled: patch.elitePayChampionEnabled }
+      : {}),
+    ...(Number.isInteger(patch.elitePayChampionTripTarget) && (patch.elitePayChampionTripTarget ?? 0) >= 1
+      ? { elitePayChampionTripTarget: patch.elitePayChampionTripTarget! }
+      : {}),
+    ...(typeof patch.elitePayChampionRewardPercent === 'number' &&
+    patch.elitePayChampionRewardPercent >= 0 &&
+    patch.elitePayChampionRewardPercent <= 50
+      ? { elitePayChampionRewardPercent: patch.elitePayChampionRewardPercent }
+      : {}),
+    ...(patch.elitePayChampionBonusBase === 'GROSS_FARE' || patch.elitePayChampionBonusBase === 'DRIVER_NET'
+      ? { elitePayChampionBonusBase: patch.elitePayChampionBonusBase }
+      : {}),
+    ...(Number.isInteger(patch.elitePayChampionMaxRewardPerTripCents) &&
+    (patch.elitePayChampionMaxRewardPerTripCents ?? 0) >= 0
+      ? { elitePayChampionMaxRewardPerTripCents: patch.elitePayChampionMaxRewardPerTripCents! }
+      : {}),
+    ...(patch.elitePayChampionMaxTotalRewardCents !== undefined
+      ? { elitePayChampionMaxTotalRewardCents: patch.elitePayChampionMaxTotalRewardCents }
       : {}),
 
     ...(typeof patch.driverReferralEnabled === 'boolean' ? { driverReferralEnabled: patch.driverReferralEnabled } : {}),
@@ -68,9 +140,23 @@ export async function updateGrowthConfig(
     ...(Number.isInteger(patch.driverReferralMaxPerTripCents) && (patch.driverReferralMaxPerTripCents ?? 0) >= 0
       ? { driverReferralMaxPerTripCents: patch.driverReferralMaxPerTripCents! }
       : {}),
+    ...(typeof patch.driverReferralFlatRewardEnabled === 'boolean'
+      ? { driverReferralFlatRewardEnabled: patch.driverReferralFlatRewardEnabled }
+      : {}),
+    ...(Number.isInteger(patch.driverReferralFlatRewardCents) && (patch.driverReferralFlatRewardCents ?? 0) >= 0
+      ? { driverReferralFlatRewardCents: patch.driverReferralFlatRewardCents! }
+      : {}),
 
     ...(typeof patch.passengerWelcomeEnabled === 'boolean'
       ? { passengerWelcomeEnabled: patch.passengerWelcomeEnabled }
+      : {}),
+    ...(typeof patch.passengerWelcomeElitePayPercent === 'number' &&
+    patch.passengerWelcomeElitePayPercent >= 0 &&
+    patch.passengerWelcomeElitePayPercent <= 100
+      ? { passengerWelcomeElitePayPercent: patch.passengerWelcomeElitePayPercent }
+      : {}),
+    ...(Number.isInteger(patch.passengerWelcomeElitePayLimit) && (patch.passengerWelcomeElitePayLimit ?? 0) >= 0
+      ? { passengerWelcomeElitePayLimit: patch.passengerWelcomeElitePayLimit! }
       : {}),
     ...(typeof patch.passengerWelcomeCardPercent === 'number' &&
     patch.passengerWelcomeCardPercent >= 0 &&
@@ -80,6 +166,7 @@ export async function updateGrowthConfig(
     ...(Number.isInteger(patch.passengerWelcomeCardLimit) && (patch.passengerWelcomeCardLimit ?? 0) >= 0
       ? { passengerWelcomeCardLimit: patch.passengerWelcomeCardLimit! }
       : {}),
+    passengerWelcomeCashEnabled: nextCashEnabled,
     ...(typeof patch.passengerWelcomeCashPercent === 'number' &&
     patch.passengerWelcomeCashPercent >= 0 &&
     patch.passengerWelcomeCashPercent <= 100
@@ -95,6 +182,7 @@ export async function updateGrowthConfig(
     ...(patch.passengerWelcomeExpiryDays !== undefined
       ? { passengerWelcomeExpiryDays: patch.passengerWelcomeExpiryDays }
       : {}),
+    cashWelcomePolicyConflictResolved: nextCashConflictResolved,
 
     ...(typeof patch.passengerReferralEnabled === 'boolean'
       ? { passengerReferralEnabled: patch.passengerReferralEnabled }
@@ -110,7 +198,8 @@ export async function updateGrowthConfig(
     ...(Array.isArray(patch.passengerReferralAllowedMethods)
       ? {
           passengerReferralAllowedMethods: patch.passengerReferralAllowedMethods.filter(
-            (m): m is 'CARD' | 'CASH' | 'PAYSHAP' => m === 'CARD' || m === 'CASH' || m === 'PAYSHAP'
+            (m): m is 'CARD' | 'CASH' | 'PAYSHAP' | 'ELITE_PAY' =>
+              m === 'CARD' || m === 'CASH' || m === 'PAYSHAP' || m === 'ELITE_PAY'
           ),
         }
       : {}),
@@ -148,6 +237,12 @@ export async function updateGrowthConfig(
     ...(Array.isArray(patch.driverLoyaltyTiers) && patch.driverLoyaltyTiers.length > 0
       ? { driverLoyaltyTiers: patch.driverLoyaltyTiers }
       : {}),
+    ...(typeof patch.midMonthMomentumEnabled === 'boolean'
+      ? { midMonthMomentumEnabled: patch.midMonthMomentumEnabled }
+      : {}),
+    ...(patch.midMonthMomentum !== undefined
+      ? { midMonthMomentum: normalizeMidMonth(patch.midMonthMomentum) }
+      : {}),
     ...(Number.isInteger(patch.emergencyAssistanceMaxCents) &&
     (patch.emergencyAssistanceMaxCents ?? 0) >= 0
       ? { emergencyAssistanceMaxCents: patch.emergencyAssistanceMaxCents! }
@@ -158,6 +253,13 @@ export async function updateGrowthConfig(
       : {}),
     ...(typeof patch.monthEndDispatchPrioritySupported === 'boolean'
       ? { monthEndDispatchPrioritySupported: patch.monthEndDispatchPrioritySupported }
+      : {}),
+    ...(Number.isInteger(patch.announcementClientCooldownMinutes) &&
+    (patch.announcementClientCooldownMinutes ?? 0) >= 1
+      ? { announcementClientCooldownMinutes: patch.announcementClientCooldownMinutes! }
+      : {}),
+    ...(Number.isInteger(patch.announcementVisibleSeconds) && (patch.announcementVisibleSeconds ?? 0) >= 5
+      ? { announcementVisibleSeconds: patch.announcementVisibleSeconds! }
       : {}),
 
     updatedAt: Date.now(),
@@ -173,6 +275,10 @@ export async function updateGrowthConfig(
   return next;
 }
 
+export function listGrowthCampaignTemplates() {
+  return GROWTH_CAMPAIGN_TEMPLATES.map((t) => ({ ...t }));
+}
+
 export interface CreateGrowthCampaignInput {
   title: string;
   description: string;
@@ -186,19 +292,27 @@ export interface CreateGrowthCampaignInput {
   maxRewardPerTripCents?: number | null;
   maxRewardPerUserCents?: number | null;
   budgetCents: number;
-  eligiblePaymentMethods?: Array<'CARD' | 'CASH' | 'PAYSHAP'>;
+  eligiblePaymentMethods?: Array<'CARD' | 'CASH' | 'PAYSHAP' | 'ELITE_PAY'>;
   serviceAreas?: string[];
   requireNoFatigueBreach?: boolean;
   prioritySupported?: boolean;
   fundingSource?: string;
   terms?: string;
+  bannerHeadline?: string;
+  bannerBody?: string;
+  templateId?: string;
 }
 
 export async function createGrowthCampaign(
   adminUid: string,
   input: CreateGrowthCampaignInput
 ): Promise<GrowthCampaign> {
-  if (!input.title || !input.title.trim()) {
+  const template = input.templateId
+    ? GROWTH_CAMPAIGN_TEMPLATES.find((t) => t.templateId === input.templateId)
+    : undefined;
+
+  const title = (input.title || template?.name || '').trim();
+  if (!title) {
     throw Object.assign(new Error('Campaign title is required.'), { status: 400 });
   }
   if (!Number.isFinite(input.startsAt) || !Number.isFinite(input.endsAt) || input.endsAt <= input.startsAt) {
@@ -207,27 +321,31 @@ export async function createGrowthCampaign(
   if (!Number.isInteger(input.budgetCents) || input.budgetCents <= 0) {
     throw Object.assign(new Error('Campaign budgetCents must be a positive integer.'), { status: 400 });
   }
-  const fixedRewardCents = input.fixedRewardCents ?? 0;
+  const fixedRewardCents = input.fixedRewardCents ?? template?.defaultFixedRewardCents ?? 0;
   if (!Number.isInteger(fixedRewardCents) || fixedRewardCents < 0) {
     throw Object.assign(new Error('fixedRewardCents must be a non-negative integer.'), { status: 400 });
   }
 
+  const kind = (input.kind || template?.kind || 'CUSTOM') as GrowthCampaignKind;
   const now = Date.now();
   const campaignId = `cmp_${crypto.randomBytes(8).toString('hex')}`;
   const doc: GrowthCampaign = {
     campaignId,
-    title: input.title.trim().slice(0, 140),
-    description: (input.description || '').trim().slice(0, 1200),
-    audience: input.audience === 'PASSENGER' ? 'PASSENGER' : 'DRIVER',
-    kind: input.kind,
+    title: title.slice(0, 140),
+    description: (input.description || template?.description || '').trim().slice(0, 1200),
+    audience: input.audience === 'PASSENGER' || template?.audience === 'PASSENGER' ? 'PASSENGER' : 'DRIVER',
+    kind,
     status: 'ACTIVE',
     startsAt: Math.floor(input.startsAt),
     endsAt: Math.floor(input.endsAt),
-    targetTripCount: Math.max(1, Math.floor(input.targetTripCount ?? 1)),
+    targetTripCount: Math.max(
+      1,
+      Math.floor(input.targetTripCount ?? template?.defaultTargetTripCount ?? 1)
+    ),
     rewardPercent:
       typeof input.rewardPercent === 'number' && input.rewardPercent >= 0
         ? Math.min(100, input.rewardPercent)
-        : null,
+        : template?.defaultRewardPercent ?? null,
     fixedRewardCents,
     maxRewardPerTripCents:
       typeof input.maxRewardPerTripCents === 'number' ? Math.max(0, Math.floor(input.maxRewardPerTripCents)) : null,
@@ -238,9 +356,10 @@ export async function createGrowthCampaign(
     eligiblePaymentMethods:
       Array.isArray(input.eligiblePaymentMethods) && input.eligiblePaymentMethods.length > 0
         ? input.eligiblePaymentMethods.filter(
-            (m): m is 'CARD' | 'CASH' | 'PAYSHAP' => m === 'CARD' || m === 'CASH' || m === 'PAYSHAP'
+            (m): m is 'CARD' | 'CASH' | 'PAYSHAP' | 'ELITE_PAY' =>
+              m === 'CARD' || m === 'CASH' || m === 'PAYSHAP' || m === 'ELITE_PAY'
           )
-        : ['CARD', 'CASH', 'PAYSHAP'],
+        : template?.defaultEligiblePaymentMethods ?? ['CARD', 'CASH', 'PAYSHAP', 'ELITE_PAY'],
     serviceAreas: Array.isArray(input.serviceAreas)
       ? input.serviceAreas.map((s) => String(s).trim().slice(0, 80)).filter(Boolean)
       : [],
@@ -248,6 +367,8 @@ export async function createGrowthCampaign(
     prioritySupported: input.prioritySupported === true,
     fundingSource: (input.fundingSource || 'ELITE_GO_CAMPAIGN_BUDGET').slice(0, 80),
     terms: (input.terms || '').slice(0, 2000),
+    bannerHeadline: (input.bannerHeadline || template?.bannerHeadline || title).slice(0, 80),
+    bannerBody: (input.bannerBody || template?.bannerBody || '').slice(0, 200),
     createdByUid: adminUid,
     createdAt: now,
     updatedAt: now,
@@ -260,6 +381,7 @@ export async function createGrowthCampaign(
     campaignId,
     kind: doc.kind,
     budgetCents: doc.budgetCents,
+    templateId: input.templateId || null,
     timestamp: FieldValue.serverTimestamp(),
   });
   return doc;
@@ -268,7 +390,12 @@ export async function createGrowthCampaign(
 export async function updateGrowthCampaign(
   adminUid: string,
   campaignId: string,
-  patch: Partial<Pick<GrowthCampaign, 'status' | 'budgetCents' | 'startsAt' | 'endsAt' | 'title' | 'description' | 'terms'>>
+  patch: Partial<
+    Pick<
+      GrowthCampaign,
+      'status' | 'budgetCents' | 'startsAt' | 'endsAt' | 'title' | 'description' | 'terms' | 'bannerHeadline' | 'bannerBody'
+    >
+  >
 ): Promise<GrowthCampaign> {
   const ref = db.collection(CAMPAIGNS_COLLECTION).doc(campaignId);
   const snap = await ref.get();
@@ -285,6 +412,8 @@ export async function updateGrowthCampaign(
     ...(patch.title ? { title: patch.title.trim().slice(0, 140) } : {}),
     ...(patch.description != null ? { description: String(patch.description).slice(0, 1200) } : {}),
     ...(patch.terms != null ? { terms: String(patch.terms).slice(0, 2000) } : {}),
+    ...(patch.bannerHeadline != null ? { bannerHeadline: String(patch.bannerHeadline).slice(0, 80) } : {}),
+    ...(patch.bannerBody != null ? { bannerBody: String(patch.bannerBody).slice(0, 200) } : {}),
     ...(Number.isInteger(patch.budgetCents) && (patch.budgetCents ?? 0) >= current.spentCents
       ? { budgetCents: patch.budgetCents! }
       : {}),

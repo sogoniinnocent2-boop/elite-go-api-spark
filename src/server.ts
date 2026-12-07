@@ -135,6 +135,17 @@ import('./platform/eliteEnvironment')
       );
 
       scheduleTick(
+        'scheduled-pickup-reminders',
+        Number(process.env.PICKUP_REMINDER_TICK_MS || 60_000),
+        (s) => Number(s?.sent ?? 0),
+        async () => {
+          const { runPickupReminderTick } = await import('./services/pickupReminderService');
+          return runPickupReminderTick();
+        },
+        true
+      );
+
+      scheduleTick(
         'document-expiry-alerts',
         Number(process.env.DOCUMENT_EXPIRY_TICK_MS || 3_600_000),
         (s) => Number(s?.reminders ?? 0) + Number(s?.restrictions ?? 0),

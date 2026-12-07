@@ -401,6 +401,14 @@ export class WebhookEmailProvider implements EmailProvider {
   }
 }
 
+function liveEmailSendAuthorized(): boolean {
+  const eliteEnv = String(process.env.ELITE_ENV || '').toUpperCase();
+  const live = process.env.LIVE_SEND === '1' || process.env.OTP_LIVE_SEND === '1' || process.env.EMAIL_LIVE_SEND === '1';
+  if (!live) return false;
+  if (eliteEnv === 'EMULATOR_PILOT' && process.env.OTP_LIVE_SEND_FORCE !== '1') return false;
+  return true;
+}
+
 export function resolveEmailProvider(): EmailProvider {
   const providerName = (process.env.EMAIL_PROVIDER ?? 'dev-console').toLowerCase().trim();
   const fromAddress = (process.env.EMAIL_FROM || 'Elite Go <no-reply@elitego.co.za>').trim();
@@ -410,12 +418,18 @@ export function resolveEmailProvider(): EmailProvider {
     if (!key) {
       return new UnconfiguredSmtpEmailProvider('resend-unconfigured', 'RESEND_API_KEY is not configured.');
     }
+    if (!liveEmailSendAuthorized()) {
+      return new DevConsoleEmailProvider();
+    }
     return new ResendEmailProvider(key, fromAddress);
   }
   if (providerName === 'sendgrid') {
     const key = (process.env.SENDGRID_API_KEY || process.env.EMAIL_API_KEY || '').trim();
     if (!key) {
       return new UnconfiguredSmtpEmailProvider('sendgrid-unconfigured', 'SENDGRID_API_KEY is not configured.');
+    }
+    if (!liveEmailSendAuthorized()) {
+      return new DevConsoleEmailProvider();
     }
     return new SendGridEmailProvider(key, fromAddress);
   }

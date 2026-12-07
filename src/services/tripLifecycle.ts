@@ -1844,10 +1844,18 @@ export async function completeTripTrusted(tripId: string, driverUid: string) {
         paymentProvider: provider,
         trip: completed as any,
       });
+      let driverNetCents: number | null = null;
+      try {
+        const fin = (await db.collection('company_trip_financials').doc(tripId).get()).data();
+        if (typeof fin?.driverNetCents === 'number') driverNetCents = fin.driverNetCents;
+      } catch {
+        /* optional — growth falls back to estimated DRIVER_NET */
+      }
       await processDriverTripGrowthOnComplete({
         tripId,
         driverUid: completed.driverUid,
         finalFareCents: completed.finalFareCents,
+        driverNetCents,
         paymentMethod: completed.tripPaymentMethod,
         paymentProvider: provider,
         serviceArea: (completed as any).serviceArea ?? null,
@@ -2089,6 +2097,9 @@ export async function cancelTripTrusted(
         result.passengerUid as string,
         result.driverUid as string | null
       ).catch(() => {});
+      import('./pickupReminderService')
+        .then((m) => m.cancelPickupRemindersForTrip(tripId))
+        .catch(() => {});
       import('./growth/growthProgramService')
         .then((m) => m.releasePassengerPromoOnCancel(tripId))
         .catch(() => {});

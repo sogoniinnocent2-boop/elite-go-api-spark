@@ -291,6 +291,66 @@ export async function getRecognitionHandler(req: Request, res: Response) {
   }
 }
 
+export async function getDriverClubHandler(req: Request, res: Response) {
+  const driverUid = uid(req);
+  if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
+  try {
+    const { getDriverClubMembership } = await import('../services/eliteDriverClubService');
+    res.json(await getDriverClubMembership(driverUid));
+  } catch (e: any) {
+    res.status(statusOf(e)).json({ error: e.message, code: e.code });
+  }
+}
+
+export async function getDemandIntelligenceHandler(req: Request, res: Response) {
+  const driverUid = uid(req);
+  if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
+  try {
+    const { getDriverDemandIntelligence } = await import('../services/demandIntelligenceService');
+    const latitude = req.query.lat != null ? Number(req.query.lat) : null;
+    const longitude = req.query.lng != null ? Number(req.query.lng) : null;
+    res.json(
+      await getDriverDemandIntelligence({
+        driverUid,
+        latitude: Number.isFinite(latitude) ? latitude : null,
+        longitude: Number.isFinite(longitude) ? longitude : null,
+      })
+    );
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+}
+
+export async function adminDriverClubConfigGet(req: Request, res: Response) {
+  try {
+    const { getDriverClubConfig, adminDriverClubDistribution } = await import('../services/eliteDriverClubService');
+    const [config, distribution] = await Promise.all([getDriverClubConfig(), adminDriverClubDistribution()]);
+    res.json({ config, distribution });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+}
+
+export async function adminDriverClubConfigPut(req: Request, res: Response) {
+  const adminUid = uid(req);
+  if (!adminUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
+  try {
+    const { adminUpdateDriverClubConfig } = await import('../services/eliteDriverClubService');
+    res.json(await adminUpdateDriverClubConfig(adminUid, req.body ?? {}));
+  } catch (e: any) {
+    res.status(statusOf(e)).json({ error: e.message, code: e.code });
+  }
+}
+
+export async function adminDemandIntelligenceHandler(_req: Request, res: Response) {
+  try {
+    const { getAdminDemandIntelligence } = await import('../services/demandIntelligenceService');
+    res.json(await getAdminDemandIntelligence());
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+}
+
 export async function getIntelligence(req: Request, res: Response) {
   const driverUid = uid(req);
   if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }

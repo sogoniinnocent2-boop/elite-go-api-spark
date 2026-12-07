@@ -72,16 +72,17 @@ describe('Growth, Rewards, Referrals, Loyalty & Month-End Driver Care (Parts 1â€
     });
   }
 
-  test('1-4 & 9-10: New driver 49 locked, 50 unlocks, 5% card reward vs cash excluded, cancel & duplicate trip idempotency', async () => {
+  test('1-4 & 9-10: Card Payment Champion 49 locked, 50 unlocks, 4% DRIVER_NET vs cash excluded, duplicate idempotency', async () => {
     const drv = `drv-50-${runId}`;
     await seedDriver(drv);
 
-    // 49 eligible trips -> locked
+    // 49 card trips -> locked
     for (let i = 1; i <= 49; i++) {
       await processDriverTripGrowthOnComplete({
         tripId: `t50-${runId}-${i}`,
         driverUid: drv,
         finalFareCents: 10_000,
+        driverNetCents: 9_000,
         paymentMethod: 'ELECTRONIC',
         paymentProvider: 'CARD',
       });
@@ -97,6 +98,7 @@ describe('Growth, Rewards, Referrals, Loyalty & Month-End Driver Care (Parts 1â€
       tripId: `test-cancelled-${runId}`,
       driverUid: drv,
       finalFareCents: 10_000,
+      driverNetCents: 9_000,
       paymentMethod: 'ELECTRONIC',
       paymentProvider: 'CARD',
     });
@@ -104,42 +106,46 @@ describe('Growth, Rewards, Referrals, Loyalty & Month-End Driver Care (Parts 1â€
     dash = await getDriverGrowthDashboard(drv);
     expect(dash.newDriverAchievement.completedTrips).toBe(49);
 
-    // Trip 50 -> unlocks 5% card reward!
+    // Trip 50 -> unlocks Card Payment Champion
     const unlockRes = await processDriverTripGrowthOnComplete({
       tripId: `t50-${runId}-50`,
       driverUid: drv,
       finalFareCents: 10_000,
+      driverNetCents: 9_000,
       paymentMethod: 'ELECTRONIC',
       paymentProvider: 'CARD',
     });
     expect(unlockRes.newDriverUnlockedNow).toBe(true);
     expect(unlockRes.eligibleTripsAfter).toBe(50);
 
-    // Trip 51 CARD (R200 = 20000 cents) -> earns 5% = R10 (1000 cents)
+    // Trip 51 CARD (gross 20000, net 18000) -> 4% of DRIVER_NET = 720
     const cardRes = await processDriverTripGrowthOnComplete({
       tripId: `t50-${runId}-51-card`,
       driverUid: drv,
       finalFareCents: 20_000,
+      driverNetCents: 18_000,
       paymentMethod: 'ELECTRONIC',
       paymentProvider: 'CARD',
     });
-    expect(cardRes.newDriverRewardCents).toBe(1_000);
+    expect(cardRes.newDriverRewardCents).toBe(720);
 
     // Duplicate retry on Trip 51 MUST NOT credit duplicate rewards
     const dupRes = await processDriverTripGrowthOnComplete({
       tripId: `t50-${runId}-51-card`,
       driverUid: drv,
       finalFareCents: 20_000,
+      driverNetCents: 18_000,
       paymentMethod: 'ELECTRONIC',
       paymentProvider: 'CARD',
     });
     expect(dupRes.skipped).toBe(true);
 
-    // Trip 52 CASH (R200 = 20000 cents) -> excluded from 5% card reward (0 cents)
+    // Trip 52 CASH -> excluded from card champion reward
     const cashRes = await processDriverTripGrowthOnComplete({
       tripId: `t50-${runId}-52-cash`,
       driverUid: drv,
       finalFareCents: 20_000,
+      driverNetCents: 18_000,
       paymentMethod: 'CASH',
       paymentProvider: null,
     });
@@ -147,7 +153,7 @@ describe('Growth, Rewards, Referrals, Loyalty & Month-End Driver Care (Parts 1â€
 
     dash = await getDriverGrowthDashboard(drv);
     expect(dash.newDriverAchievement.unlocked).toBe(true);
-    expect(dash.newDriverAchievement.totalRewardEarnedCents).toBe(1_000);
+    expect(dash.newDriverAchievement.totalRewardEarnedCents).toBe(720);
     expect(dash.loyaltyClub.tier).toBe('BRONZE');
   });
 
@@ -199,17 +205,19 @@ describe('Growth, Rewards, Referrals, Loyalty & Month-End Driver Care (Parts 1â€
     // Referrer now unlocked 2% card reward
     const refDash = await getDriverGrowthDashboard(referrer);
     expect(refDash.referralProgramme.unlocked).toBe(true);
-    expect(refDash.referralProgramme.referrals[0].status).toBe('REWARD_UNLOCKED');
+    // Flat R250 pays immediately on unlock â†’ REWARD_PAID (percent stream may still continue)
+    expect(['REWARD_UNLOCKED', 'REWARD_PAID']).toContain(refDash.referralProgramme.referrals[0].status);
 
-    // Referrer completes CARD trip (R100) -> 2% = R2 (200 cents); CASH trip -> 0
+    // Referrer completes CARD trip (gross 10000, net 9000) -> 2% of DRIVER_NET = 180; CASH trip -> 0
     const refCard = await processDriverTripGrowthOnComplete({
       tripId: `ref-earn-card-${runId}`,
       driverUid: referrer,
       finalFareCents: 10_000,
+      driverNetCents: 9_000,
       paymentMethod: 'ELECTRONIC',
       paymentProvider: 'CARD',
     });
-    expect(refCard.referralRewardCents).toBe(200);
+    expect(refCard.referralRewardCents).toBe(180);
 
     const refCash = await processDriverTripGrowthOnComplete({
       tripId: `ref-earn-cash-${runId}`,
@@ -221,7 +229,7 @@ describe('Growth, Rewards, Referrals, Loyalty & Month-End Driver Care (Parts 1â€
     expect(refCash.referralRewardCents).toBe(0);
   });
 
-  test('6, 7, 8 & 9: Passenger welcome (50% x 5 card, 50% x 2 cash with driver subsidy), referral 30% x 3, cancel release & multi-account check', async () => {
+  test('6, 7, 8 & 9: Passenger welcome (30% x 2 card; cash off by default), referral 30% x 3 on card, cancel release & multi-account check', async () => {
     const pax = `pax-w-${runId}`;
     const drv = `drv-w-${runId}`;
     const friend = `pax-f-${runId}`;
@@ -237,7 +245,7 @@ describe('Growth, Rewards, Referrals, Loyalty & Month-End Driver Care (Parts 1â€
     const cloneEval = await evaluatePassengerPromoForQuote({ passengerUid: clonePax, fareCents: 10_000 });
     expect(cloneEval.welcomeCardRemaining).toBe(0);
 
-    // 1. Cancel test: reserve welcome card slot, then cancel -> slot must release back to 5!
+    // 1. Cancel test: reserve welcome card slot, then cancel -> slot must release back to 2
     const cancelTripId = `pax-cancel-${runId}`;
     const resCancel = await reservePassengerPromoForTrip({
       tripId: cancelTripId,
@@ -246,13 +254,13 @@ describe('Growth, Rewards, Referrals, Loyalty & Month-End Driver Care (Parts 1â€
       paymentMethod: 'ELECTRONIC',
       paymentProvider: 'CARD',
     });
-    expect(resCancel.discountCents).toBe(5_000);
+    expect(resCancel.discountCents).toBe(3_000); // 30%
     await releasePassengerPromoOnCancel(cancelTripId);
     let paxDash = await getPassengerGrowthDashboard(pax);
-    expect(paxDash.welcomePromotion.cardTripsRemaining).toBe(5);
+    expect(paxDash.welcomePromotion.cardTripsRemaining).toBe(2);
 
-    // 2. Complete 5 CARD trips -> 50% off each
-    for (let i = 1; i <= 5; i++) {
+    // 2. Complete 2 CARD trips -> 30% off each
+    for (let i = 1; i <= 2; i++) {
       const tid = `pax-c-${runId}-${i}`;
       const ev = await reservePassengerPromoForTrip({
         tripId: tid,
@@ -261,7 +269,7 @@ describe('Growth, Rewards, Referrals, Loyalty & Month-End Driver Care (Parts 1â€
         paymentMethod: 'ELECTRONIC',
         paymentProvider: 'CARD',
       });
-      expect(ev.discountCents).toBe(5_000);
+      expect(ev.discountCents).toBe(3_000);
       await finalizePassengerPromoAndLoyaltyOnComplete({
         tripId: tid,
         passengerUid: pax,
@@ -271,42 +279,28 @@ describe('Growth, Rewards, Referrals, Loyalty & Month-End Driver Care (Parts 1â€
         paymentProvider: 'CARD',
       });
     }
-    // 6th CARD trip -> 0% welcome discount!
-    const sixthCard = await reservePassengerPromoForTrip({
-      tripId: `pax-c-${runId}-6`,
+    // 3rd CARD trip -> 0% welcome discount
+    const thirdCard = await reservePassengerPromoForTrip({
+      tripId: `pax-c-${runId}-3`,
       passengerUid: pax,
       originalFareCents: 10_000,
       paymentMethod: 'ELECTRONIC',
       paymentProvider: 'CARD',
     });
-    expect(sixthCard.discountCents).toBe(0);
+    expect(thirdCard.discountCents).toBe(0);
 
-    // 3. Complete 2 CASH trips -> 50% off each + driver subsidy credited so driver doesn't lose R50!
-    for (let i = 1; i <= 2; i++) {
-      const tid = `pax-cash-${runId}-${i}`;
-      const ev = await reservePassengerPromoForTrip({
-        tripId: tid,
-        passengerUid: pax,
-        originalFareCents: 10_000,
-        paymentMethod: 'CASH',
-        paymentProvider: null,
-      });
-      expect(ev.promoKind).toBe('PASSENGER_WELCOME_CASH');
-      expect(ev.discountCents).toBe(5_000);
-      await finalizePassengerPromoAndLoyaltyOnComplete({
-        tripId: tid,
-        passengerUid: pax,
-        driverUid: drv,
-        finalFareCents: 10_000,
-        paymentMethod: 'CASH',
-        paymentProvider: null,
-      });
-    }
-    // Verify driver cash subsidy recorded
-    const drvDash = await getDriverGrowthDashboard(drv);
-    expect(drvDash.rewardsWallet.totalCashPromoSubsidiesCents).toBe(10_000);
+    // 3. Cash welcome is DISABLED by default (policy conflict unresolved)
+    const cashBlocked = await reservePassengerPromoForTrip({
+      tripId: `pax-cash-${runId}-1`,
+      passengerUid: pax,
+      originalFareCents: 10_000,
+      paymentMethod: 'CASH',
+      paymentProvider: null,
+    });
+    expect(cashBlocked.promoKind).not.toBe('PASSENGER_WELCOME_CASH');
+    expect(cashBlocked.discountCents).toBe(0);
 
-    // 4. Passenger referral: 30% off 3 trips
+    // 4. Passenger referral: 30% off on CARD (cash not in default allowed methods)
     const paxCode = await getOrCreateGrowthReferralCode(pax, 'PASSENGER');
     const friendClaim = await claimGrowthReferralCode({
       newUserUid: friend,
@@ -315,33 +309,31 @@ describe('Growth, Rewards, Referrals, Loyalty & Month-End Driver Care (Parts 1â€
     });
     expect(friendClaim.status).toBe('REGISTERED');
 
-    // Use referral when friend's welcome is exhausted or verify 30% rule directly:
-    // Note: welcome is 50% (>30%), so test referral discount once welcome slots are used or check best promo!
-    // Exhaust friend's 2 cash welcome slots first, then 3rd cash trip gets 30% referral!
+    // Exhaust friend's 2 card welcome slots, then next card trip gets 30% referral
     for (let i = 1; i <= 2; i++) {
-      const tid = `fr-w-cash-${runId}-${i}`;
+      const tid = `fr-w-card-${runId}-${i}`;
       await reservePassengerPromoForTrip({
         tripId: tid,
         passengerUid: friend,
         originalFareCents: 10_000,
-        paymentMethod: 'CASH',
-        paymentProvider: null,
+        paymentMethod: 'ELECTRONIC',
+        paymentProvider: 'CARD',
       });
       await finalizePassengerPromoAndLoyaltyOnComplete({
         tripId: tid,
         passengerUid: friend,
         driverUid: drv,
         finalFareCents: 10_000,
-        paymentMethod: 'CASH',
-        paymentProvider: null,
+        paymentMethod: 'ELECTRONIC',
+        paymentProvider: 'CARD',
       });
     }
     const refTrip = await reservePassengerPromoForTrip({
-      tripId: `fr-ref-cash-${runId}-1`,
+      tripId: `fr-ref-card-${runId}-1`,
       passengerUid: friend,
       originalFareCents: 10_000,
-      paymentMethod: 'CASH',
-      paymentProvider: null,
+      paymentMethod: 'ELECTRONIC',
+      paymentProvider: 'CARD',
     });
     expect(refTrip.promoKind).toBe('PASSENGER_REFERRAL');
     expect(refTrip.discountPercent).toBe(30);

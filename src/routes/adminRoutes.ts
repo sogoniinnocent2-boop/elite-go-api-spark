@@ -70,6 +70,11 @@ import {
   shieldRiskScanHandler,
   shieldTrustPassportHandler,
 } from '../controllers/eliteShieldController';
+import {
+  adminDecideIdentityChallengeHandler,
+  adminListIdentityChallengeAppealsHandler,
+  adminListIdentityChallengesHandler,
+} from '../controllers/identityChallengeController';
 
 const router = Router();
 
@@ -295,6 +300,17 @@ router.post('/elite-shield/risk-scan', ...shieldFounderScan, shieldRiskScanHandl
 router.get('/elite-shield/documents', ...shieldAuth, shieldDocumentsHandler);
 router.get('/elite-shield/appeals', ...shieldAuth, shieldAppealsHandler);
 router.get('/elite-shield/trust/:uid', ...shieldAuth, shieldTrustPassportHandler);
+router.get('/elite-shield/identity-challenges', ...shieldAuth, adminListIdentityChallengesHandler);
+router.post(
+  '/elite-shield/identity-challenges/:challengeId/decide',
+  ...shieldAuth,
+  adminDecideIdentityChallengeHandler
+);
+router.get(
+  '/elite-shield/identity-challenge-appeals',
+  ...shieldAuth,
+  adminListIdentityChallengeAppealsHandler
+);
 
 const arrivalReviewRoles = ['SUPER_ADMIN', 'FOUNDER', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER'] as const;
 
@@ -375,6 +391,44 @@ router.post(
     } catch (err) {
       console.error('[AdminArrivalReviews] resolve error:', err instanceof Error ? err.message : err);
       res.status(500).json({ error: 'Failed to resolve arrival review.' });
+    }
+  }
+);
+
+/** M32 — Pickup reminder delivery monitoring (no OTP/secrets). */
+router.get(
+  '/pickup-reminders',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'FOUNDER', 'OPERATIONS_ADMIN', 'SUPPORT_ADMIN']),
+  async (req: Request, res: Response): Promise<void> => {
+    try {
+      const tripId = typeof req.query.tripId === 'string' ? req.query.tripId.trim() : '';
+      const limitN = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
+      const base = db.collection('pickupReminderDeliveries');
+      const snap = tripId
+        ? await base.where('tripId', '==', tripId).limit(limitN).get()
+        : await base.orderBy('claimedAt', 'desc').limit(limitN).get();
+      const items = snap.docs.map((d) => {
+        const data = d.data() || {};
+        return {
+          deliveryId: d.id,
+          tripId: data.tripId || null,
+          audience: data.audience || null,
+          offsetKey: data.offsetKey || null,
+          uid: data.uid || null,
+          claimedAt: data.claimedAt || null,
+          status: data.status || 'CLAIMED',
+          cancelledAt: data.cancelledAt || null,
+        };
+      });
+      res.json({
+        items,
+        count: items.length,
+        note: 'Deliveries are claim records. Actual FCM/inbox status lives in notificationLogs under SCHEDULED_RIDE_REMINDER.',
+      });
+    } catch (err) {
+      console.error('[AdminPickupReminders] list error:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Failed to load pickup reminder deliveries.' });
     }
   }
 );

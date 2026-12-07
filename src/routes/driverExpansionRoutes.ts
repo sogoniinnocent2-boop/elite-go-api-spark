@@ -26,6 +26,11 @@ import {
   getCheckIns,
   getMembershipHandler,
   getRecognitionHandler,
+  getDriverClubHandler,
+  getDemandIntelligenceHandler,
+  adminDriverClubConfigGet,
+  adminDriverClubConfigPut,
+  adminDemandIntelligenceHandler,
   getIntelligence,
   getSupportCaseDetail,
   postSupportReply,
@@ -50,6 +55,7 @@ const expansionAdmin = requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'FINANCE_
 router.post('/offline-actions/process', authenticate, asDriver, postProcessOfflineQueue);
 router.get('/earnings-coach', authenticate, asDriver, getCoach);
 router.get('/demand-heatmap', authenticate, asDriver, getHeatmap);
+router.get('/demand-intelligence', authenticate, asDriver, getDemandIntelligenceHandler);
 router.get('/vehicle-health', authenticate, asDriver, getHealth);
 router.post('/vehicle-health/mileage', authenticate, asDriver, postMileage);
 router.post('/vehicle-health/downtime', authenticate, asDriver, postDowntime);
@@ -74,6 +80,7 @@ router.post('/safety-check-ins', authenticate, asDriver, postCheckInStart);
 router.post('/safety-check-ins/:id/confirm', authenticate, asDriver, postCheckInConfirm);
 router.get('/membership', authenticate, asDriver, getMembershipHandler);
 router.get('/recognition', authenticate, asDriver, getRecognitionHandler);
+router.get('/driver-club', authenticate, asDriver, getDriverClubHandler);
 router.get('/intelligence', authenticate, asDriver, getIntelligence);
 
 router.get('/admin/intelligence/overview', authenticate, expansionAdmin, adminGetIntelligence);
@@ -84,6 +91,9 @@ router.post('/admin/benefits', authenticate, expansionAdmin, adminBenefitsUpsert
 router.post('/admin/benefits/providers', authenticate, expansionAdmin, adminBenefitsUpsert);
 router.get('/admin/benefits/providers', authenticate, expansionAdmin, getBenefits);
 router.post('/admin/membership/rules', authenticate, expansionAdmin, adminMembershipRule);
+router.get('/admin/driver-club', authenticate, expansionAdmin, adminDriverClubConfigGet);
+router.put('/admin/driver-club', authenticate, expansionAdmin, adminDriverClubConfigPut);
+router.get('/admin/demand-intelligence', authenticate, expansionAdmin, adminDemandIntelligenceHandler);
 router.get('/admin/membership/rules', authenticate, expansionAdmin, async (req, res, next) => {
   try {
     const { db } = await import('../config/firebase');

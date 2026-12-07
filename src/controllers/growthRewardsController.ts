@@ -4,9 +4,11 @@ import {
   createGrowthCampaign,
   getGrowthConfig,
   listGrowthCampaigns,
+  listGrowthCampaignTemplates,
   updateGrowthCampaign,
   updateGrowthConfig,
 } from '../services/growth/growthConfigService';
+import { getEligibleAnnouncementForUser } from '../services/growth/growthAnnouncementService';
 import {
   adminFlagGrowthFraud,
   adminReverseGrowthTransaction,
@@ -28,6 +30,7 @@ import {
 } from '../services/growth/driverCareService';
 import { GrowthPaymentChannel } from '../services/growth/growthPolicy';
 import { updateMarketingConsent } from '../services/notificationPreferences';
+import { db } from '../config/firebase';
 
 function callerUid(req: AuthenticatedRequest): string {
   return req.uid || req.user?.uid || '';
@@ -86,6 +89,23 @@ export async function getPassengerDashboard(req: AuthenticatedRequest, res: Resp
     res.json(data);
   } catch (err: any) {
     res.status(err?.status || 500).json({ error: err?.message || 'Failed to load passenger growth dashboard.' });
+  }
+}
+
+/** M28 — at most one eligible hourly campaign announcement for the signed-in role. */
+export async function getEligibleAnnouncement(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const uid = callerUid(req);
+    const userSnap = await db.collection('users').doc(uid).get();
+    const role = String(userSnap.data()?.role || '');
+    if (role !== 'DRIVER' && role !== 'PASSENGER') {
+      res.json({ announcement: null });
+      return;
+    }
+    const data = await getEligibleAnnouncementForUser({ uid, role: role as 'DRIVER' | 'PASSENGER' });
+    res.json(data);
+  } catch (err: any) {
+    res.status(err?.status || 500).json({ error: err?.message || 'Failed to load campaign announcement.' });
   }
 }
 
@@ -170,6 +190,14 @@ export async function adminPutGrowthConfig(req: AuthenticatedRequest, res: Respo
     res.json({ config });
   } catch (err: any) {
     res.status(err?.status || 400).json({ error: err?.message || 'Failed to update growth config.' });
+  }
+}
+
+export async function adminGetGrowthCampaignTemplates(_req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    res.json({ templates: listGrowthCampaignTemplates() });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to list campaign templates.' });
   }
 }
 

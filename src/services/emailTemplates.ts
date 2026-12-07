@@ -5,10 +5,11 @@
  * - Rendering is string substitution only. No template code is ever evaluated.
  * - Values are escaped for HTML. Templates carry a version and language; an admin can publish a
  *   newer override in Firestore (`emailTemplates/{id}`) that is validated before use.
- * - The founder signature is the single approved block from brandAssets.
+ * - The company signature (Elite Go / The Elite Crew (Pty) Ltd) is the default approved block.
+ *   Personal introduction uses Mr I.M. Sogoni only when explicitly required — never expand initials.
  */
 
-import { BRAND, founderSignatureLines, supportEmail } from './brandAssets';
+import { BRAND, companySignatureLines, supportEmail } from './brandAssets';
 import type { DocumentKind, ReminderLevel } from './documentExpiryPolicy';
 
 export const TEMPLATE_VARIABLES = [
@@ -18,7 +19,7 @@ export const TEMPLATE_VARIABLES = [
   'Expiry Date',
   'Days Remaining',
   'Support Contact',
-  'I.M Sogoni',
+  'Mr I.M. Sogoni',
 ] as const;
 export type TemplateVariable = (typeof TEMPLATE_VARIABLES)[number];
 
@@ -81,7 +82,7 @@ export function renderTemplateText(source: string, values: Partial<Record<Templa
       unresolved.push(name);
       return '';
     }
-    if (name === 'I.M Sogoni') return BRAND.founderName;
+    if (name === 'Mr I.M. Sogoni') return BRAND.founderName;
     if (name === 'Support Contact') return supportEmail();
     const v = sanitizeValue(values[name]);
     if (!v) {
@@ -147,7 +148,7 @@ export function htmlFromPlainText(text: string, heading: string): string {
 }
 
 export function signedBody(body: string): string {
-  return [body.trimEnd(), '', ...founderSignatureLines(), '', `Support: ${supportEmail()}`].join('\n');
+  return [body.trimEnd(), '', ...companySignatureLines(), '', `Support: ${supportEmail()}`].join('\n');
 }
 
 export interface RenderedEmail {

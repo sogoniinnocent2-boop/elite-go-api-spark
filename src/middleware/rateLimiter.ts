@@ -119,6 +119,19 @@ export const referralValidateLimiter = rateLimit({
   message: { error: 'Too many referral checks. Please wait a moment.', code: 'REFERRAL_VALIDATE_RATE_LIMITED' },
 });
 
+/** Driver OTP start/verify/resend — uid-keyed to slow brute force. */
+export const driverOtpLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: ((req: Request) => {
+    const uid = (req as Request & { uid?: string }).uid;
+    return uid ? `driver-otp:${uid}` : `driver-otp-ip:${req.ip || 'unknown'}`;
+  }) as any,
+  message: { error: 'Too many verification attempts. Please wait and try again.', code: 'OTP_RATE_LIMITED' },
+});
+
 export const passengerPromoMutationLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 20,

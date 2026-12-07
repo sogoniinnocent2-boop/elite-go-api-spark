@@ -1,13 +1,14 @@
 /**
  * Elite Go vehicle eligibility — year floor, class classification, and service rules.
- * - Small passenger cars (<=5 seats): eligible for Elite Driver; not eligible for Minibus Taxi unless approved.
- * - Seven-seater vehicles (7..9 seats): eligible for BOTH Elite Driver (XL/standard) and Taxi services.
- * - Minibuses (10+ seats or explicit MINIBUS class): eligible for Taxi service only; blocked from ordinary Driver service.
+ * - Small passenger cars (<=5 seats): eligible for Elite Driver; not eligible for Taxi.
+ * - Six-seaters (exactly 6 seats): eligible for BOTH Elite Driver and Taxi services.
+ * - Seven-seater / multi-seat (7..9 seats): eligible for BOTH Elite Driver and Taxi services.
+ * - Minibuses / Quantum (10+ seats or explicit MINIBUS class): Taxi only; blocked from ordinary Driver.
  */
 
 export const MIN_VEHICLE_YEAR = 2010;
 
-export type VehicleServiceClass = 'SMALL_CAR' | 'SEVEN_SEATER' | 'MINIBUS';
+export type VehicleServiceClass = 'SMALL_CAR' | 'SIX_SEATER' | 'SEVEN_SEATER' | 'MINIBUS';
 
 export function parseVehicleYear(raw: unknown): number | null {
   if (typeof raw === 'number' && Number.isFinite(raw)) {
@@ -35,10 +36,29 @@ export function classifyVehicleClass(vehicle: {
     ? Math.floor(seatsRaw)
     : Number.parseInt(String(seatsRaw ?? ''), 10);
 
-  if (rawClass.includes('MINIBUS') || rawClass.includes('QUANTUM') || rawClass.includes('KOMBI') || (Number.isFinite(seats) && seats >= 10)) {
+  if (
+    rawClass.includes('MINIBUS') ||
+    rawClass.includes('QUANTUM') ||
+    rawClass.includes('KOMBI') ||
+    (Number.isFinite(seats) && seats >= 10)
+  ) {
     return 'MINIBUS';
   }
-  if (rawClass.includes('SEVEN') || rawClass === '7_SEATER' || rawClass === 'XL' || rawClass === 'MPV' || (Number.isFinite(seats) && seats >= 7 && seats <= 9)) {
+  if (
+    rawClass.includes('SIX') ||
+    rawClass === '6_SEATER' ||
+    rawClass === 'SIX_SEATER' ||
+    (Number.isFinite(seats) && seats === 6)
+  ) {
+    return 'SIX_SEATER';
+  }
+  if (
+    rawClass.includes('SEVEN') ||
+    rawClass === '7_SEATER' ||
+    rawClass === 'XL' ||
+    rawClass === 'MPV' ||
+    (Number.isFinite(seats) && seats >= 7 && seats <= 9)
+  ) {
     return 'SEVEN_SEATER';
   }
   return 'SMALL_CAR';
@@ -47,8 +67,8 @@ export function classifyVehicleClass(vehicle: {
 export function vehicleEligibilityForService(vehicleClass: VehicleServiceClass) {
   return {
     vehicleClass,
-    driverEligible: vehicleClass === 'SMALL_CAR' || vehicleClass === 'SEVEN_SEATER',
-    taxiEligible: vehicleClass === 'SEVEN_SEATER' || vehicleClass === 'MINIBUS',
+    driverEligible: vehicleClass === 'SMALL_CAR' || vehicleClass === 'SIX_SEATER' || vehicleClass === 'SEVEN_SEATER',
+    taxiEligible: vehicleClass === 'SIX_SEATER' || vehicleClass === 'SEVEN_SEATER' || vehicleClass === 'MINIBUS',
   };
 }
 
@@ -79,7 +99,7 @@ export function vehicleYearBlocksOnline(vehicleInfo: { year?: unknown } | null |
   return null;
 }
 
-/** Blocks Minibus vehicles from ordinary Elite Driver dispatch; allows small cars and 7-seaters. */
+/** Blocks Minibus vehicles from ordinary Elite Driver dispatch; allows small cars, 6-seaters and 7-seaters. */
 export function vehicleClassBlocksDriverOnline(vehicleInfo: Record<string, unknown> | null | undefined): string | null {
   if (!vehicleInfo) return null;
   const cls = classifyVehicleClass(vehicleInfo);

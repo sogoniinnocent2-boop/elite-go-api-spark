@@ -1,14 +1,12 @@
 /**
  * Elite Go — Integrated Growth, Rewards, Referrals & Loyalty Service
  *
- * Covers:
- *  - Part 1: New Driver 50-Trip 5% Card Reward
- *  - Part 2: Driver Referral 2% Card Reward + Anti-Fraud + Reversal
- *  - Part 3: New Passenger Welcome 50% (5 Card / 2 Cash) + Platform Funding Accounting
- *  - Part 4: Passenger Referral 30% (3 Trips, Configurable Payment Methods)
- *  - Part 5: Driver Loyalty Club (Bronze/Silver/Gold/Platinum) & Passenger Loyalty Club
- *  - Part 6: Week 3 / Week 4 / Fuel Assistance / Cashback Campaign Evaluation with Budget Caps
- *  - Part 7 & 8: Admin Liabilities, CSV Export & Safe Non-Duplicate Notifications
+ * M29 directive alignment (server-authoritative):
+ *  - Card Payment Champion: 50 card trips → +4% (DRIVER_NET default)
+ *  - Elite Pay Champion: 50 Elite Pay trips → +5%
+ *  - Refer a Driver: flat R250 after 50 verified trips (+ optional %)
+ *  - Mid-Month Momentum + passenger welcome channels with cash protection
+ * Campaign bonuses are separate ledger entries; commission 10%/15% untouched.
  */
 
 import crypto from 'crypto';
@@ -28,8 +26,11 @@ import {
   GrowthPaymentChannel,
   GrowthProgramConfig,
   isEligibleCardRewardTrip,
+  isEligibleElitePayRewardTrip,
   isGrowthCampaignEligibleForTrip,
+  isPassengerCashWelcomeActive,
   PassengerDiscountEvaluation,
+  resolveBonusBaseCents,
   resolveGrowthPaymentChannel,
 } from './growthPolicy';
 
@@ -57,16 +58,24 @@ export type DriverReferralLifecycleStatus =
 export interface GrowthDriverWallet {
   driverUid: string;
   eligibleCompletedTrips: number;
+  /** CARD trips counted toward Card Payment Champion unlock. */
+  eligibleCardCompletedTrips?: number;
+  /** Elite Pay / TOKENS trips counted toward Elite Pay Champion unlock. */
+  elitePayCompletedTrips?: number;
   newDriverRewardUnlocked: boolean;
   newDriverUnlockedAt: number | null;
   newDriverRewardExpiresAt: number | null;
+  elitePayChampionUnlocked?: boolean;
+  elitePayChampionUnlockedAt?: number | null;
   referralRewardUnlocked: boolean;
   referralUnlockedAt: number | null;
   loyaltyTier: DriverLoyaltyTier;
   rewardWalletBalanceCents: number;
   fuelWalletBalanceCents: number;
   totalNewDriverRewardsCents: number;
+  totalElitePayChampionRewardsCents?: number;
   totalReferralRewardsCents: number;
+  totalReferralFlatRewardsCents?: number;
   totalCampaignRewardsCents: number;
   totalFuelRewardsCents: number;
   totalCashPromoSubsidiesCents: number;
@@ -78,6 +87,9 @@ export interface GrowthDriverWallet {
 
 export interface GrowthPassengerProfile {
   passengerUid: string;
+  welcomeElitePayLimit?: number;
+  welcomeElitePayUsed?: number;
+  welcomeElitePayHeld?: number;
   welcomeCardLimit: number;
   welcomeCardUsed: number;
   welcomeCardHeld: number;
@@ -113,11 +125,15 @@ export interface GrowthTransaction {
   role: 'DRIVER' | 'PASSENGER';
   type:
     | 'NEW_DRIVER_5_PERCENT'
+    | 'CARD_PAYMENT_CHAMPION'
+    | 'ELITE_PAY_CHAMPION'
     | 'DRIVER_REFERRAL_2_PERCENT'
+    | 'DRIVER_REFERRAL_FLAT'
     | 'CAMPAIGN_BONUS'
     | 'FUEL_ASSISTANCE_CREDIT'
     | 'MONTH_END_CASHBACK'
     | 'EMERGENCY_ASSISTANCE_GRANT'
+    | 'PASSENGER_WELCOME_ELITE_PAY'
     | 'PASSENGER_WELCOME_CARD'
     | 'PASSENGER_WELCOME_CASH'
     | 'PASSENGER_REFERRAL_DISCOUNT'
@@ -168,16 +184,22 @@ export async function getOrCreateDriverGrowthWallet(driverUid: string, config?: 
   const fresh: GrowthDriverWallet = {
     driverUid,
     eligibleCompletedTrips: 0,
+    eligibleCardCompletedTrips: 0,
+    elitePayCompletedTrips: 0,
     newDriverRewardUnlocked: false,
     newDriverUnlockedAt: null,
     newDriverRewardExpiresAt: null,
+    elitePayChampionUnlocked: false,
+    elitePayChampionUnlockedAt: null,
     referralRewardUnlocked: false,
     referralUnlockedAt: null,
     loyaltyTier: tier.tier,
     rewardWalletBalanceCents: 0,
     fuelWalletBalanceCents: 0,
     totalNewDriverRewardsCents: 0,
+    totalElitePayChampionRewardsCents: 0,
     totalReferralRewardsCents: 0,
+    totalReferralFlatRewardsCents: 0,
     totalCampaignRewardsCents: 0,
     totalFuelRewardsCents: 0,
     totalCashPromoSubsidiesCents: 0,
@@ -240,12 +262,17 @@ export async function getOrCreatePassengerGrowthProfile(
       ? now + cfg.passengerWelcomeExpiryDays * 86_400_000
       : null;
 
+  const cashLimit =
+    welcomeBlockedReason || !isPassengerCashWelcomeActive(cfg) ? 0 : cfg.passengerWelcomeCashLimit;
   const fresh: GrowthPassengerProfile = {
     passengerUid,
+    welcomeElitePayLimit: welcomeBlockedReason ? 0 : cfg.passengerWelcomeElitePayLimit,
+    welcomeElitePayUsed: 0,
+    welcomeElitePayHeld: 0,
     welcomeCardLimit: welcomeBlockedReason ? 0 : cfg.passengerWelcomeCardLimit,
     welcomeCardUsed: 0,
     welcomeCardHeld: 0,
-    welcomeCashLimit: welcomeBlockedReason ? 0 : cfg.passengerWelcomeCashLimit,
+    welcomeCashLimit: cashLimit,
     welcomeCashUsed: 0,
     welcomeCashHeld: 0,
     welcomeBlockedReason,
@@ -363,6 +390,7 @@ export async function getOrCreateGrowthReferralCode(uid: string, role: 'DRIVER' 
       uid,
       role,
       link: `https://elitego.app/r/${code}`,
+      appLink: `elitego://r/${code}`,
       createdAt: Date.now(),
     });
   }
@@ -374,6 +402,7 @@ export async function getOrCreateGrowthReferralCode(uid: string, role: 'DRIVER' 
     uid,
     role,
     referralLink: `https://elitego.app/r/${code}`,
+    appLink: `elitego://r/${code}`,
   };
 }
 
@@ -575,6 +604,10 @@ export async function claimGrowthReferralCode(params: {
 /** Remaining automatic promotions on a growth profile. Shared by quotes, booking and the promotions list. */
 export function growthRemainingOf(p: GrowthPassengerProfile) {
   return {
+    welcomeElitePayRemaining: Math.max(
+      0,
+      (p.welcomeElitePayLimit || 0) - (p.welcomeElitePayUsed || 0) - (p.welcomeElitePayHeld || 0)
+    ),
     welcomeCardRemaining: Math.max(0, (p.welcomeCardLimit || 0) - (p.welcomeCardUsed || 0) - (p.welcomeCardHeld || 0)),
     welcomeCashRemaining: Math.max(0, (p.welcomeCashLimit || 0) - (p.welcomeCashUsed || 0) - (p.welcomeCashHeld || 0)),
     referralRemaining: Math.max(0, (p.referralTripsLimit || 0) - (p.referralTripsUsed || 0) - (p.referralTripsHeld || 0)),
@@ -594,6 +627,7 @@ export function growthDiscountFromProfile(
   return evaluatePassengerBestDiscount({
     originalFareCents: fareCents,
     paymentChannel: channel,
+    welcomeElitePayRemaining: r.welcomeElitePayRemaining,
     welcomeCardRemaining: r.welcomeCardRemaining,
     welcomeCashRemaining: r.welcomeCashRemaining,
     welcomeExpiresAtMs: p.welcomeExpiresAtMs,
@@ -611,28 +645,35 @@ export async function evaluatePassengerPromoForQuote(params: {
   paymentChannel?: GrowthPaymentChannel;
 }): Promise<{
   bestPromo: PassengerDiscountEvaluation;
+  welcomeElitePayRemaining: number;
   welcomeCardRemaining: number;
   welcomeCashRemaining: number;
   referralRemaining: number;
   cardPreview: PassengerDiscountEvaluation;
   cashPreview: PassengerDiscountEvaluation;
+  elitePayPreview: PassengerDiscountEvaluation;
 }> {
   const cfg = await getGrowthConfig();
   const profile = await getOrCreatePassengerGrowthProfile(params.passengerUid, undefined, cfg);
-  const { welcomeCardRemaining, welcomeCashRemaining, referralRemaining } = growthRemainingOf(profile);
+  const { welcomeElitePayRemaining, welcomeCardRemaining, welcomeCashRemaining, referralRemaining } =
+    growthRemainingOf(profile);
   const evalFor = (ch: GrowthPaymentChannel) => growthDiscountFromProfile(profile, cfg, params.fareCents, ch);
 
   const cardPreview = evalFor('CARD');
   const cashPreview = evalFor('CASH');
-  const bestPromo = params.paymentChannel ? evalFor(params.paymentChannel) : cardPreview.discountCents >= cashPreview.discountCents ? cardPreview : cashPreview;
+  const elitePayPreview = evalFor('ELITE_PAY');
+  const ranked = [cardPreview, cashPreview, elitePayPreview].sort((a, b) => b.discountCents - a.discountCents);
+  const bestPromo = params.paymentChannel ? evalFor(params.paymentChannel) : ranked[0];
 
   return {
     bestPromo,
+    welcomeElitePayRemaining,
     welcomeCardRemaining,
     welcomeCashRemaining,
     referralRemaining,
     cardPreview,
     cashPreview,
+    elitePayPreview,
   };
 }
 
@@ -662,7 +703,9 @@ export async function reservePassengerPromoForTrip(params: {
 
     if (evaluation.eligible && evaluation.discountCents > 0) {
       const updates: Record<string, unknown> = { updatedAt: Date.now() };
-      if (evaluation.promoKind === 'PASSENGER_WELCOME_CARD') {
+      if (evaluation.promoKind === 'PASSENGER_WELCOME_ELITE_PAY') {
+        updates.welcomeElitePayHeld = (p.welcomeElitePayHeld || 0) + 1;
+      } else if (evaluation.promoKind === 'PASSENGER_WELCOME_CARD') {
         updates.welcomeCardHeld = (p.welcomeCardHeld || 0) + 1;
       } else if (evaluation.promoKind === 'PASSENGER_WELCOME_CASH') {
         updates.welcomeCashHeld = (p.welcomeCashHeld || 0) + 1;
@@ -760,7 +803,9 @@ export async function releasePassengerPromoOnCancel(tripId: string): Promise<voi
         cancelAbuseCount: (p.cancelAbuseCount || 0) + 1,
         updatedAt: Date.now(),
       };
-      if (ev.promoKind === 'PASSENGER_WELCOME_CARD') {
+      if (ev.promoKind === 'PASSENGER_WELCOME_ELITE_PAY') {
+        updates.welcomeElitePayHeld = Math.max(0, (p.welcomeElitePayHeld || 0) - 1);
+      } else if (ev.promoKind === 'PASSENGER_WELCOME_CARD') {
         updates.welcomeCardHeld = Math.max(0, (p.welcomeCardHeld || 0) - 1);
       } else if (ev.promoKind === 'PASSENGER_WELCOME_CASH') {
         updates.welcomeCashHeld = Math.max(0, (p.welcomeCashHeld || 0) - 1);
@@ -884,6 +929,8 @@ export async function finalizePassengerPromoAndLoyaltyOnComplete(params: {
     let availableVoucherCount = p.availableVoucherCount || 0;
     let totalSavingsCents = p.totalSavingsCents || 0;
 
+    let welcomeElitePayUsed = p.welcomeElitePayUsed || 0;
+    let welcomeElitePayHeld = p.welcomeElitePayHeld || 0;
     let welcomeCardUsed = p.welcomeCardUsed || 0;
     let welcomeCardHeld = p.welcomeCardHeld || 0;
     let welcomeCashUsed = p.welcomeCashUsed || 0;
@@ -896,13 +943,15 @@ export async function finalizePassengerPromoAndLoyaltyOnComplete(params: {
       if (ev.discountCents > 0) {
         totalSavingsCents += ev.discountCents;
         const txType: GrowthTransaction['type'] =
-          ev.promoKind === 'PASSENGER_WELCOME_CARD'
-            ? 'PASSENGER_WELCOME_CARD'
-            : ev.promoKind === 'PASSENGER_WELCOME_CASH'
-              ? 'PASSENGER_WELCOME_CASH'
-              : ev.promoKind === 'PASSENGER_REFERRAL'
-                ? 'PASSENGER_REFERRAL_DISCOUNT'
-                : 'PASSENGER_LOYALTY_DISCOUNT';
+          ev.promoKind === 'PASSENGER_WELCOME_ELITE_PAY'
+            ? 'PASSENGER_WELCOME_ELITE_PAY'
+            : ev.promoKind === 'PASSENGER_WELCOME_CARD'
+              ? 'PASSENGER_WELCOME_CARD'
+              : ev.promoKind === 'PASSENGER_WELCOME_CASH'
+                ? 'PASSENGER_WELCOME_CASH'
+                : ev.promoKind === 'PASSENGER_REFERRAL'
+                  ? 'PASSENGER_REFERRAL_DISCOUNT'
+                  : 'PASSENGER_LOYALTY_DISCOUNT';
 
         writeGrowthTxInTx(tx, paxPromoTxSnap.exists, {
           idempotencyKey: `pax-promo:${params.tripId}`,
@@ -924,7 +973,12 @@ export async function finalizePassengerPromoAndLoyaltyOnComplete(params: {
           nowMs,
         });
 
-        if (ev.promoKind === 'PASSENGER_WELCOME_CARD') {
+        if (ev.promoKind === 'PASSENGER_WELCOME_ELITE_PAY') {
+          welcomeElitePayUsed += 1;
+          welcomeElitePayHeld = Math.max(0, welcomeElitePayHeld - 1);
+          const rem = Math.max(0, (p.welcomeElitePayLimit || 0) - welcomeElitePayUsed);
+          promoMsg = `You have ${rem} of your ${p.welcomeElitePayLimit || 0} Elite Pay welcome discounts remaining.`;
+        } else if (ev.promoKind === 'PASSENGER_WELCOME_CARD') {
           welcomeCardUsed += 1;
           welcomeCardHeld = Math.max(0, welcomeCardHeld - 1);
           const rem = Math.max(0, p.welcomeCardLimit - welcomeCardUsed);
@@ -1014,6 +1068,8 @@ export async function finalizePassengerPromoAndLoyaltyOnComplete(params: {
       profileRef,
       {
         completedEligibleTrips: nextCompleted,
+        welcomeElitePayUsed,
+        welcomeElitePayHeld,
         welcomeCardUsed,
         welcomeCardHeld,
         welcomeCashUsed,
@@ -1326,8 +1382,10 @@ export async function processDriverTripGrowthOnComplete(params: {
   tripId: string;
   driverUid: string;
   finalFareCents: number;
+  /** Locked driver net from trip financials when available (integer cents). */
+  driverNetCents?: number | null;
   paymentMethod: 'CASH' | 'ELECTRONIC' | 'TOKENS';
-  paymentProvider: 'CARD' | 'PAYSHAP' | null;
+  paymentProvider: 'CARD' | 'PAYSHAP' | 'ELITE_PAY' | null;
   serviceArea?: string | null;
   nowMs?: number;
 }): Promise<{
@@ -1335,7 +1393,10 @@ export async function processDriverTripGrowthOnComplete(params: {
   eligibleTripsAfter: number;
   newDriverUnlockedNow: boolean;
   newDriverRewardCents: number;
+  elitePayChampionUnlockedNow?: boolean;
+  elitePayChampionRewardCents?: number;
   referralRewardCents: number;
+  referralFlatRewardCents?: number;
   campaignRewardsCents: number;
 }> {
   if (isExcludedFromBusinessReporting(params.tripId)) {
@@ -1362,14 +1423,27 @@ export async function processDriverTripGrowthOnComplete(params: {
   const referralDoc = referredSnap.empty ? null : referredSnap.docs[0];
   const paymentChannel = resolveGrowthPaymentChannel(params.paymentMethod, params.paymentProvider);
   const cardEligible = isEligibleCardRewardTrip(params.paymentMethod, params.paymentProvider);
+  const elitePayEligible = isEligibleElitePayRewardTrip(params.paymentMethod, params.paymentProvider);
+  const cardBonusBaseCents = resolveBonusBaseCents({
+    grossFareCents: params.finalFareCents,
+    driverNetCents: params.driverNetCents,
+    bonusBase: cfg.newDriverBonusBase,
+  });
+  const elitePayBonusBaseCents = resolveBonusBaseCents({
+    grossFareCents: params.finalFareCents,
+    driverNetCents: params.driverNetCents,
+    bonusBase: cfg.elitePayChampionBonusBase,
+  });
 
   const txResult = await db.runTransaction(async (tx) => {
-    const newDrvTxRef = db.collection(TX_COL).doc(sha256Short(`new-drv-5pct:${params.tripId}`));
+    const newDrvTxRef = db.collection(TX_COL).doc(sha256Short(`card-champ:${params.tripId}`));
+    const eliteTxRef = db.collection(TX_COL).doc(sha256Short(`elite-pay-champ:${params.tripId}`));
     const refDrvTxRef = db.collection(TX_COL).doc(sha256Short(`drv-ref-2pct:${params.tripId}`));
-    const [existingClaim, wSnap, newDrvTxSnap, refDrvTxSnap] = await Promise.all([
+    const [existingClaim, wSnap, newDrvTxSnap, eliteTxSnap, refDrvTxSnap] = await Promise.all([
       tx.get(claimRef),
       tx.get(walletRef),
       tx.get(newDrvTxRef),
+      tx.get(eliteTxRef),
       tx.get(refDrvTxRef),
     ]);
     if (existingClaim.exists) {
@@ -1379,6 +1453,8 @@ export async function processDriverTripGrowthOnComplete(params: {
         eligibleTripsAfter: prev.eligibleTripsAfter ?? 0,
         newDriverUnlockedNow: false,
         newDriverRewardCents: prev.newDriverRewardCents ?? 0,
+        elitePayChampionUnlockedNow: false,
+        elitePayChampionRewardCents: prev.elitePayChampionRewardCents ?? 0,
         referralRewardCents: prev.referralRewardCents ?? 0,
         loyaltyUpgradedTo: null as DriverLoyaltyTier | null,
       };
@@ -1391,6 +1467,7 @@ export async function processDriverTripGrowthOnComplete(params: {
         tripId: params.tripId,
         eligibleTripsAfter: w.eligibleCompletedTrips ?? 0,
         newDriverRewardCents: 0,
+        elitePayChampionRewardCents: 0,
         referralRewardCents: 0,
         skippedReason: 'FRAUD_FLAGGED',
         createdAt: nowMs,
@@ -1400,6 +1477,8 @@ export async function processDriverTripGrowthOnComplete(params: {
         eligibleTripsAfter: w.eligibleCompletedTrips ?? 0,
         newDriverUnlockedNow: false,
         newDriverRewardCents: 0,
+        elitePayChampionUnlockedNow: false,
+        elitePayChampionRewardCents: 0,
         referralRewardCents: 0,
         loyaltyUpgradedTo: null as DriverLoyaltyTier | null,
       };
@@ -1407,13 +1486,26 @@ export async function processDriverTripGrowthOnComplete(params: {
 
     const prevTrips = w.eligibleCompletedTrips || 0;
     const nextTrips = prevTrips + 1;
+    const prevCardTrips = w.eligibleCardCompletedTrips || 0;
+    const nextCardTrips = prevCardTrips + (cardEligible ? 1 : 0);
+    const prevEliteTrips = w.elitePayCompletedTrips || 0;
+    const nextEliteTrips = prevEliteTrips + (elitePayEligible ? 1 : 0);
+
+    // Card Payment Champion progress metric (card-only when configured).
+    const championProgressTrips = cfg.newDriverCountCardTripsOnly ? nextCardTrips : nextTrips;
+
     let newDriverRewardUnlocked = w.newDriverRewardUnlocked ?? false;
     let newDriverUnlockedAt = w.newDriverUnlockedAt ?? null;
     let newDriverRewardExpiresAt = w.newDriverRewardExpiresAt ?? null;
     let newDriverUnlockedNow = false;
     let newDriverRewardCents = 0;
 
-    if (cfg.newDriverEnabled && isVerified && !newDriverRewardUnlocked && nextTrips >= cfg.newDriverTripTarget) {
+    if (
+      cfg.newDriverEnabled &&
+      isVerified &&
+      !newDriverRewardUnlocked &&
+      championProgressTrips >= cfg.newDriverTripTarget
+    ) {
       newDriverRewardUnlocked = true;
       newDriverUnlockedAt = nowMs;
       newDriverUnlockedNow = true;
@@ -1424,7 +1516,7 @@ export async function processDriverTripGrowthOnComplete(params: {
       cfg.newDriverEnabled &&
       isVerified &&
       newDriverRewardUnlocked &&
-      nextTrips > cfg.newDriverTripTarget &&
+      championProgressTrips > cfg.newDriverTripTarget &&
       (newDriverRewardExpiresAt == null || nowMs <= newDriverRewardExpiresAt)
     ) {
       if (cardEligible) {
@@ -1433,35 +1525,92 @@ export async function processDriverTripGrowthOnComplete(params: {
             ? Math.max(0, cfg.newDriverMaxTotalRewardCents - (w.totalNewDriverRewardsCents || 0))
             : null;
         newDriverRewardCents = computeBoundedPercentCents({
-          baseCents: params.finalFareCents,
+          baseCents: cardBonusBaseCents,
           percent: cfg.newDriverCardRewardPercent,
           maxPerTripCents: cfg.newDriverMaxRewardPerTripCents,
           remainingBudgetCents: remainingCap,
         });
         if (newDriverRewardCents > 0) {
           writeGrowthTxInTx(tx, newDrvTxSnap.exists, {
-            idempotencyKey: `new-drv-5pct:${params.tripId}`,
+            idempotencyKey: `card-champ:${params.tripId}`,
             uid: params.driverUid,
             role: 'DRIVER',
-            type: 'NEW_DRIVER_5_PERCENT',
+            type: 'CARD_PAYMENT_CHAMPION',
             amountCents: newDriverRewardCents,
-            fundingSource: 'ELITE_GO_NEW_DRIVER_BUDGET',
+            fundingSource: 'ELITE_GO_CARD_PAYMENT_CHAMPION_BUDGET',
             paymentStatus: 'CREDITED_WALLET',
             tripId: params.tripId,
             calculation: {
-              tripNumber: nextTrips,
-              fareCents: params.finalFareCents,
+              tripNumber: championProgressTrips,
+              grossFareCents: params.finalFareCents,
+              bonusBaseCents: cardBonusBaseCents,
+              bonusBase: cfg.newDriverBonusBase,
               percent: cfg.newDriverCardRewardPercent,
               paymentChannel,
             },
-            auditNote: `New driver ${cfg.newDriverCardRewardPercent}% card-trip reward unlocked after ${cfg.newDriverTripTarget} trips.`,
+            auditNote: `Card Payment Champion ${cfg.newDriverCardRewardPercent}% (${cfg.newDriverBonusBase}) after ${cfg.newDriverTripTarget} card trips.`,
             nowMs,
           });
         }
       }
     }
 
-    // Referrer 2% card reward if this driver himself has unlocked referral reward (REFERRER_CARD_TRIPS basis)
+    // Elite Pay Champion
+    let elitePayChampionUnlocked = w.elitePayChampionUnlocked ?? false;
+    let elitePayChampionUnlockedAt = w.elitePayChampionUnlockedAt ?? null;
+    let elitePayChampionUnlockedNow = false;
+    let elitePayChampionRewardCents = 0;
+    if (
+      cfg.elitePayChampionEnabled &&
+      isVerified &&
+      !elitePayChampionUnlocked &&
+      nextEliteTrips >= cfg.elitePayChampionTripTarget
+    ) {
+      elitePayChampionUnlocked = true;
+      elitePayChampionUnlockedAt = nowMs;
+      elitePayChampionUnlockedNow = true;
+    } else if (
+      cfg.elitePayChampionEnabled &&
+      isVerified &&
+      elitePayChampionUnlocked &&
+      nextEliteTrips > cfg.elitePayChampionTripTarget &&
+      elitePayEligible
+    ) {
+      const remainingCap =
+        typeof cfg.elitePayChampionMaxTotalRewardCents === 'number'
+          ? Math.max(0, cfg.elitePayChampionMaxTotalRewardCents - (w.totalElitePayChampionRewardsCents || 0))
+          : null;
+      elitePayChampionRewardCents = computeBoundedPercentCents({
+        baseCents: elitePayBonusBaseCents,
+        percent: cfg.elitePayChampionRewardPercent,
+        maxPerTripCents: cfg.elitePayChampionMaxRewardPerTripCents,
+        remainingBudgetCents: remainingCap,
+      });
+      if (elitePayChampionRewardCents > 0) {
+        writeGrowthTxInTx(tx, eliteTxSnap.exists, {
+          idempotencyKey: `elite-pay-champ:${params.tripId}`,
+          uid: params.driverUid,
+          role: 'DRIVER',
+          type: 'ELITE_PAY_CHAMPION',
+          amountCents: elitePayChampionRewardCents,
+          fundingSource: 'ELITE_GO_ELITE_PAY_CHAMPION_BUDGET',
+          paymentStatus: 'CREDITED_WALLET',
+          tripId: params.tripId,
+          calculation: {
+            tripNumber: nextEliteTrips,
+            grossFareCents: params.finalFareCents,
+            bonusBaseCents: elitePayBonusBaseCents,
+            bonusBase: cfg.elitePayChampionBonusBase,
+            percent: cfg.elitePayChampionRewardPercent,
+            paymentChannel,
+          },
+          auditNote: `Elite Pay Champion ${cfg.elitePayChampionRewardPercent}% (${cfg.elitePayChampionBonusBase}) after ${cfg.elitePayChampionTripTarget} Elite Pay trips.`,
+          nowMs,
+        });
+      }
+    }
+
+    // Referrer % card reward if this driver himself has unlocked referral reward (REFERRER_CARD_TRIPS basis)
     let referralRewardCents = 0;
     if (
       cfg.driverReferralEnabled &&
@@ -1471,7 +1620,7 @@ export async function processDriverTripGrowthOnComplete(params: {
       isVerified
     ) {
       referralRewardCents = computeBoundedPercentCents({
-        baseCents: params.finalFareCents,
+        baseCents: cardBonusBaseCents,
         percent: cfg.driverReferralCardRewardPercent,
         maxPerTripCents: cfg.driverReferralMaxPerTripCents,
       });
@@ -1487,7 +1636,7 @@ export async function processDriverTripGrowthOnComplete(params: {
           tripId: params.tripId,
           calculation: {
             basis: 'REFERRER_CARD_TRIPS',
-            fareCents: params.finalFareCents,
+            bonusBaseCents: cardBonusBaseCents,
             percent: cfg.driverReferralCardRewardPercent,
             paymentChannel,
           },
@@ -1499,18 +1648,24 @@ export async function processDriverTripGrowthOnComplete(params: {
 
     const tierInfo = computeDriverLoyaltyTier(nextTrips, cfg.driverLoyaltyTiers);
     const loyaltyUpgradedTo = tierInfo.tier !== w.loyaltyTier ? tierInfo.tier : null;
+    const creditedNow = newDriverRewardCents + elitePayChampionRewardCents + referralRewardCents;
 
     tx.set(
       walletRef,
       {
         eligibleCompletedTrips: nextTrips,
+        eligibleCardCompletedTrips: nextCardTrips,
+        elitePayCompletedTrips: nextEliteTrips,
         newDriverRewardUnlocked,
         newDriverUnlockedAt,
         newDriverRewardExpiresAt,
+        elitePayChampionUnlocked,
+        elitePayChampionUnlockedAt,
         loyaltyTier: tierInfo.tier,
-        rewardWalletBalanceCents:
-          (w.rewardWalletBalanceCents || 0) + newDriverRewardCents + referralRewardCents,
+        rewardWalletBalanceCents: (w.rewardWalletBalanceCents || 0) + creditedNow,
         totalNewDriverRewardsCents: (w.totalNewDriverRewardsCents || 0) + newDriverRewardCents,
+        totalElitePayChampionRewardsCents:
+          (w.totalElitePayChampionRewardsCents || 0) + elitePayChampionRewardCents,
         totalReferralRewardsCents: (w.totalReferralRewardsCents || 0) + referralRewardCents,
         nextRewardPayoutDate: nextMondayIso(nowMs),
         updatedAt: nowMs,
@@ -1522,7 +1677,10 @@ export async function processDriverTripGrowthOnComplete(params: {
       driverUid: params.driverUid,
       tripId: params.tripId,
       eligibleTripsAfter: nextTrips,
+      eligibleCardTripsAfter: nextCardTrips,
+      elitePayTripsAfter: nextEliteTrips,
       newDriverRewardCents,
+      elitePayChampionRewardCents,
       referralRewardCents,
       paymentChannel,
       createdAt: nowMs,
@@ -1533,6 +1691,8 @@ export async function processDriverTripGrowthOnComplete(params: {
       eligibleTripsAfter: nextTrips,
       newDriverUnlockedNow,
       newDriverRewardCents,
+      elitePayChampionUnlockedNow,
+      elitePayChampionRewardCents,
       referralRewardCents,
       loyaltyUpgradedTo,
     };
@@ -1551,6 +1711,7 @@ export async function processDriverTripGrowthOnComplete(params: {
 
   // Update referral progress if this driver was referred
   let referrerUnlockedUid: string | null = null;
+  let referralFlatRewardCents = 0;
   let referredBasisRewardForUid: { referrerUid: string; cents: number } | null = null;
   if (referralDoc) {
     const rData = referralDoc.data();
@@ -1592,6 +1753,59 @@ export async function processDriverTripGrowthOnComplete(params: {
           },
           { merge: true }
         );
+
+        // Flat R250 (configurable) — idempotent one-time ledger entry per referred driver.
+        if (cfg.driverReferralFlatRewardEnabled && cfg.driverReferralFlatRewardCents > 0) {
+          const flatCents = Math.floor(cfg.driverReferralFlatRewardCents);
+          await db.runTransaction(async (tx) => {
+            const rWalletRef = db.collection(WALLETS_COL).doc(referrerUnlockedUid!);
+            const rwSnap = await tx.get(rWalletRef);
+            const rw = rwSnap.data() as GrowthDriverWallet;
+            const wrote = await createGrowthTxInTx(tx, {
+              idempotencyKey: `drv-ref-flat:${referralDoc.id}`,
+              uid: referrerUnlockedUid!,
+              role: 'DRIVER',
+              type: 'DRIVER_REFERRAL_FLAT',
+              amountCents: flatCents,
+              fundingSource: 'ELITE_GO_DRIVER_REFERRAL_FLAT_BUDGET',
+              paymentStatus: 'CREDITED_WALLET',
+              tripId: params.tripId,
+              calculation: {
+                referredDriverUid: params.driverUid,
+                referralId: referralDoc.id,
+                targetTrips: target,
+                flatRewardCents: flatCents,
+                verificationStatus: driverData.verificationStatus || null,
+              },
+              auditNote: `Refer a Driver flat reward R${(flatCents / 100).toFixed(2)} after referred driver completed ${target} verified trips.`,
+              nowMs,
+            });
+            if (wrote) {
+              referralFlatRewardCents = flatCents;
+              tx.set(
+                rWalletRef,
+                {
+                  rewardWalletBalanceCents: (rw.rewardWalletBalanceCents || 0) + flatCents,
+                  totalReferralRewardsCents: (rw.totalReferralRewardsCents || 0) + flatCents,
+                  totalReferralFlatRewardsCents: (rw.totalReferralFlatRewardsCents || 0) + flatCents,
+                  updatedAt: nowMs,
+                },
+                { merge: true }
+              );
+              tx.set(
+                referralDoc.ref,
+                {
+                  flatRewardCents: flatCents,
+                  flatRewardPaidAt: nowMs,
+                  rewardPaid: true,
+                  status: 'REWARD_PAID',
+                  updatedAt: nowMs,
+                },
+                { merge: true }
+              );
+            }
+          });
+        }
       } else if (
         cfg.driverReferralEnabled &&
         cfg.driverReferralRewardBasis === 'REFERRED_CARD_TRIPS' &&
@@ -1674,19 +1888,33 @@ export async function processDriverTripGrowthOnComplete(params: {
     await notifyDriverGrowthSafely({
       uid: params.driverUid,
       eventType: 'GROWTH_REWARD',
-      idempotencyKey: `new-drv-unlock-${params.driverUid}`,
-      title: '50-Trip Achievement Unlocked!',
-      body: `Congratulations! You completed ${cfg.newDriverTripTarget} eligible trips and unlocked your ${cfg.newDriverCardRewardPercent}% eligible card-trip reward.`,
+      idempotencyKey: `card-champ-unlock-${params.driverUid}`,
+      title: 'Card Payment Champion Unlocked!',
+      body: `Congratulations! You completed ${cfg.newDriverTripTarget} card trips and unlocked your ${cfg.newDriverCardRewardPercent}% Card Payment Champion reward.`,
+      nowMs,
+    }).catch(() => {});
+  }
+  if (txResult.elitePayChampionUnlockedNow) {
+    await notifyDriverGrowthSafely({
+      uid: params.driverUid,
+      eventType: 'GROWTH_REWARD',
+      idempotencyKey: `elite-pay-champ-unlock-${params.driverUid}`,
+      title: 'Elite Pay Champion Unlocked!',
+      body: `Congratulations! You completed ${cfg.elitePayChampionTripTarget} Elite Pay trips and unlocked your ${cfg.elitePayChampionRewardPercent}% Elite Pay Champion reward.`,
       nowMs,
     }).catch(() => {});
   }
   if (referrerUnlockedUid) {
+    const flatNote =
+      referralFlatRewardCents > 0
+        ? ` A flat R${(referralFlatRewardCents / 100).toFixed(0)} referral reward was credited.`
+        : '';
     await notifyDriverGrowthSafely({
       uid: referrerUnlockedUid,
       eventType: 'GROWTH_REWARD',
       idempotencyKey: `drv-ref-unlock-${referrerUnlockedUid}-${params.driverUid}`,
       title: 'Driver Referral Reward Unlocked!',
-      body: 'Your referred driver has completed 50 trips! Your 2% card-trip referral reward is now unlocked.',
+      body: `Your referred driver has completed ${cfg.driverReferralTripTarget} trips!${flatNote}`,
       nowMs,
     }).catch(() => {});
   }
@@ -1705,7 +1933,10 @@ export async function processDriverTripGrowthOnComplete(params: {
     eligibleTripsAfter: txResult.eligibleTripsAfter,
     newDriverUnlockedNow: txResult.newDriverUnlockedNow,
     newDriverRewardCents: txResult.newDriverRewardCents,
+    elitePayChampionUnlockedNow: txResult.elitePayChampionUnlockedNow,
+    elitePayChampionRewardCents: txResult.elitePayChampionRewardCents,
     referralRewardCents: txResult.referralRewardCents + (referredBasisRewardForUid?.cents ?? 0),
+    referralFlatRewardCents,
     campaignRewardsCents,
   };
 }
@@ -2007,27 +2238,49 @@ export async function getDriverGrowthDashboard(driverUid: string) {
   const progressSnap = await db.collection('users').doc(driverUid).collection('growthCampaignProgress').get();
   const progressByCamp = new Map(progressSnap.docs.map((d) => [d.id, d.data()]));
 
-  const tripsCompletedToward50 = Math.min(cfg.newDriverTripTarget, wallet.eligibleCompletedTrips);
-  const tripsRemainingFor50 = Math.max(0, cfg.newDriverTripTarget - wallet.eligibleCompletedTrips);
+  const cardProgress = cfg.newDriverCountCardTripsOnly
+    ? wallet.eligibleCardCompletedTrips || 0
+    : wallet.eligibleCompletedTrips;
+  const tripsCompletedToward50 = Math.min(cfg.newDriverTripTarget, cardProgress);
+  const tripsRemainingFor50 = Math.max(0, cfg.newDriverTripTarget - cardProgress);
+  const eliteProgress = wallet.elitePayCompletedTrips || 0;
+  const eliteCompletedToward = Math.min(cfg.elitePayChampionTripTarget, eliteProgress);
   const tierInfo = computeDriverLoyaltyTier(wallet.eligibleCompletedTrips, cfg.driverLoyaltyTiers);
 
   return {
     driverUid,
     newDriverAchievement: {
+      programmeName: 'Card Payment Champion',
       completedTrips: tripsCompletedToward50,
       totalEligibleTrips: wallet.eligibleCompletedTrips,
+      cardTripsCompleted: wallet.eligibleCardCompletedTrips || 0,
       targetTrips: cfg.newDriverTripTarget,
       tripsRemaining: tripsRemainingFor50,
       progressPercent: Math.round((tripsCompletedToward50 / Math.max(1, cfg.newDriverTripTarget)) * 100),
       rewardPercent: cfg.newDriverCardRewardPercent,
-      cashTripsExcluded: true,
+      bonusBase: cfg.newDriverBonusBase,
+      cashTripsExcluded: cfg.newDriverCountCardTripsOnly,
       unlocked: wallet.newDriverRewardUnlocked,
       unlockedAt: wallet.newDriverUnlockedAt,
       totalRewardEarnedCents: wallet.totalNewDriverRewardsCents,
       nextRewardPayoutDate: wallet.nextRewardPayoutDate,
       bannerMessage: wallet.newDriverRewardUnlocked
-        ? `Unlocked! You earn a ${cfg.newDriverCardRewardPercent}% reward on eligible card-paid trips.`
-        : `Welcome to Elite Go! Complete your first ${cfg.newDriverTripTarget} trips and unlock a ${cfg.newDriverCardRewardPercent}% card-trip reward. Your dedication deserves recognition.`,
+        ? `Card Payment Champion unlocked! You earn +${cfg.newDriverCardRewardPercent}% on eligible card trips (${cfg.newDriverBonusBase}).`
+        : `Card Payment Champion: complete ${cfg.newDriverTripTarget} card trips to unlock +${cfg.newDriverCardRewardPercent}% on later card earnings.`,
+    },
+    elitePayChampion: {
+      programmeName: 'Elite Pay Champion',
+      completedTrips: eliteCompletedToward,
+      totalElitePayTrips: eliteProgress,
+      targetTrips: cfg.elitePayChampionTripTarget,
+      tripsRemaining: Math.max(0, cfg.elitePayChampionTripTarget - eliteProgress),
+      progressPercent: Math.round((eliteCompletedToward / Math.max(1, cfg.elitePayChampionTripTarget)) * 100),
+      rewardPercent: cfg.elitePayChampionRewardPercent,
+      bonusBase: cfg.elitePayChampionBonusBase,
+      unlocked: wallet.elitePayChampionUnlocked === true,
+      unlockedAt: wallet.elitePayChampionUnlockedAt ?? null,
+      totalRewardEarnedCents: wallet.totalElitePayChampionRewardsCents || 0,
+      enabled: cfg.elitePayChampionEnabled,
     },
     referralProgramme: {
       referralCode: referralCode.code,
@@ -2128,7 +2381,20 @@ export async function getPassengerGrowthDashboard(passengerUid: string) {
       cashTripsUsed: profile.welcomeCashUsed,
       cashTripsRemaining: cashRemaining,
       expiresAtMs: profile.welcomeExpiresAtMs,
-      bannerMessage: `Welcome to Elite Go! Enjoy ${cfg.passengerWelcomeCardPercent}% off your first ${cfg.passengerWelcomeCardLimit} card trips or your first ${cfg.passengerWelcomeCashLimit} cash trips. Your journey starts with a reward.`,
+      elitePayDiscountPercent: cfg.passengerWelcomeElitePayPercent,
+      elitePayTripsTotal: profile.welcomeElitePayLimit ?? cfg.passengerWelcomeElitePayLimit,
+      elitePayTripsUsed: profile.welcomeElitePayUsed ?? 0,
+      elitePayTripsRemaining: Math.max(
+        0,
+        (profile.welcomeElitePayLimit ?? cfg.passengerWelcomeElitePayLimit) -
+          (profile.welcomeElitePayUsed ?? 0) -
+          (profile.welcomeElitePayHeld ?? 0)
+      ),
+      cashWelcomeEnabled: isPassengerCashWelcomeActive(cfg),
+      cashWelcomePolicyConflictResolved: cfg.cashWelcomePolicyConflictResolved,
+      bannerMessage: isPassengerCashWelcomeActive(cfg)
+        ? `Welcome to Elite Go! Enjoy ${cfg.passengerWelcomeElitePayPercent}% off your first ${cfg.passengerWelcomeElitePayLimit} Elite Pay trips, ${cfg.passengerWelcomeCardPercent}% off your first ${cfg.passengerWelcomeCardLimit} card trips, or ${cfg.passengerWelcomeCashPercent}% off your first ${cfg.passengerWelcomeCashLimit} cash trips.`
+        : `Welcome to Elite Go! Enjoy ${cfg.passengerWelcomeElitePayPercent}% off your first ${cfg.passengerWelcomeElitePayLimit} Elite Pay trips or ${cfg.passengerWelcomeCardPercent}% off your first ${cfg.passengerWelcomeCardLimit} card trips.`,
     },
     referralProgramme: {
       referralCode: referralCode.code,

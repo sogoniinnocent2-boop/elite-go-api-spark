@@ -39,6 +39,7 @@ import {
   checkEliteDriverOnlineEligibility,
   forceOfflineIfIneligible,
 } from '../services/driverOnlineEligibility';
+import { assertDriverOtpSession } from '../services/driverOtpService';
 
 function uid(req: Request): string | null {
   return (req as any).user?.uid ?? (req as any).uid ?? null;
@@ -119,6 +120,18 @@ export async function postHeartbeat(req: Request, res: Response) {
       const userSnap = await db.collection('users').doc(driverUid).get();
       const user = userSnap.data() ?? {};
       if (isOnline === true) {
+        try {
+          await assertDriverOtpSession(driverUid);
+        } catch (otpErr: any) {
+          if (otpErr?.code === 'OTP_REQUIRED') {
+            res.status(403).json({
+              error: otpErr.message || 'Driver OTP verification is required before going online.',
+              code: 'OTP_REQUIRED',
+            });
+            return;
+          }
+          throw otpErr;
+        }
         const eligibility = await checkEliteDriverOnlineEligibility(driverUid, user);
         if (!eligibility.eligible) {
           await forceOfflineIfIneligible(driverUid, eligibility, user);
@@ -134,6 +147,18 @@ export async function postHeartbeat(req: Request, res: Response) {
         { isOnline, lastHeartbeat: Date.now() },
         { merge: true }
       );
+      if (isOnline === true) {
+        // M26 Identity Shield — opportunistic interval challenge while online (never interrupts ACTIVE trips).
+        void import('../services/identityChallengeService')
+          .then((m) =>
+            m.maybeIssueIdentityChallenge({
+              driverUid,
+              trigger: 'INTERVAL',
+              deviceFingerprint: req.body?.deviceFingerprint ? String(req.body.deviceFingerprint) : null,
+            })
+          )
+          .catch(() => null);
+      }
       try {
         const { recordWorkSessionEvent } = await import('../services/driverExperienceService');
         await recordWorkSessionEvent(driverUid, isOnline ? 'ONLINE' : 'OFFLINE');
