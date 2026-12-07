@@ -30,6 +30,7 @@ import {
   handlePayshapPaymentWebhook,
   handlePaystackPaymentWebhook,
 } from './controllers/paymentWebhookController';
+import { handleLivenessProviderWebhook } from './controllers/livenessWebhookController';
 import {
   getPaystackStatus,
   initializePaystackPayment,
@@ -77,6 +78,15 @@ app.post(
   express.raw({ type: 'application/json' }),
   (req, res, next) => {
     void handlePaystackPaymentWebhook(req, res).catch(next);
+  }
+);
+
+// Liveness provider callbacks need raw body for HMAC — mount before JSON parser.
+app.post(
+  '/api/v1/identity/liveness/webhook',
+  express.raw({ type: 'application/json' }),
+  (req, res, next) => {
+    void handleLivenessProviderWebhook(req, res).catch(next);
   }
 );
 

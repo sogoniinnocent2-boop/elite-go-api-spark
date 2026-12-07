@@ -451,3 +451,48 @@ export function communicationProviderReadiness() {
       'Configure env vars, then flip a reviewed LIVE_SEND code gate — not a runtime request flag.',
   };
 }
+
+/**
+ * OTP-specific readiness for Admin diagnostics.
+ * Never returns OTP values, tokens, or secret material — only boolean presence flags.
+ * Credentials alone never imply liveSendAuthorized.
+ */
+export function otpDeliveryReadiness() {
+  const twilioPresent = twilioEnvPresent();
+  const smtpPresent = smtpEnvPresent();
+  const resendPresent = Boolean(process.env.RESEND_API_KEY || process.env.EMAIL_API_KEY);
+  const sendgridPresent = Boolean(process.env.SENDGRID_API_KEY);
+  const liveOtp = liveSendAuthorized('OTP');
+  const liveGeneral = liveSendAuthorized('GENERAL');
+  return {
+    liveSendAuthorizedForOtp: liveOtp,
+    liveSendAuthorizedForGeneral: liveGeneral,
+    gates: {
+      LIVE_SEND: process.env.LIVE_SEND === '1',
+      OTP_LIVE_SEND: process.env.OTP_LIVE_SEND === '1',
+      OTP_LIVE_SEND_FORCE: process.env.OTP_LIVE_SEND_FORCE === '1',
+      ELITE_ENV: String(process.env.ELITE_ENV || '') || null,
+    },
+    sms: {
+      credentialsPresent: twilioPresent,
+      activeProvider: resolveSmsProvider('OTP').name,
+      note: twilioPresent
+        ? liveOtp
+          ? 'Twilio live adapter selected for OTP.'
+          : 'Twilio credentials present but LIVE_SEND/OTP_LIVE_SEND not authorized — dry-run only.'
+        : 'Twilio env incomplete — SMS UNAVAILABLE.',
+    },
+    email: {
+      smtpCredentialsPresent: smtpPresent,
+      resendKeyPresent: resendPresent,
+      sendgridKeyPresent: sendgridPresent,
+      emailProviderEnv: String(process.env.EMAIL_PROVIDER || 'dev-console'),
+      note: 'Email OTP uses emailService LIVE_SEND/OTP_LIVE_SEND/EMAIL_LIVE_SEND gate; credentials alone never enable live send.',
+    },
+    security: {
+      otpValuesLogged: false,
+      secretsInResponse: false,
+      note: 'OTP codes are hashed at rest; Admin diagnostics must never expose plaintext OTP.',
+    },
+  };
+}

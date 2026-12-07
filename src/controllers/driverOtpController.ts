@@ -9,6 +9,7 @@ import {
   verifyDriverOtpChallenge,
   type OtpChannel,
 } from '../services/driverOtpService';
+import { otpDeliveryReadiness } from '../taxi/deliveryProviders';
 
 function sendErr(res: Response, error: any) {
   const status = typeof error?.status === 'number' ? error.status : 500;
@@ -97,6 +98,15 @@ export async function adminOtpRevokeHandler(req: AuthenticatedRequest, res: Resp
     const targetUid = String(req.params.uid || '');
     const reason = String(req.body?.reason || '');
     res.json(await revokeDriverOtpSession({ adminUid, targetUid, reason }));
+  } catch (error: any) {
+    sendErr(res, error);
+  }
+}
+
+/** Admin OTP delivery readiness — never exposes OTP values or credentials. */
+export async function adminOtpReadinessHandler(_req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    res.json(otpDeliveryReadiness());
   } catch (error: any) {
     sendErr(res, error);
   }

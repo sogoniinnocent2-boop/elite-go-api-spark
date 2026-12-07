@@ -528,26 +528,21 @@ export async function submitIdentityChallengeSelfie(params: {
     prev.registrationSelfiePath &&
     livenessProviderConfigured()
   ) {
-    const { compareLivenessWithProvider } = await import('./livenessProvider');
+    const { compareLivenessWithProvider, toIdentityChallengeStatus } = await import('./livenessProvider');
     const live = await compareLivenessWithProvider({
       registrationSelfiePath: prev.registrationSelfiePath,
       submittedSelfiePath: path,
       driverUid: params.driverUid,
       challengeId: params.challengeId,
     });
-    const statusMap =
-      live.decision === 'VERIFIED'
-        ? 'VERIFIED'
-        : live.decision === 'FAILED'
-          ? 'FAILED'
-          : 'REVIEW_REQUIRED';
     comparison = {
-      status: statusMap as IdentityChallengeStatus,
+      status: toIdentityChallengeStatus(live.decision) as IdentityChallengeStatus,
       evidence: {
         ...comparison.evidence,
         ...live.evidence,
         comparator: 'LIVENESS_PROVIDER',
         provider: live.provider,
+        providerDecision: live.decision,
         providerConfirmation: live.providerConfirmation,
         score: live.score,
       },
@@ -646,6 +641,83 @@ export async function decideIdentityChallenge(params: {
     }
   );
   return { success: true, challengeId: params.challengeId, decision: params.decision };
+}
+
+/**
+ * Apply a signature-verified provider callback.
+ * PROVIDER_UNAVAILABLE / PENDING / EXPIRED never become VERIFIED.
+ */
+export async function applyLivenessProviderCallback(params: {
+  challengeId: string;
+  decision: IdentityChallengeStatus;
+  providerDecision: string;
+  providerConfirmation: string | null;
+  score: number | null;
+  callbackId: string;
+}): Promise<{ success: boolean; challengeId: string; status: string; reason?: string }> {
+  const allowed: IdentityChallengeStatus[] = [
+    'VERIFIED',
+    'FAILED',
+    'RETRY_REQUIRED',
+    'REVIEW_REQUIRED',
+    'PENDING',
+  ];
+  if (!allowed.includes(params.decision)) {
+    return {
+      success: false,
+      challengeId: params.challengeId,
+      status: 'REJECTED_MAPPING',
+      reason: 'Unsupported mapped status',
+    };
+  }
+  const pd = String(params.providerDecision || '').toUpperCase();
+  if (
+    params.decision === 'VERIFIED' &&
+    (pd.includes('UNAVAILABLE') || pd === 'EXPIRED' || pd === 'PENDING')
+  ) {
+    return {
+      success: false,
+      challengeId: params.challengeId,
+      status: 'REJECTED_UNSAFE_MAPPING',
+      reason: 'Unavailable/expired/pending provider outcomes cannot verify identity.',
+    };
+  }
+
+  const ref = db.collection(IDENTITY_CHALLENGES).doc(params.challengeId);
+  const snap = await ref.get();
+  if (!snap.exists) {
+    return { success: false, challengeId: params.challengeId, status: 'NOT_FOUND' };
+  }
+  const prev = snap.data() as IdentityChallengeRecord;
+  if (prev.status === 'VERIFIED' || prev.status === 'FAILED') {
+    return {
+      success: true,
+      challengeId: params.challengeId,
+      status: prev.status,
+      reason: 'Already terminal — callback ignored',
+    };
+  }
+
+  const now = Date.now();
+  await ref.set(
+    {
+      status: params.decision,
+      updatedAt: now,
+      decidedAt: params.decision === 'PENDING' ? null : now,
+      decisionReason: `Provider callback ${params.providerDecision}`,
+      reviewerUid: 'liveness-provider',
+      evidence: {
+        ...(prev.evidence || {}),
+        comparator: 'LIVENESS_PROVIDER_WEBHOOK',
+        providerDecision: params.providerDecision,
+        providerConfirmation: params.providerConfirmation,
+        score: params.score,
+        callbackId: params.callbackId,
+      },
+    },
+    { merge: true }
+  );
+  return { success: true, challengeId: params.challengeId, status: params.decision };
 }
 
 export async function createIdentityChallengeAppeal(params: {
