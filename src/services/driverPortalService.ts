@@ -468,14 +468,23 @@ export async function getMatchedOffers(driverUid: string): Promise<{
   const rejected = await db.collection('users').doc(driverUid).collection('rejectedTrips').get();
   const rejectedIds = new Set(rejected.docs.map((d) => d.id));
   const now = Date.now();
-  // Newest requests first (index: status ASC, createdAt DESC). An unordered limit returned an arbitrary
-  // 100 of the open requests, so a fresh nearby request could be missing once more than 100 were open.
+  // Newest requests first (index: status ASC, createdAt DESC). Fall back without orderBy when the
+  // composite index is still building / missing on Spark staging — sort in memory so offers work.
   const requestedSnap = await db
     .collection('trips')
     .where('status', '==', 'REQUESTED')
     .orderBy('createdAt', 'desc')
     .limit(150)
-    .get();
+    .get()
+    .catch(async (err: unknown) => {
+      const msg = String((err as { message?: string })?.message || err);
+      if (!/requires an index|FAILED_PRECONDITION/i.test(msg)) throw err;
+      const snap = await db.collection('trips').where('status', '==', 'REQUESTED').limit(200).get();
+      const docs = [...snap.docs].sort(
+        (a, b) => Number(b.data().createdAt || 0) - Number(a.data().createdAt || 0)
+      );
+      return { docs: docs.slice(0, 150), empty: docs.length === 0 } as FirebaseFirestore.QuerySnapshot;
+    });
   // Soonest upcoming scheduled rides first (index: status ASC, scheduledFor ASC).
   const scheduledSnap = await db
     .collection('trips')
@@ -483,7 +492,16 @@ export async function getMatchedOffers(driverUid: string): Promise<{
     .where('scheduledFor', '>=', now - 60 * 60 * 1000)
     .orderBy('scheduledFor', 'asc')
     .limit(50)
-    .get();
+    .get()
+    .catch(async (err: unknown) => {
+      const msg = String((err as { message?: string })?.message || err);
+      if (!/requires an index|FAILED_PRECONDITION/i.test(msg)) throw err;
+      const snap = await db.collection('trips').where('status', '==', 'SCHEDULED').limit(100).get();
+      const docs = snap.docs
+        .filter((d) => Number(d.data().scheduledFor || 0) >= now - 60 * 60 * 1000)
+        .sort((a, b) => Number(a.data().scheduledFor || 0) - Number(b.data().scheduledFor || 0));
+      return { docs: docs.slice(0, 50), empty: docs.length === 0 } as FirebaseFirestore.QuerySnapshot;
+    });
   const candidateDocs = [...requestedSnap.docs, ...scheduledSnap.docs];
 
   const offers: MatchedOffer[] = [];
