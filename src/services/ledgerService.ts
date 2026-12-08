@@ -363,6 +363,16 @@ export async function getDriverTransactions(
     .where('driverUid', '==', driverUid)
     .orderBy('createdAt', 'desc')
     .limit(limitN)
-    .get();
+    .get()
+    .catch(async (err: unknown) => {
+      const msg = String((err as { message?: string })?.message || err);
+      if (!/requires an index|FAILED_PRECONDITION/i.test(msg)) throw err;
+      // Spark staging may lack the composite index while it builds — sort in memory.
+      const fallback = await db.collection('driverTransactions').where('driverUid', '==', driverUid).limit(Math.max(limitN * 2, 100)).get();
+      const docs = [...fallback.docs].sort(
+        (a, b) => Number((b.data() as LedgerTransaction).createdAt || 0) - Number((a.data() as LedgerTransaction).createdAt || 0)
+      );
+      return { docs: docs.slice(0, limitN) } as FirebaseFirestore.QuerySnapshot;
+    });
   return snap.docs.map((d) => d.data() as LedgerTransaction);
 }
