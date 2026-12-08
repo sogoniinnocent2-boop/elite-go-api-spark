@@ -1,0 +1,160 @@
+import express, { Application, Request, Response, NextFunction } from 'express';
+import cors from 'cors';
+import helmet from 'helmet';
+
+import { pilotLog } from './utils/pilotLogger';
+import safetyRoutes from './routes/safetyRoutes';
+import tripRoutes from './routes/tripRoutes';
+import userRoutes from './routes/userRoutes';
+import adminRoutes from './routes/adminRoutes';
+import financialRoutes from './routes/financialRoutes';
+import discRoutes from './routes/discRoutes';
+import driverPortalRoutes from './routes/driverPortalRoutes';
+import driverExperienceRoutes from './routes/driverExperienceRoutes';
+import driverExcellenceRoutes from './routes/driverExcellenceRoutes';
+import driverExpansionRoutes from './routes/driverExpansionRoutes';
+import passengerPortalRoutes from './routes/passengerPortalRoutes';
+import taxiRoutes from './routes/taxiRoutes';
+import mapsRoutes from './routes/mapsRoutes';
+import elitePlayRoutes from './routes/elitePlayRoutes';
+import driverAlertsRoutes from './routes/driverAlertsRoutes';
+import adminPlatformRoutes from './routes/adminPlatformRoutes';
+import growthRoutes from './routes/growthRoutes';
+import driverOtpRoutes from './routes/driverOtpRoutes';
+import identityChallengeRoutes from './routes/identityChallengeRoutes';
+import { identityRouter, adminIdentityRouter } from './routes/identityRoutes';
+import { publicResolverLimiter } from './middleware/rateLimiter';
+import { trackEliteCourier } from './controllers/eliteSendController';
+import {
+  handleCardPaymentWebhook,
+  handlePayshapPaymentWebhook,
+  handlePaystackPaymentWebhook,
+} from './controllers/paymentWebhookController';
+import { handleLivenessProviderWebhook } from './controllers/livenessWebhookController';
+import {
+  getPaystackStatus,
+  initializePaystackPayment,
+  verifyPaystackPayment,
+  listPaymentMethods,
+  listSavedCards,
+  validateCardPayment,
+} from './controllers/paystackController';
+import { authenticate } from './middleware/auth';
+import { buildHealthPayload } from './platform/healthSnapshot';
+import { buildCorsOptions } from './platform/corsPolicy';
+
+const app: Application = express();
+
+// Cloudflare Quick Tunnel (and any single reverse proxy) sets X-Forwarded-For.
+// express-rate-limit throws ERR_ERL_UNEXPECTED_X_FORWARDED_FOR when trust proxy is false.
+// Use hop count 1 — not `true` — so clients cannot spoof the full chain.
+app.set('trust proxy', 1);
+
+app.use(helmet());
+// Explicit allowlist — no wildcard with credentials (Wave 9).
+app.use(cors(buildCorsOptions()));
+// Honest rejection for denied browser origins (cors package otherwise surfaces as 500).
+app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
+  if (err && typeof err.message === 'string' && err.message.startsWith('CORS origin denied:')) {
+    res.status(403).json({ error: 'CORS origin denied.', detail: err.message });
+    return;
+  }
+  next(err);
+});
+
+// Payment webhooks need raw body for HMAC — mount before JSON parser.
+app.post(
+  '/api/v1/payments/webhooks/card',
+  express.raw({ type: 'application/json' }),
+  handleCardPaymentWebhook
+);
+app.post(
+  '/api/v1/payments/webhooks/payshap',
+  express.raw({ type: 'application/json' }),
+  handlePayshapPaymentWebhook
+);
+app.post(
+  '/api/v1/payments/webhooks/paystack',
+  express.raw({ type: 'application/json' }),
+  (req, res, next) => {
+    void handlePaystackPaymentWebhook(req, res).catch(next);
+  }
+);
+
+// Liveness provider callbacks need raw body for HMAC — mount before JSON parser.
+app.post(
+  '/api/v1/identity/liveness/webhook',
+  express.raw({ type: 'application/json' }),
+  (req, res, next) => {
+    void handleLivenessProviderWebhook(req, res).catch(next);
+  }
+);
+
+app.use(express.json());
+
+// Health check endpoint — includes environment markers for pilot operators.
+app.get('/health', (_req: Request, res: Response) => {
+  res.status(200).json(buildHealthPayload());
+});
+
+// API Routes
+app.use('/api/v1/safety', safetyRoutes);
+app.use('/api/v1/trips', tripRoutes);
+app.use('/api/v1/passenger', passengerPortalRoutes);
+app.use('/api/v1/users', userRoutes);
+app.use('/api/v1/identity', identityRouter);
+app.use('/api/v1/admin/identity', adminIdentityRouter);
+app.use('/api/v1/admin', adminRoutes);
+app.use('/api/v1/financial', financialRoutes);
+// Paystack TEST MODE — secret stays on server; Android only opens authorizationUrl.
+app.get('/api/v1/payments/paystack/status', authenticate, getPaystackStatus);
+app.get('/api/v1/payments/methods', authenticate, (req, res, next) => {
+  void listPaymentMethods(req as any, res).catch(next);
+});
+app.get('/api/v1/payments/cards', authenticate, (req, res, next) => {
+  void listSavedCards(req as any, res).catch(next);
+});
+app.post('/api/v1/payments/cards/validate', authenticate, (req, res, next) => {
+  void validateCardPayment(req as any, res).catch(next);
+});
+app.post('/api/v1/payments/paystack/initialize', authenticate, (req, res, next) => {
+  void initializePaystackPayment(req as any, res).catch(next);
+});
+app.post('/api/v1/payments/paystack/verify', authenticate, (req, res, next) => {
+  void verifyPaystackPayment(req as any, res).catch(next);
+});
+app.use('/api/v1/disc', discRoutes);
+app.use('/api/v1/driver', driverPortalRoutes);
+app.use('/api/v1/driver', driverExperienceRoutes);
+app.use('/api/v1/driver', driverExcellenceRoutes);
+app.use('/api/v1/driver', driverExpansionRoutes);
+app.use('/api/v1/driver/identity-shield', identityChallengeRoutes);
+app.use('/api/v1/taxi', taxiRoutes);
+app.use('/api/v1/maps', mapsRoutes);
+app.use('/api/v1/driver', driverAlertsRoutes);
+app.use('/api/v1/play', elitePlayRoutes);
+app.use('/api/v1/admin/platform', adminPlatformRoutes);
+app.use('/api/v1/growth', growthRoutes);
+app.use('/api/v1/auth/otp', driverOtpRoutes);
+app.get('/api/v1/elite-courier/track/:token', publicResolverLimiter, trackEliteCourier);
+
+// 404 handler
+app.use((req: Request, res: Response) => {
+  res.status(404).json({ error: 'Endpoint not found.' });
+});
+
+// Global Error Handler — redacted pilot diagnostics (no tokens/passwords).
+app.use((err: any, req: Request, res: Response, next: NextFunction) => {
+  const status = err.status || 500;
+  void pilotLog('error', err?.message || 'Internal server error.', {
+    status,
+    method: req.method,
+    path: req.path,
+    // Never log Authorization header or body secrets.
+  });
+  res.status(status).json({
+    error: err.message || 'Internal server error.'
+  });
+});
+
+export default app;

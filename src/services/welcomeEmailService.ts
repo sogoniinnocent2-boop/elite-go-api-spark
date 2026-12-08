@@ -1,0 +1,462 @@
+/**
+ * Registration welcome emails (transactional, not marketing) with branded PDF guides.
+ * Sent once per account (idempotency key per role + uid) and never blocks registration.
+ */
+import PDFDocument from 'pdfkit';
+import { admin, db } from '../config/firebase';
+import {
+  BRAND,
+  approvedCompanyStampPath,
+  approvedFounderSignaturePath,
+  brandLogoPath,
+  founderSignatureLines,
+  supportEmail,
+  supportPhone,
+} from './brandAssets';
+import {
+  EmailAttachment,
+  EmailMessage,
+  EmailProvider,
+  emailDeliveryLogFor,
+  sendEmailWithRetry,
+} from './emailService';
+
+export type WelcomeAudience = 'PASSENGER' | 'DRIVER';
+
+export const PASSENGER_GUIDE_VERSION = 'Passenger Guide v1.0 · December 2026';
+export const DRIVER_DISC_GUIDE_VERSION = 'Driver Operating Disc Guide v1.0 · December 2026';
+
+const GREEN = '#16C995';
+const INK = '#0D1712';
+const MUTED = '#5B6B62';
+
+export function welcomeSubject(audience: WelcomeAudience): string {
+  return audience === 'PASSENGER'
+    ? 'Welcome to Elite Go | Your Journey Starts Here'
+    : 'Welcome to the Elite Go Driver Community';
+}
+
+function greetingName(name: string | null | undefined, audience: WelcomeAudience): string {
+  const first = String(name || '').trim().split(/\s+/)[0];
+  return first || (audience === 'PASSENGER' ? 'Passenger' : 'Driver');
+}
+
+/** Approved founder signature (identical for every audience). */
+function signatureLines(): string[] {
+  return founderSignatureLines();
+}
+
+function supportLine(): string {
+  const phone = supportPhone();
+  return phone ? `Support: ${supportEmail()} · ${phone}` : `Support: ${supportEmail()}`;
+}
+
+export function passengerWelcomeText(name?: string | null): string {
+  return [
+    `Dear ${greetingName(name, 'PASSENGER')},`,
+    '',
+    'Welcome to Elite Go!',
+    '',
+    `I am ${BRAND.founderName}, Founder of ${BRAND.company}, the company behind Elite Go.`,
+    '',
+    'Thank you for registering your account and becoming part of our growing community.',
+    '',
+    'At Elite Go, we believe every journey deserves comfort, safety, convenience, and excellence.',
+    '',
+    'Our mission is to make transportation more accessible, reliable, and professional while creating meaningful opportunities for drivers and transport operators.',
+    '',
+    'With your Elite Go account, you can:',
+    '- Request rides conveniently.',
+    '- Track your driver in real time.',
+    '- Choose from available transportation services.',
+    '- Schedule trips.',
+    '- Share rides.',
+    '- Access courier services where available.',
+    '- View your trip history.',
+    '- Rate and review your driver.',
+    '- Receive important trip notifications.',
+    '',
+    'Your safety and satisfaction remain our priorities.',
+    '',
+    'We encourage you to:',
+    '- Keep your profile information accurate.',
+    '- Confirm your pickup location before requesting a trip.',
+    "- Verify your driver's identity and vehicle details.",
+    '- Never share your trip PIN with anyone except your assigned driver.',
+    '- Use the in-app safety features whenever necessary.',
+    '',
+    'Attached to this email is your official Elite Go Passenger Guide in PDF format.',
+    '',
+    'The guide contains instructions on using the application, requesting trips, tracking drivers, payments, safety features, cancellations, and customer support.',
+    '',
+    'We look forward to serving you.',
+    '',
+    'Welcome to Elite Go.',
+    '',
+    BRAND.passengerTagline,
+    '',
+    ...signatureLines(),
+    '',
+    supportLine(),
+  ].join('\n');
+}
+
+export function driverWelcomeText(name?: string | null): string {
+  return [
+    `Dear ${greetingName(name, 'DRIVER')},`,
+    '',
+    'Welcome to Elite Go!',
+    '',
+    `I am ${BRAND.founderName}, Founder of ${BRAND.company}.`,
+    '',
+    'Thank you for registering as a driver with Elite Go.',
+    '',
+    'You are joining a platform designed to create opportunities for professional drivers while providing passengers with safe, comfortable, and reliable transportation.',
+    '',
+    'At Elite Go, we believe our drivers are the foundation of our success.',
+    '',
+    'We are committed to promoting:',
+    '- Fair earning opportunities.',
+    '- Professional conduct.',
+    '- Passenger safety.',
+    '- Transparent trip information.',
+    '- Respectful treatment.',
+    '- Reliable support.',
+    '- A premium transport experience.',
+    '',
+    'Your next steps:',
+    '1. Complete your driver profile.',
+    '2. Upload your required documents.',
+    "3. Upload your driver's licence.",
+    '4. Upload your professional driving permit where applicable.',
+    '5. Upload your vehicle registration and required vehicle documents.',
+    '6. Upload clear vehicle photographs.',
+    '7. Upload your driver selfie.',
+    '8. Complete identity verification.',
+    '9. Wait for document approval.',
+    '10. Activate your account after approval.',
+    '',
+    'Please remember that registering does not automatically authorize you to transport passengers.',
+    '',
+    'Your account must satisfy the relevant verification requirements.',
+    '',
+    'Attached is your Elite Go Driver Operating Disc Guide.',
+    '',
+    'The guide explains how to print, cut, display, and use the Elite Go operating disc. Your official, numbered disc is issued in the app after your account is approved.',
+    '',
+    BRAND.driverTagline,
+    '',
+    ...signatureLines(),
+    '',
+    supportLine(),
+  ].join('\n');
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/** Plain-text body rendered as branded HTML; every line is escaped. */
+export function welcomeHtml(text: string, audience: WelcomeAudience): string {
+  const lines = text.split('\n');
+  const body: string[] = [];
+  let list: 'ul' | 'ol' | null = null;
+  const closeList = () => {
+    if (list) body.push(`</${list}>`);
+    list = null;
+  };
+  for (const raw of lines) {
+    const bullet = /^- (.*)$/.exec(raw);
+    const numbered = /^\d+\. (.*)$/.exec(raw);
+    if (bullet || numbered) {
+      const kind = bullet ? 'ul' : 'ol';
+      if (list !== kind) {
+        closeList();
+        body.push(`<${kind} style="margin:4px 0 12px 20px;padding:0">`);
+        list = kind;
+      }
+      body.push(`<li style="margin:2px 0">${escapeHtml((bullet ?? numbered)![1])}</li>`);
+      continue;
+    }
+    closeList();
+    if (raw.trim()) body.push(`<p style="margin:0 0 10px">${escapeHtml(raw)}</p>`);
+  }
+  closeList();
+  const heading = audience === 'PASSENGER' ? 'Your journey starts here' : 'Welcome to the driver community';
+  return [
+    '<!doctype html><html><body style="margin:0;background:#F4F7F5;font-family:Arial,Helvetica,sans-serif;color:#0D1712">',
+    '<table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr><td align="center" style="padding:24px 12px">',
+    '<table role="presentation" width="600" cellspacing="0" cellpadding="0" style="max-width:600px;background:#FFFFFF;border-radius:12px;overflow:hidden">',
+    `<tr><td style="background:${INK};padding:22px 28px;color:${GREEN};font-size:22px;font-weight:bold">ELITE GO`,
+    `<div style="color:#A7B8AE;font-size:12px;font-weight:normal;margin-top:4px">${escapeHtml(BRAND.company)} · ${escapeHtml(heading)}</div></td></tr>`,
+    `<tr><td style="padding:24px 28px;font-size:14px;line-height:1.55">${body.join('')}</td></tr>`,
+    `<tr><td style="background:${INK};padding:14px 28px;color:#A7B8AE;font-size:11px">${escapeHtml(BRAND.shortMark)} · ${escapeHtml(supportEmail())}</td></tr>`,
+    '</table></td></tr></table></body></html>',
+  ].join('');
+}
+
+type Doc = InstanceType<typeof PDFDocument>;
+
+function renderPdf(draw: (doc: Doc) => void): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const doc = new PDFDocument({ size: 'A4', margins: { top: 50, left: 50, right: 50, bottom: 60 } });
+    const chunks: Buffer[] = [];
+    doc.on('data', (c: Buffer) => chunks.push(c));
+    doc.on('end', () => resolve(Buffer.concat(chunks)));
+    doc.on('error', reject);
+    draw(doc);
+    doc.end();
+  });
+}
+
+function header(doc: Doc, title: string, version: string) {
+  doc.rect(0, 0, 595, 96).fill(INK);
+  const logo = brandLogoPath();
+  if (logo) {
+    try {
+      doc.image(logo, 50, 18, { width: 60, height: 60 });
+    } catch {
+      /* unreadable logo: text header only */
+    }
+  }
+  const x = logo ? 122 : 50;
+  doc.fillColor(GREEN).font('Helvetica-Bold').fontSize(22).text('ELITE GO', x, 26);
+  doc.fillColor('#A7B8AE').font('Helvetica').fontSize(9).text(BRAND.company.toUpperCase(), x, 52);
+  doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(12).text(title, x, 66);
+  doc.fillColor(MUTED).font('Helvetica').fontSize(8).text(version, 50, 104, { align: 'right', width: 495 });
+  doc.y = 124;
+}
+
+function section(doc: Doc, title: string, lines: string[]) {
+  if (doc.y > 700) doc.addPage();
+  doc.moveDown(0.6);
+  doc.fillColor(GREEN).font('Helvetica-Bold').fontSize(12).text(title, 50);
+  doc.moveDown(0.25);
+  doc.fillColor(INK).font('Helvetica').fontSize(10);
+  for (const line of lines) {
+    doc.text(line.startsWith('- ') ? `•  ${line.slice(2)}` : line, 58, doc.y, { width: 480, lineGap: 2 });
+  }
+}
+
+function signOff(doc: Doc, tagline: string) {
+  if (doc.y > 640) doc.addPage();
+  doc.moveDown(1.2);
+  const top = doc.y;
+  const signature = approvedFounderSignaturePath();
+  if (signature) {
+    try {
+      doc.image(signature, 50, top, { height: 42 });
+      doc.y = top + 46;
+    } catch {
+      doc.y = top;
+    }
+  }
+  doc.fillColor(INK).font('Helvetica-Bold').fontSize(10).text(BRAND.founderName, 50);
+  doc.font('Helvetica').fontSize(9).fillColor(MUTED).text(`${BRAND.founderTitle} — ${BRAND.company}`, 50);
+  doc.fillColor(GREEN).font('Helvetica-Bold').fontSize(9).text(tagline, 50);
+  const stamp = approvedCompanyStampPath();
+  if (stamp) {
+    try {
+      doc.image(stamp, 430, top, { width: 110 });
+    } catch {
+      /* unreadable stamp file: omit rather than imitate */
+    }
+  }
+  doc.moveDown(0.8);
+  doc.fillColor(MUTED).font('Helvetica').fontSize(8).text(`${BRAND.shortMark} · ${supportLine()}`, 50);
+}
+
+export function generatePassengerGuidePdf(): Promise<Buffer> {
+  return renderPdf((doc) => {
+    header(doc, 'Passenger Guide', PASSENGER_GUIDE_VERSION);
+    section(doc, 'Getting started', [
+      'Sign in with the email and password you registered with. Keep your profile name and phone number accurate so your driver can find you.',
+      'Allow location access so the map can show where you are. You can still type an address if you prefer not to share location.',
+    ]);
+    section(doc, 'Requesting a trip', [
+      '- Tap "Where to?" and choose your destination by searching, picking a saved place or tapping the map.',
+      '- Check the pickup pin. Move it to the exact spot where you are waiting before you request.',
+      '- Choose a ride option. The fare shown is calculated by Elite Go before you confirm.',
+      '- Tap request once. The app shows when Elite Go is finding a driver.',
+    ]);
+    section(doc, 'Tracking your driver', [
+      "When a driver accepts you will see their name, photo, rating, vehicle and registration. The map shows the driver's live position and the estimated arrival time.",
+      'If the driver location is delayed, the app says so instead of guessing.',
+    ]);
+    section(doc, 'Your pickup PIN', [
+      'Your 4-digit pickup PIN appears once your driver has arrived. Check the vehicle and registration first, then give the PIN only to that driver. The trip starts only after the correct PIN is entered.',
+      'Never share your PIN with anyone else, and never send it in chat before you are at the vehicle.',
+    ]);
+    section(doc, 'Waiting time', [
+      'After your driver has arrived, a short free waiting period applies. If you need longer, waiting time may be charged at the rate shown in the app during the trip.',
+    ]);
+    section(doc, 'Payments', [
+      'Cash is always available. Other payment methods appear in the app only where they are active. Elite Go never asks for your card details by email, chat or phone.',
+      'Your receipt and fare breakdown are in Activity after each trip.',
+    ]);
+    section(doc, 'Cancellations', [
+      'You can cancel from the trip screen. Any cancellation terms that apply are shown in the app before you confirm the cancellation.',
+    ]);
+    section(doc, 'Safety', [
+      '- Confirm the driver, vehicle and registration match the app before getting in.',
+      '- Share your live trip with someone you trust from the trip screen.',
+      '- Use the Safety Centre for emergency help and to report an incident.',
+      '- Wear your seatbelt and sit where you feel safe.',
+    ]);
+    section(doc, 'Customer support', [
+      `Open Profile → Help & Support in the app, or contact ${supportEmail()}${supportPhone() ? ` / ${supportPhone()}` : ''}. Include your trip reference (for example EG-1A2B3C4D) so we can help faster.`,
+    ]);
+    signOff(doc, BRAND.passengerTagline);
+  });
+}
+
+/** Specimen disc: printable artwork with no disc number. The numbered disc is issued after approval. */
+function specimenDisc(doc: Doc, cx: number, cy: number) {
+  const r = 128; // ~90 mm diameter at 72 pt/in
+  doc.save();
+  doc.lineWidth(1).strokeColor('#9AA5A0').dash(5, { space: 4 }).circle(cx, cy, r + 10).stroke().undash();
+  doc.circle(cx, cy, r).fill(INK);
+  doc.lineWidth(6).strokeColor(GREEN).circle(cx, cy, r - 6).stroke();
+  doc.lineWidth(1).strokeColor('#D6B56D').circle(cx, cy, r - 16).stroke();
+  doc.fillColor(GREEN).font('Helvetica-Bold').fontSize(26).text('ELITE GO', cx - r, cy - 62, { width: r * 2, align: 'center' });
+  doc.fillColor('#A7B8AE').font('Helvetica').fontSize(8).text(BRAND.company.toUpperCase(), cx - r, cy - 32, { width: r * 2, align: 'center' });
+  doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(11).text('REGISTERED DRIVER', cx - r, cy - 12, { width: r * 2, align: 'center' });
+  doc.fillColor('#D6B56D').font('Helvetica-Bold').fontSize(14).text('SPECIMEN', cx - r, cy + 10, { width: r * 2, align: 'center' });
+  doc.fillColor('#A7B8AE').font('Helvetica').fontSize(7).text('Not valid for operation', cx - r, cy + 30, { width: r * 2, align: 'center' });
+  doc.fillColor('#A7B8AE').font('Helvetica').fontSize(7).text('Disc no. · driver · vehicle · expiry', cx - r, cy + 46, { width: r * 2, align: 'center' });
+  doc.fillColor(GREEN).font('Helvetica-Bold').fontSize(8).text(BRAND.shortMark, cx - r, cy + 70, { width: r * 2, align: 'center' });
+  doc.restore();
+  doc.fillColor(MUTED).font('Helvetica').fontSize(8).text('✂  Cut along the dashed line', cx - r, cy + r + 16, { width: r * 2, align: 'center' });
+}
+
+export function generateDriverDiscGuidePdf(): Promise<Buffer> {
+  return renderPdf((doc) => {
+    header(doc, 'Driver Operating Disc Guide', DRIVER_DISC_GUIDE_VERSION);
+    section(doc, 'About your operating disc', [
+      'The Elite Go operating disc identifies your approved vehicle to passengers. Your official disc carries your disc number, name, vehicle registration and expiry, and is issued in the app (Account → Operating disc) only after your documents and vehicle are approved.',
+      'The disc below is a specimen so you can see the layout and practise printing. It is not valid for operation.',
+      'The disc is an Elite Go identification aid. It is not a licence or operating permit and does not replace any legal requirement that applies to you or your vehicle.',
+    ]);
+    specimenDisc(doc, 297, doc.y + 160);
+    doc.y += 330;
+    section(doc, 'Printing', [
+      '- Download the official disc PDF from the app once approved.',
+      '- Print on A4 at 100% / "Actual size" (do not use "Fit to page"), in colour.',
+      '- Use thick paper or card (200 gsm or heavier) so the disc stays flat.',
+      '- Check the printed circle measures about 90 mm across.',
+    ]);
+    section(doc, 'Cutting', [
+      '- Cut slowly along the dashed outer line with sharp scissors or a craft knife on a cutting mat.',
+      '- Keep the coloured ring intact; do not trim into the text.',
+      '- Optional: laminate or place in a clear disc holder to protect it from sun and moisture.',
+    ]);
+    section(doc, 'Displaying the disc in your vehicle', [
+      "- Display it where passengers can see it from outside, for example the lower passenger-side corner of the windscreen, without blocking the driver's view.",
+      '- Follow any applicable traffic and vehicle-display rules where you operate.',
+      '- Only display a current disc for the vehicle it was issued to. Remove it if your account or vehicle is suspended, or when the disc expires.',
+      '- Passengers can check your disc in the app; a disc alone is never proof of approval.',
+    ]);
+    section(doc, 'Driver conduct', [
+      '- Be courteous, punctual and professional with every passenger.',
+      '- Start a trip only after verifying the passenger\'s pickup PIN.',
+      '- Follow the route and pricing shown in the app; never ask for extra cash outside the app.',
+      '- Keep your vehicle clean, roadworthy and as described in your profile.',
+    ]);
+    section(doc, 'Safety requirements', [
+      '- Obey all road laws and speed limits; never use your phone by hand while driving.',
+      '- Never drive while tired or impaired. Rest when the app tells you to.',
+      '- Do not let anyone else drive under your account.',
+      '- Report any incident through the Safety Centre straight away.',
+    ]);
+    signOff(doc, BRAND.driverTagline);
+  });
+}
+
+export interface WelcomeRecipient {
+  uid: string;
+  email: string | null;
+  name: string | null;
+}
+
+export function welcomeIdempotencyKey(audience: WelcomeAudience, uid: string): string {
+  return `WELCOME-${audience}-${uid}`;
+}
+
+export async function buildWelcomeMessage(
+  audience: WelcomeAudience,
+  recipient: WelcomeRecipient
+): Promise<EmailMessage | null> {
+  const to = String(recipient.email || '').trim();
+  if (!to || !to.includes('@')) return null;
+  const text = audience === 'PASSENGER' ? passengerWelcomeText(recipient.name) : driverWelcomeText(recipient.name);
+  const attachment: EmailAttachment =
+    audience === 'PASSENGER'
+      ? { filename: 'Elite-Go-Passenger-Guide.pdf', contentType: 'application/pdf', content: await generatePassengerGuidePdf() }
+      : { filename: 'Elite-Go-Driver-Operating-Disc-Guide.pdf', contentType: 'application/pdf', content: await generateDriverDiscGuidePdf() };
+  return {
+    to,
+    subject: welcomeSubject(audience),
+    textBody: text,
+    htmlBody: welcomeHtml(text, audience),
+    attachments: [attachment],
+    idempotencyKey: welcomeIdempotencyKey(audience, recipient.uid),
+    metadata: { category: 'TRANSACTIONAL_WELCOME', audience, uid: recipient.uid },
+  };
+}
+
+async function resolveRecipient(uid: string): Promise<WelcomeRecipient> {
+  let email: string | null = null;
+  let name: string | null = null;
+  try {
+    const user = await admin.auth().getUser(uid);
+    email = user.email ?? null;
+    name = user.displayName ?? null;
+  } catch {
+    /* fall back to profile */
+  }
+  const profile = (await db.collection('users').doc(uid).get()).data() ?? {};
+  email = email || (typeof profile.email === 'string' ? profile.email : null);
+  name =
+    (typeof profile.fullName === 'string' && profile.fullName) ||
+    (typeof profile.firstName === 'string' && profile.firstName) ||
+    (typeof profile.displayName === 'string' && profile.displayName) ||
+    name;
+  return { uid, email, name };
+}
+
+/** Best-effort: failures are logged and recorded by the email service, never thrown to registration. */
+export async function sendWelcomeEmail(
+  uid: string,
+  audience: WelcomeAudience,
+  provider?: EmailProvider
+): Promise<'SKIPPED_NO_EMAIL' | string> {
+  const prior = await emailDeliveryLogFor(welcomeIdempotencyKey(audience, uid));
+  if (prior && prior.status !== 'FAILED') return prior.status;
+  const message = await buildWelcomeMessage(audience, await resolveRecipient(uid));
+  if (!message) return 'SKIPPED_NO_EMAIL';
+  const log = await sendEmailWithRetry(message, provider);
+  return log.status;
+}
+
+export function welcomeOnIdentityEnabled(): boolean {
+  return (process.env.WELCOME_EMAIL_ON_IDENTITY || 'true').toLowerCase() !== 'false';
+}
+
+/** Hook after a first identity record: PASSENGER → passenger welcome, ELITE_DRIVER → driver welcome. */
+export async function welcomeAfterIdentity(uid: string, purpose: unknown): Promise<string> {
+  if (!welcomeOnIdentityEnabled()) return 'DISABLED';
+  const p = String(purpose || '').toUpperCase();
+  const audience: WelcomeAudience | null = p === 'PASSENGER' ? 'PASSENGER' : p === 'ELITE_DRIVER' ? 'DRIVER' : null;
+  if (!audience) return 'SKIPPED_UNKNOWN_PURPOSE';
+  try {
+    return await sendWelcomeEmail(uid, audience);
+  } catch (error) {
+    console.error('[welcome-email] Could not send welcome email:', error instanceof Error ? error.message : error);
+    return 'ERROR';
+  }
+}

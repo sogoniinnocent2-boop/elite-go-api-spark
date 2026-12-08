@@ -1,0 +1,25 @@
+﻿node_modules/
+dist/
+.env
+.env.local
+.env.*.local
+coverage/
+*.log
+
+# Local run output (may contain uids/tokens) and scripts with embedded OAuth client credentials
+logs/
+seed-out.txt
+seed-result.json
+seed-stage3-result.json
+verify-pdf-result.json
+scripts/backup-production-firestore.js
+
+# Spark / Render secrets — never commit
+.env
+.env.*
+!.env.example
+**/secrets/
+*service-account*.json
+*-sa.json
+GOOGLE_APPLICATION_CREDENTIALS*
+FIREBASE_SERVICE_ACCOUNT*

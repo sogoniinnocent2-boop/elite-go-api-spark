@@ -1,0 +1,33 @@
+# Blueprint only — DO NOT auto-apply without owner approval.
+# Elite Go API on Render Free (Spark Firebase; no Google Cloud billing).
+# Limitations: sleeps after ~15m idle; ~1m cold start; 750 free hours/month; 512MB RAM.
+# See EliteGo/docs/ELITE_GO_SPARK_API_HOSTING_ALTERNATIVES_2026-12-08.md
+
+services:
+  - type: web
+    name: elite-go-api-spark
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: ELITE_ENV
+        value: STAGING
+      - key: FIREBASE_PROJECT_ID
+        value: elitego-staging
+      - key: STAGING_FIREBASE_PROJECT_ID
+        value: elitego-staging
+      - key: FIREBASE_STORAGE_BUCKET
+        value: elitego-staging.firebasestorage.app
+      - key: LIVE_CHARGING_ENABLED
+        value: "false"
+      - key: USE_EMULATOR
+        value: "false"
+      - key: CORS_ALLOWED_ORIGINS
+        value: https://elitego-app.web.app,https://elitego-app.firebaseapp.com,https://elitego-staging.web.app,https://elitego-staging.firebaseapp.com
+      # Owner must set in Render Dashboard (secret). Never commit the JSON.
+      - key: GOOGLE_APPLICATION_CREDENTIALS_JSON
+        sync: false
+      - key: PORT
+        value: "8080"
