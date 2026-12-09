@@ -1,8 +1,16 @@
 /**
- * Controlled staging acceptance E2E — loads gate0 credentials locally.
- * NEVER logs passwords, tokens, or secrets. Writes redacted evidence JSON only.
+ * Quota-safe staging acceptance E2E — resumable sections, preflight gate.
+ * NEVER logs passwords, tokens, cookies, or secrets.
  *
- * Usage: node scripts/staging-final-acceptance-e2e.mjs
+ * Usage:
+ *   node scripts/staging-final-acceptance-e2e.mjs                 # all sections after preflight
+ *   node scripts/staging-final-acceptance-e2e.mjs --section=preflight
+ *   node scripts/staging-final-acceptance-e2e.mjs --section=auth,architecture
+ *   node scripts/staging-final-acceptance-e2e.mjs --section=cash --skip-passed-auth
+ *   node scripts/staging-final-acceptance-e2e.mjs --resume-from=cash
+ *
+ * Sections (order): preflight → auth → architecture → cash → independent → fleet → admin → webhook
+ * Transaction-heavy sections refuse to start when health.firestoreQuota.paused or unhealthy.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -11,24 +19,55 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const API = process.env.ELITE_STAGING_API || 'https://elite-go-api-spark.onrender.com/api/v1';
 const HEALTH = process.env.ELITE_STAGING_HEALTH || 'https://elite-go-api-spark.onrender.com/health';
-const EVIDENCE_DIR = path.resolve(
+const EVIDENCE_ROOT = path.resolve(
   'C:/Users/cash/OneDrive/Desktop/AndroidStudioProjects/EliteGo/docs/staging-final-acceptance-evidence'
 );
 const GATE0 = 'C:/egb/gate0';
+const ALL_SECTIONS = [
+  'preflight',
+  'auth',
+  'architecture',
+  'cash',
+  'independent',
+  'fleet',
+  'admin',
+  'webhook',
+];
+const HEAVY = new Set(['cash', 'independent', 'fleet', 'admin', 'webhook']);
 
-fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
+function parseArgs(argv) {
+  const out = {
+    sections: null,
+    resumeFrom: null,
+    skipPassedAuth: false,
+    forceHeavy: false,
+    runId: null,
+  };
+  for (const a of argv) {
+    if (a.startsWith('--section=')) {
+      out.sections = a
+        .slice('--section='.length)
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    } else if (a.startsWith('--resume-from=')) {
+      out.resumeFrom = a.slice('--resume-from='.length).trim();
+    } else if (a === '--skip-passed-auth') {
+      out.skipPassedAuth = true;
+    } else if (a === '--force-heavy') {
+      out.forceHeavy = true;
+    } else if (a.startsWith('--run-id=')) {
+      out.runId = a.slice('--run-id='.length).trim();
+    }
+  }
+  return out;
+}
 
 function redactEmail(email) {
   const s = String(email || '');
   const i = s.indexOf('@');
   if (i < 3) return '***';
   return `${s.slice(0, 2)}***${s.slice(i)}`;
-}
-
-function writeEvidence(name, obj) {
-  const p = path.join(EVIDENCE_DIR, name);
-  fs.writeFileSync(p, JSON.stringify(obj, null, 2));
-  return p;
 }
 
 function readJson(file) {
@@ -43,6 +82,42 @@ function loadEnvFile(file) {
     out[m[1]] = m[2].replace(/^["']|["']$/g, '');
   }
   return out;
+}
+
+function haversineKm(a, b) {
+  const toRad = (d) => (d * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(b.latitude - a.latitude);
+  const dLon = toRad(b.longitude - a.longitude);
+  const lat1 = toRad(a.latitude);
+  const lat2 = toRad(b.latitude);
+  const h =
+    Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
+  return Math.round(R * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h)) * 100) / 100;
+}
+
+function safeBody(json) {
+  if (!json || typeof json !== 'object') return json;
+  const copy = { ...json };
+  for (const k of Object.keys(copy)) {
+    if (/token|password|secret|cookie|authorization|authorizationUrl/i.test(k)) {
+      copy[k] = copy[k] ? 'REDACTED_PRESENT' : null;
+    }
+  }
+  if (copy.reference) copy.reference = String(copy.reference).slice(0, 12) + '…';
+  if (copy.tripId) copy.tripId = String(copy.tripId).slice(0, 8) + '…';
+  if (copy.quoteId) copy.quoteId = String(copy.quoteId).slice(0, 10) + '…';
+  if (copy.fareQuoteId) copy.fareQuoteId = String(copy.fareQuoteId).slice(0, 10) + '…';
+  return copy;
+}
+
+class QuotaExceededError extends Error {
+  constructor(step, result) {
+    super(`QUOTA_EXCEEDED at ${step}`);
+    this.step = step;
+    this.result = result;
+    this.code = 'FIRESTORE_QUOTA_EXCEEDED';
+  }
 }
 
 async function signIn(apiKey, email, password) {
@@ -64,6 +139,7 @@ async function signIn(apiKey, email, password) {
 }
 
 async function api(token, method, route, body) {
+  const started = Date.now();
   const res = await fetch(`${API}${route}`, {
     method,
     headers: {
@@ -80,125 +156,256 @@ async function api(token, method, route, body) {
   } catch {
     json = { raw: text.slice(0, 500) };
   }
-  return { status: res.status, json, ok: res.ok };
+  const requestId =
+    res.headers.get('x-request-id') ||
+    res.headers.get('cf-ray') ||
+    res.headers.get('x-render-request-id') ||
+    null;
+  return {
+    status: res.status,
+    json,
+    ok: res.ok,
+    requestId,
+    elapsedMs: Date.now() - started,
+    at: new Date().toISOString(),
+  };
+}
+
+function isQuotaResult(result) {
+  const code = result?.json?.code || result?.json?.error || '';
+  const msg = JSON.stringify(result?.json || {}).slice(0, 800);
+  return (
+    result?.status === 503 && /QUOTA|RESOURCE_EXHAUSTED|FIRESTORE_QUOTA/i.test(msg + code)
+  ) || /RESOURCE_EXHAUSTED|FIRESTORE_QUOTA_EXCEEDED|Quota exceeded/i.test(msg + code);
 }
 
 function stopIfQuota(result, step) {
-  const code = result?.json?.code || result?.json?.error || '';
-  const msg = JSON.stringify(result?.json || {}).slice(0, 500);
-  if (/QUOTA|FIRESTORE_QUOTA|RESOURCE_EXHAUSTED/i.test(msg + code) || result.status === 503) {
-    if (/QUOTA|RESOURCE_EXHAUSTED|FIRESTORE_QUOTA/i.test(msg + code)) {
-      throw Object.assign(new Error(`QUOTA_EXCEEDED at ${step}`), { step, result });
-    }
+  if (isQuotaResult(result)) {
+    throw new QuotaExceededError(step, {
+      status: result.status,
+      code: result.json?.code || null,
+      requestId: result.requestId,
+      at: result.at,
+      body: safeBody(result.json),
+    });
   }
 }
 
+function resolveSections(args) {
+  if (args.sections?.length) return args.sections;
+  if (args.resumeFrom) {
+    const i = ALL_SECTIONS.indexOf(args.resumeFrom);
+    if (i < 0) throw new Error(`Unknown resume-from section: ${args.resumeFrom}`);
+    return ALL_SECTIONS.slice(i);
+  }
+  return [...ALL_SECTIONS];
+}
+
 async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const runId =
+    args.runId ||
+    `run-${new Date().toISOString().replace(/[:.]/g, '').replace('T', 'T').slice(0, 16)}Z`;
+  const EVIDENCE_DIR = path.join(EVIDENCE_ROOT, runId);
+  fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
+
+  const writeEvidence = (name, obj) => {
+    const p = path.join(EVIDENCE_DIR, name);
+    fs.writeFileSync(p, JSON.stringify(obj, null, 2));
+    return p;
+  };
+  const writeRootSummary = (obj) => {
+    // Pointer summary at root — does not delete historical run folders.
+    fs.writeFileSync(path.join(EVIDENCE_ROOT, 'SUMMARY.json'), JSON.stringify(obj, null, 2));
+  };
+
   const report = {
     startedAt: new Date().toISOString(),
+    runId,
+    evidenceDir: EVIDENCE_DIR,
     api: API,
+    commitExpected: 'dc42fda',
+    deploymentExpected: 'dep-dcco2tcipgvc73eud3lg',
     verdict: 'IN_PROGRESS',
+    sectionsRequested: resolveSections(args),
+    sectionResults: {},
+    workflows: {
+      passengerDriverAdminLogin: 'NOT RUN',
+      membershipArchitecture: 'NOT RUN',
+      cashRide: 'NOT RUN',
+      independentMembership: 'NOT RUN',
+      fleetMembership: 'NOT RUN',
+      adminDesk: 'NOT RUN',
+      paystackWebhookSecurity: 'NOT RUN',
+    },
     steps: [],
+    blockers: [],
   };
 
-  const healthRes = await fetch(HEALTH);
-  const health = await healthRes.json();
-  report.health = {
-    paused: health?.firestoreQuota?.paused,
-    liveChargingEnabled: health?.liveChargingEnabled,
-    paystackMode: health?.paymentProviders?.rails?.PAYSTACK?.mode,
-    webhookSigningSecretConfigured:
-      health?.paymentProviders?.rails?.PAYSTACK?.webhookSigningSecretConfigured,
-    timestamp: health?.timestamp,
+  const sessions = {
+    passenger: null,
+    driver: null,
+    admin: null,
+    apiKey: null,
   };
-  writeEvidence('00-health.json', report.health);
-  if (health?.firestoreQuota?.paused) {
-    report.verdict = 'BLOCKED_QUOTA';
-    writeEvidence('SUMMARY.json', report);
-    console.log('BLOCKED_QUOTA');
-    process.exit(2);
+
+  const mark = (workflow, status) => {
+    report.workflows[workflow] = status;
+  };
+
+  const step = (entry) => {
+    report.steps.push(entry);
+    return entry;
+  };
+
+  async function fetchHealth() {
+    const healthRes = await fetch(HEALTH);
+    const health = await healthRes.json();
+    return {
+      status: health?.status,
+      paused: health?.firestoreQuota?.paused === true,
+      pauseRemainingSeconds: health?.firestoreQuota?.pauseRemainingSeconds ?? 0,
+      liveChargingEnabled: health?.liveChargingEnabled === true,
+      paystackMode: health?.paymentProviders?.rails?.PAYSTACK?.mode,
+      webhookSigningSecretConfigured:
+        health?.paymentProviders?.rails?.PAYSTACK?.webhookSigningSecretConfigured === true,
+      secretConfigured: health?.paymentProviders?.rails?.PAYSTACK?.secretConfigured === true,
+      timestamp: health?.timestamp,
+      projectId: health?.projectId,
+      rawFirestoreQuota: health?.firestoreQuota || null,
+    };
   }
 
-  const envE2e = loadEnvFile('C:/egb/elite-go-web-hosting/.env.e2e');
-  const apiKey = envE2e.VITE_FIREBASE_API_KEY;
-  if (!apiKey) throw new Error('Missing VITE_FIREBASE_API_KEY in .env.e2e');
-
-  const pilot = readJson(path.join(GATE0, 'FREE_WEB_PILOT_ACCOUNTS.json'));
-  const adminCandidates = [];
-  for (const name of ['HOSTING_ADMIN_LOGIN.json', 'FOUNDER_ADMIN_CREDENTIALS.txt']) {
-    const p = path.join(GATE0, name);
-    if (fs.existsSync(p)) adminCandidates.push({ name, cred: readJson(p) });
+  // ---------- PREFLIGHT ----------
+  async function sectionPreflight() {
+    const health = await fetchHealth();
+    report.health = health;
+    writeEvidence('00-health.json', health);
+    if (health.status !== 'healthy') {
+      report.sectionResults.preflight = 'FAIL';
+      throw Object.assign(new Error('SERVICE_UNHEALTHY'), { code: 'SERVICE_UNHEALTHY' });
+    }
+    if (health.paused) {
+      report.sectionResults.preflight = 'BLOCKED';
+      report.blockers.push('firestoreQuota.paused=true — refuse transaction-heavy sections');
+      throw Object.assign(new Error('BLOCKED_QUOTA_PAUSED'), { code: 'BLOCKED_QUOTA_PAUSED' });
+    }
+    if (health.liveChargingEnabled) {
+      report.blockers.push('LIVE_CHARGING_ENABLED unexpectedly true — abort');
+      report.sectionResults.preflight = 'FAIL';
+      throw Object.assign(new Error('LIVE_GATE_ON'), { code: 'LIVE_GATE_ON' });
+    }
+    if (!health.webhookSigningSecretConfigured) {
+      report.blockers.push(
+        'PAYSTACK_WEBHOOK_SECRET not configured (webhookSigningSecretConfigured=false) — founder action required'
+      );
+    }
+    // Stability sample: two spaced health reads (no auth Firestore burn).
+    await new Promise((r) => setTimeout(r, 1500));
+    const health2 = await fetchHealth();
+    writeEvidence('00-health-recheck.json', health2);
+    if (health2.paused) {
+      report.sectionResults.preflight = 'BLOCKED';
+      report.blockers.push('firestoreQuota flipped to paused during preflight recheck');
+      throw Object.assign(new Error('BLOCKED_QUOTA_PAUSED'), { code: 'BLOCKED_QUOTA_PAUSED' });
+    }
+    report.sectionResults.preflight = 'PASS';
+    step({
+      step: 'preflight',
+      ok: true,
+      paused: false,
+      webhookSigningSecretConfigured: health.webhookSigningSecretConfigured,
+      liveChargingEnabled: false,
+    });
+    return health;
   }
-  const driverCredFile = readJson(path.join(GATE0, 'STAGING_DRIVER_CREDENTIALS.txt'));
 
-  let driverPassword = driverCredFile.password;
-  if (!driverPassword && driverCredFile.passwordFile) {
-    const pf = path.isAbsolute(driverCredFile.passwordFile)
-      ? driverCredFile.passwordFile
-      : path.join(GATE0, driverCredFile.passwordFile);
-    if (fs.existsSync(pf)) {
-      const raw = fs.readFileSync(pf, 'utf8').trim();
-      try {
-        driverPassword = JSON.parse(raw).password || raw;
-      } catch {
-        driverPassword = raw;
-      }
+  function assertHeavyAllowed() {
+    if (args.forceHeavy) return;
+    if (report.health?.paused) {
+      throw Object.assign(new Error('REFUSE_HEAVY_QUOTA_PAUSED'), {
+        code: 'REFUSE_HEAVY_QUOTA_PAUSED',
+      });
+    }
+    if (report.health?.status && report.health.status !== 'healthy') {
+      throw Object.assign(new Error('REFUSE_HEAVY_UNHEALTHY'), { code: 'REFUSE_HEAVY_UNHEALTHY' });
     }
   }
-  // FREE_WEB_PILOT may point driver.passwordFile
-  if (pilot.driver?.passwordFile && !driverPassword) {
-    const pf = path.isAbsolute(pilot.driver.passwordFile)
-      ? pilot.driver.passwordFile
-      : path.join(GATE0, pilot.driver.passwordFile);
-    if (fs.existsSync(pf)) {
-      const raw = fs.readFileSync(pf, 'utf8').trim();
-      try {
-        driverPassword = JSON.parse(raw).password || raw;
-      } catch {
-        driverPassword = raw;
+
+  // ---------- AUTH ----------
+  async function sectionAuth() {
+    const envE2e = loadEnvFile('C:/egb/elite-go-web-hosting/.env.e2e');
+    const apiKey = envE2e.VITE_FIREBASE_API_KEY;
+    if (!apiKey) throw new Error('Missing VITE_FIREBASE_API_KEY in .env.e2e');
+    sessions.apiKey = apiKey;
+
+    const pilot = readJson(path.join(GATE0, 'FREE_WEB_PILOT_ACCOUNTS.json'));
+    const adminCandidates = [];
+    for (const name of ['HOSTING_ADMIN_LOGIN.json', 'FOUNDER_ADMIN_CREDENTIALS.txt']) {
+      const p = path.join(GATE0, name);
+      if (fs.existsSync(p)) adminCandidates.push({ name, cred: readJson(p) });
+    }
+    const driverCredFile = readJson(path.join(GATE0, 'STAGING_DRIVER_CREDENTIALS.txt'));
+    let driverPassword = driverCredFile.password;
+    if (!driverPassword && driverCredFile.passwordFile) {
+      const pf = path.isAbsolute(driverCredFile.passwordFile)
+        ? driverCredFile.passwordFile
+        : path.join(GATE0, driverCredFile.passwordFile);
+      if (fs.existsSync(pf)) {
+        const raw = fs.readFileSync(pf, 'utf8').trim();
+        try {
+          driverPassword = JSON.parse(raw).password || raw;
+        } catch {
+          driverPassword = raw;
+        }
       }
     }
-  }
+    if (pilot.driver?.passwordFile && !driverPassword) {
+      const pf = path.isAbsolute(pilot.driver.passwordFile)
+        ? pilot.driver.passwordFile
+        : path.join(GATE0, pilot.driver.passwordFile);
+      if (fs.existsSync(pf)) {
+        const raw = fs.readFileSync(pf, 'utf8').trim();
+        try {
+          driverPassword = JSON.parse(raw).password || raw;
+        } catch {
+          driverPassword = raw;
+        }
+      }
+    }
 
-  const passengerEmail = pilot.passenger?.email || pilot.passengerEmail;
-  const passengerPassword = pilot.passenger?.password;
-  const driverEmail = driverCredFile.email || pilot.driver?.email;
-  if (!passengerEmail || !passengerPassword) throw new Error('Passenger gate0 credentials incomplete');
-  if (!driverEmail || !driverPassword) throw new Error('Driver gate0 credentials incomplete');
-  if (!adminCandidates.length) throw new Error('Admin gate0 credentials incomplete');
+    const passengerEmail = pilot.passenger?.email || pilot.passengerEmail;
+    const passengerPassword = pilot.passenger?.password;
+    const driverEmail = driverCredFile.email || pilot.driver?.email;
+    if (!passengerEmail || !passengerPassword) throw new Error('Passenger gate0 credentials incomplete');
+    if (!driverEmail || !driverPassword) throw new Error('Driver gate0 credentials incomplete');
+    if (!adminCandidates.length) throw new Error('Admin gate0 credentials incomplete');
 
-  // --- Auth ---
-  let pax;
-  let drv;
-  let adm;
-  try {
-    pax = await signIn(apiKey, passengerEmail, passengerPassword);
-    report.steps.push({ step: 'passenger_auth', ok: true, email: redactEmail(pax.email), uid: pax.localId?.slice(0, 6) + '…' });
-  } catch (e) {
-    report.steps.push({ step: 'passenger_auth', ok: false, error: String(e.code || e.message) });
-    report.verdict = 'FAILED_AUTH_PASSENGER';
-    writeEvidence('SUMMARY.json', report);
-    console.log(report.verdict);
-    process.exit(1);
-  }
+    // Reuse session file if skip-passed-auth and tokens still present (tokens not persisted — re-login once).
+    const pax = await signIn(apiKey, passengerEmail, passengerPassword);
+    sessions.passenger = pax;
+    step({
+      step: 'passenger_auth',
+      ok: true,
+      email: redactEmail(pax.email),
+      uid: pax.localId?.slice(0, 6) + '…',
+    });
 
-  try {
-    drv = await signIn(apiKey, driverEmail, driverPassword);
-    report.steps.push({ step: 'driver_auth', ok: true, email: redactEmail(drv.email), uid: drv.localId?.slice(0, 6) + '…' });
-  } catch (e) {
-    report.steps.push({ step: 'driver_auth', ok: false, error: String(e.code || e.message) });
-    report.verdict = 'FAILED_AUTH_DRIVER';
-    writeEvidence('SUMMARY.json', report);
-    console.log(report.verdict);
-    process.exit(1);
-  }
+    const drv = await signIn(apiKey, driverEmail, driverPassword);
+    sessions.driver = drv;
+    step({
+      step: 'driver_auth',
+      ok: true,
+      email: redactEmail(drv.email),
+      uid: drv.localId?.slice(0, 6) + '…',
+    });
 
-  {
+    let adm = null;
     let lastAdminErr = null;
     for (const cand of adminCandidates) {
       try {
         adm = await signIn(apiKey, cand.cred.email, cand.cred.password);
-        report.steps.push({
+        step({
           step: 'admin_auth',
           ok: true,
           email: redactEmail(adm.email),
@@ -209,7 +416,7 @@ async function main() {
         break;
       } catch (e) {
         lastAdminErr = e;
-        report.steps.push({
+        step({
           step: 'admin_auth_attempt',
           ok: false,
           source: cand.name,
@@ -218,294 +425,197 @@ async function main() {
       }
     }
     if (!adm) {
-      report.steps.push({ step: 'admin_auth', ok: false, error: String(lastAdminErr?.code || lastAdminErr?.message || 'ALL_ADMIN_SOURCES_FAILED') });
-      report.verdict = 'FAILED_AUTH_ADMIN';
-      writeEvidence('SUMMARY.json', report);
-      console.log(report.verdict);
-      process.exit(1);
+      mark('passengerDriverAdminLogin', 'FAIL');
+      report.sectionResults.auth = 'FAIL';
+      throw Object.assign(new Error('FAILED_AUTH_ADMIN'), {
+        code: String(lastAdminErr?.code || lastAdminErr?.message || 'ALL_ADMIN_SOURCES_FAILED'),
+      });
     }
+    sessions.admin = adm;
+    mark('passengerDriverAdminLogin', 'PASS');
+    report.sectionResults.auth = 'PASS';
+    writeEvidence('01-auth-redacted.json', {
+      passenger: report.steps.find((s) => s.step === 'passenger_auth'),
+      driver: report.steps.find((s) => s.step === 'driver_auth'),
+      admin: report.steps.find((s) => s.step === 'admin_auth'),
+    });
   }
 
-  writeEvidence('01-auth-redacted.json', {
-    passenger: report.steps.find((s) => s.step === 'passenger_auth'),
-    driver: report.steps.find((s) => s.step === 'driver_auth'),
-    admin: report.steps.find((s) => s.step === 'admin_auth'),
-  });
-
-  // --- Membership architecture (authenticated) ---
-  {
-    const r = await api(drv.idToken, 'GET', '/taxi/membership/architecture');
+  // ---------- ARCHITECTURE (light) ----------
+  async function sectionArchitecture() {
+    const r = await api(sessions.driver.idToken, 'GET', '/taxi/membership/architecture');
     stopIfQuota(r, 'membership_architecture');
-    report.steps.push({
+    const ok = r.ok && r.json?.independent?.mode && r.json?.fleet?.mode;
+    step({
       step: 'membership_architecture',
-      ok: r.ok,
+      ok,
       status: r.status,
+      requestId: r.requestId,
       independentMode: r.json?.independent?.mode,
       fleetMode: r.json?.fleet?.mode,
       liveChargingEnabled: r.json?.liveChargingEnabled,
     });
     writeEvidence('02-membership-architecture.json', {
       status: r.status,
+      requestId: r.requestId,
       independent: r.json?.independent,
       fleet: r.json?.fleet,
       fleetExamples: r.json?.fleetExamples,
       liveChargingEnabled: r.json?.liveChargingEnabled,
     });
-  }
 
-  // --- Commercial ---
-  {
-    const r = await api(drv.idToken, 'GET', '/taxi/commercial');
-    stopIfQuota(r, 'commercial');
-    report.steps.push({
+    const c = await api(sessions.driver.idToken, 'GET', '/taxi/commercial');
+    stopIfQuota(c, 'commercial');
+    step({
       step: 'commercial',
-      ok: r.ok,
-      independentMonthlyCents: r.json?.independentMonthlyCents,
-      fleetVehicleMonthlyCents: r.json?.fleetVehicleMonthlyCents,
-      founderApproved: r.json?.founderApprovedCommercialTerms,
+      ok: c.ok,
+      status: c.status,
+      requestId: c.requestId,
+      independentMonthlyCents: c.json?.independentMonthlyCents,
+      fleetVehicleMonthlyCents: c.json?.fleetVehicleMonthlyCents,
+      founderApproved: c.json?.founderApprovedCommercialTerms,
     });
     writeEvidence('03-commercial.json', {
-      status: r.status,
-      independentMonthlyCents: r.json?.independentMonthlyCents,
-      fleetVehicleMonthlyCents: r.json?.fleetVehicleMonthlyCents,
-      founderApprovedCommercialTerms: r.json?.founderApprovedCommercialTerms,
-      fleetExamples: r.json?.fleetExamples,
+      status: c.status,
+      requestId: c.requestId,
+      independentMonthlyCents: c.json?.independentMonthlyCents,
+      fleetVehicleMonthlyCents: c.json?.fleetVehicleMonthlyCents,
+      founderApprovedCommercialTerms: c.json?.founderApprovedCommercialTerms,
+      fleetExamples: c.json?.fleetExamples,
     });
+
+    mark('membershipArchitecture', ok && c.ok ? 'PASS' : 'FAIL');
+    report.sectionResults.architecture = ok && c.ok ? 'PASS' : 'FAIL';
   }
 
-  // --- Independent membership initiate (Paystack TEST) ---
-  let membershipInit = null;
-  {
-    try {
-      await api(drv.idToken, 'POST', '/taxi/membership/accept', { kind: 'INDEPENDENT' });
-    } catch {
-      /* optional */
-    }
-    const r = await api(drv.idToken, 'POST', '/taxi/membership/payments/initiate', {
-      kind: 'INDEPENDENT',
-      idempotencyKey: `e2e-ind-${Date.now()}`,
-    });
-    stopIfQuota(r, 'membership_initiate_independent');
-    membershipInit = r;
-    report.steps.push({
-      step: 'membership_initiate_independent',
-      ok: r.status === 201 || r.ok,
-      status: r.status,
-      code: r.json?.code,
-      amountCents: r.json?.amountCents,
-      mode: r.json?.mode,
-      provider: r.json?.provider,
-      hasAuthorizationUrl: Boolean(r.json?.authorizationUrl),
-      referencePrefix: String(r.json?.reference || '').slice(0, 8),
-      settlementNote: r.json?.note ? String(r.json.note).slice(0, 160) : null,
-    });
-    writeEvidence('04-membership-initiate-independent.json', {
-      status: r.status,
-      code: r.json?.code,
-      amountCents: r.json?.amountCents,
-      kind: r.json?.kind,
-      mode: r.json?.mode,
-      provider: r.json?.provider,
-      liveChargingEnabled: r.json?.liveChargingEnabled,
-      collectedLive: r.json?.collectedLive,
-      hasAuthorizationUrl: Boolean(r.json?.authorizationUrl),
-      referenceRedacted: r.json?.reference ? String(r.json.reference).slice(0, 12) + '…' : null,
-      message: r.json?.message || r.json?.error || r.json?.note,
-    });
-  }
-
-  // --- Verify unpaid membership ref (should not activate) ---
-  if (membershipInit?.json?.reference) {
-    const r = await api(drv.idToken, 'POST', '/taxi/membership/payments/verify', {
-      reference: membershipInit.json.reference,
-    });
-    stopIfQuota(r, 'membership_verify_unpaid');
-    report.steps.push({
-      step: 'membership_verify_before_pay',
-      ok: true,
-      status: r.status,
-      paid: r.json?.paid === true,
-      activated: Boolean(r.json?.subscriptionActivation?.activated),
-      note: 'Must remain unpaid until TEST card completes',
-    });
-    writeEvidence('05-membership-verify-unpaid.json', {
-      status: r.status,
-      paid: r.json?.paid,
-      providerStatus: r.json?.providerStatus,
-      activated: r.json?.subscriptionActivation?.activated || false,
-      settlementClass: r.json?.settlementClass,
-    });
-  }
-
-  // --- Admin subscription desk ---
-  {
-    const desk = await api(adm.idToken, 'GET', '/taxi/admin/subscriptions/desk-report');
-    stopIfQuota(desk, 'admin_desk_report');
-    report.steps.push({
-      step: 'admin_desk_report',
-      ok: desk.ok,
-      status: desk.status,
-      totals: desk.json?.totals,
-      failedCount: desk.json?.failedPaymentQueue?.count,
-      renewals: desk.json?.renewalsMonitoring?.count,
-      liveRevenueCents: desk.json?.revenue?.liveRevenueCents,
-    });
-    writeEvidence('06-admin-desk-report.json', {
-      status: desk.status,
-      totals: desk.json?.totals,
-      revenue: desk.json?.revenue,
-      founderApprovedCommercialTerms: desk.json?.founderApprovedCommercialTerms,
-      fleetExamples: desk.json?.fleetExamples,
-    });
-
-    const list = await api(adm.idToken, 'GET', '/taxi/admin/subscriptions?kind=INDEPENDENT');
-    stopIfQuota(list, 'admin_list_independent');
-    const first = (list.json?.subscriptions || [])[0];
-    report.steps.push({
-      step: 'admin_list_independent',
-      ok: list.ok,
-      status: list.status,
-      count: list.json?.count,
-    });
-
-    if (first?.subscriptionId) {
-      const bad = await api(
-        adm.idToken,
-        'POST',
-        `/taxi/admin/subscriptions/${encodeURIComponent(first.subscriptionId)}/record-payment`,
-        { paymentReference: 'PAYSTACK:FORGED_LIVE_LOOKING', reason: 'e2e negative test' }
-      );
-      report.steps.push({
-        step: 'admin_record_payment_reject_fake_paystack',
-        ok: bad.status >= 400,
-        status: bad.status,
-        code: bad.json?.code,
-      });
-      writeEvidence('07-admin-reject-fake-paystack.json', {
-        status: bad.status,
-        code: bad.json?.code,
-        error: bad.json?.error || bad.json?.message,
-      });
-
-      const ref = `OPS-E2E-${Date.now().toString(36).toUpperCase()}`;
-      const rec = await api(
-        adm.idToken,
-        'POST',
-        `/taxi/admin/subscriptions/${encodeURIComponent(first.subscriptionId)}/record-payment`,
-        {
-          paymentReference: ref,
-          reason: 'Controlled staging E2E ops manual record — not PSP settlement',
-        }
-      );
-      stopIfQuota(rec, 'admin_record_payment');
-      report.steps.push({
-        step: 'admin_record_payment_ops',
-        ok: rec.ok,
-        status: rec.status,
-        settlementClass: rec.json?.settlementClass,
-        replayed: rec.json?.replayed,
-      });
-      writeEvidence('08-admin-record-payment-ops.json', {
-        status: rec.status,
-        settlementClass: rec.json?.settlementClass,
-        statusMembership: rec.json?.status,
-        message: rec.json?.message,
-        paid: rec.json?.paid,
-        paymentCollectedByApp: rec.json?.paymentCollectedByApp,
-      });
-    } else {
-      report.steps.push({
-        step: 'admin_record_payment_ops',
-        ok: false,
-        reason: 'No independent subscription row available for ops record test',
-      });
-    }
-  }
-
-  // --- Cash: quote + create trip attempt ---
-  let tripId = null;
-  {
-    const pickupLocation = { latitude: -26.1076, longitude: 28.0567, address: 'Sandton CBD staging' };
-    const destination = { latitude: -26.2041, longitude: 28.0473, address: 'Johannesburg CBD staging' };
-    const quoteBody = {
-      pickupLocation,
-      destination,
-      paymentMethod: 'CASH',
-      rideCategory: 'standard',
+  // ---------- CASH ----------
+  async function sectionCash() {
+    assertHeavyAllowed();
+    const pickup = { latitude: -26.1076, longitude: 28.0567, address: 'Sandton CBD staging' };
+    const destination = {
+      latitude: -26.2041,
+      longitude: 28.0473,
+      address: 'Johannesburg CBD staging',
     };
-    const quote = await api(pax.idToken, 'POST', '/passenger/fare-quote', quoteBody);
+    const distanceKm = haversineKm(pickup, destination) || 12.4;
+
+    // Fare quote uses `pickup` + required distanceKm (not pickupLocation).
+    const quoteBody = {
+      pickup,
+      destination,
+      distanceKm,
+      paymentMethod: 'CASH',
+      selectedCategory: 'standard',
+    };
+    const quote = await api(sessions.passenger.idToken, 'POST', '/passenger/fare-quote', quoteBody);
     stopIfQuota(quote, 'fare_quote');
-    const fareQuoteId = quote.json?.fareQuoteId || quote.json?.quoteId || quote.json?.id || null;
-    report.steps.push({
+    const fareQuoteId = quote.json?.quoteId || quote.json?.fareQuoteId || quote.json?.id || null;
+    step({
       step: 'fare_quote',
-      ok: quote.ok,
+      ok: quote.ok || quote.status === 201,
       status: quote.status,
-      code: quote.json?.code,
+      requestId: quote.requestId,
       hasQuoteId: Boolean(fareQuoteId),
+      code: quote.json?.code || null,
       error: quote.json?.error || null,
     });
     writeEvidence('09-fare-quote.json', {
       status: quote.status,
-      code: quote.json?.code,
-      fareQuoteId: fareQuoteId ? String(fareQuoteId).slice(0, 10) + '…' : null,
-      paymentMethod: quote.json?.paymentMethod || 'CASH',
-      error: quote.json?.error || null,
-      keys: quote.json && typeof quote.json === 'object' ? Object.keys(quote.json).slice(0, 30) : [],
+      requestId: quote.requestId,
+      at: quote.at,
+      body: safeBody(quote.json),
+      hasQuoteId: Boolean(fareQuoteId),
     });
 
+    if (!fareQuoteId) {
+      mark('cashRide', 'FAIL');
+      report.sectionResults.cash = 'FAIL';
+      step({ step: 'cash_lifecycle', ok: false, reason: 'No fareQuoteId — stop cash workflow' });
+      return;
+    }
+
+    // Trip create uses pickupLocation + fareQuoteId.
     const createBody = {
-      fareQuoteId: fareQuoteId || undefined,
+      fareQuoteId,
       paymentMethod: 'CASH',
-      pickupLocation,
+      pickupLocation: pickup,
       destination,
       rideCategory: 'standard',
+      distanceKm,
       idempotencyKey: `cash-e2e-${Date.now()}`,
     };
-    const created = await api(pax.idToken, 'POST', '/trips', createBody);
+    const created = await api(sessions.passenger.idToken, 'POST', '/trips', createBody);
     stopIfQuota(created, 'create_trip');
-    tripId = created.json?.tripId || created.json?.id || null;
-    report.steps.push({
+    const tripId = created.json?.tripId || created.json?.id || null;
+    step({
       step: 'create_cash_trip',
       ok: created.ok || created.status === 201,
       status: created.status,
+      requestId: created.requestId,
       code: created.json?.code,
       tripIdPrefix: tripId ? String(tripId).slice(0, 8) : null,
       error: created.json?.error || null,
     });
     writeEvidence('10-create-cash-trip.json', {
       status: created.status,
-      code: created.json?.code,
-      tripIdRedacted: tripId ? String(tripId).slice(0, 8) + '…' : null,
-      message: created.json?.error || created.json?.message,
-      paymentMethod: created.json?.paymentMethod,
+      requestId: created.requestId,
+      body: safeBody(created.json),
     });
-  }
 
-  // Driver accept/complete/cash confirm if trip exists
-  if (tripId) {
-    const accept = await api(drv.idToken, 'POST', `/trips/${tripId}/accept`, {});
+    if (!tripId) {
+      mark('cashRide', 'FAIL');
+      report.sectionResults.cash = 'FAIL';
+      return;
+    }
+
+    const accept = await api(sessions.driver.idToken, 'POST', `/trips/${tripId}/accept`, {});
     stopIfQuota(accept, 'accept_trip');
-    report.steps.push({ step: 'accept_trip', ok: accept.ok, status: accept.status, code: accept.json?.code });
-
-    const arrive = await api(drv.idToken, 'POST', `/trips/${tripId}/arrive`, {});
-    report.steps.push({ step: 'arrive_trip', ok: arrive.ok || arrive.status === 409, status: arrive.status, code: arrive.json?.code });
-
-    const complete = await api(drv.idToken, 'POST', `/trips/${tripId}/complete`, {});
-    stopIfQuota(complete, 'complete_trip');
-    report.steps.push({ step: 'complete_trip', ok: complete.ok, status: complete.status, code: complete.json?.code });
-    writeEvidence('11-trip-lifecycle.json', {
-      accept: { status: accept.status, code: accept.json?.code },
-      arrive: { status: arrive.status, code: arrive.json?.code },
-      complete: { status: complete.status, code: complete.json?.code },
+    step({
+      step: 'accept_trip',
+      ok: accept.ok,
+      status: accept.status,
+      requestId: accept.requestId,
+      code: accept.json?.code,
     });
 
-    const cash1 = await api(drv.idToken, 'POST', `/trips/${tripId}/cash/confirm`, {});
+    const arrive = await api(sessions.driver.idToken, 'POST', `/trips/${tripId}/arrive`, {});
+    stopIfQuota(arrive, 'arrive_trip');
+    step({
+      step: 'arrive_trip',
+      ok: arrive.ok || arrive.status === 409,
+      status: arrive.status,
+      requestId: arrive.requestId,
+      code: arrive.json?.code,
+    });
+
+    const complete = await api(sessions.driver.idToken, 'POST', `/trips/${tripId}/complete`, {});
+    stopIfQuota(complete, 'complete_trip');
+    step({
+      step: 'complete_trip',
+      ok: complete.ok,
+      status: complete.status,
+      requestId: complete.requestId,
+      code: complete.json?.code,
+    });
+    writeEvidence('11-trip-lifecycle.json', {
+      accept: { status: accept.status, code: accept.json?.code, requestId: accept.requestId },
+      arrive: { status: arrive.status, code: arrive.json?.code, requestId: arrive.requestId },
+      complete: { status: complete.status, code: complete.json?.code, requestId: complete.requestId },
+    });
+
+    const cash1 = await api(sessions.driver.idToken, 'POST', `/trips/${tripId}/cash/confirm`, {});
     stopIfQuota(cash1, 'cash_confirm');
-    const cash2 = await api(drv.idToken, 'POST', `/trips/${tripId}/cash/confirm`, {});
-    report.steps.push({
+    const cash2 = await api(sessions.driver.idToken, 'POST', `/trips/${tripId}/cash/confirm`, {});
+    stopIfQuota(cash2, 'cash_confirm_replay');
+    const cashOk =
+      cash1.ok &&
+      (cash2.json?.replayed === true || cash2.status === 200) &&
+      String(cash1.json?.paymentStatus || '').includes('CASH');
+    step({
       step: 'cash_confirm',
-      ok: cash1.ok,
+      ok: cashOk,
       status: cash1.status,
+      requestId: cash1.requestId,
       paymentStatus: cash1.json?.paymentStatus,
       replayedFirst: cash1.json?.replayed,
       secondStatus: cash2.status,
@@ -513,46 +623,117 @@ async function main() {
       idempotent: cash2.json?.replayed === true || cash2.status === 200,
     });
     writeEvidence('12-cash-confirm.json', {
-      first: {
-        status: cash1.status,
-        paymentStatus: cash1.json?.paymentStatus,
-        replayed: cash1.json?.replayed,
-        collectedLive: cash1.json?.collectedLive,
-      },
-      second: {
-        status: cash2.status,
-        replayed: cash2.json?.replayed,
-        paymentStatus: cash2.json?.paymentStatus,
-      },
+      first: safeBody(cash1.json),
+      second: safeBody(cash2.json),
+      requestIds: { first: cash1.requestId, second: cash2.requestId },
     });
 
-    // Wrong actor: passenger confirming cash should fail
-    const paxCash = await api(pax.idToken, 'POST', `/trips/${tripId}/cash/confirm`, {});
-    report.steps.push({
+    const paxCash = await api(sessions.passenger.idToken, 'POST', `/trips/${tripId}/cash/confirm`, {});
+    step({
       step: 'cash_confirm_unauthorized_passenger',
       ok: paxCash.status === 403 || paxCash.status === 401 || paxCash.status >= 400,
       status: paxCash.status,
       code: paxCash.json?.code,
     });
-  } else {
-    report.steps.push({
-      step: 'cash_lifecycle',
-      ok: false,
-      reason: 'Trip not created — cannot exercise accept/complete/cash confirm in this pass',
-    });
+
+    const passed =
+      (accept.ok || accept.status === 409) &&
+      complete.ok &&
+      cashOk;
+    mark('cashRide', passed ? 'PASS' : 'FAIL');
+    report.sectionResults.cash = passed ? 'PASS' : 'FAIL';
   }
 
-  // Fleet initiate attempt (may fail if driver is not fleet owner — record honestly)
-  {
-    const r = await api(drv.idToken, 'POST', '/taxi/membership/payments/initiate', {
+  // ---------- INDEPENDENT MEMBERSHIP ----------
+  async function sectionIndependent() {
+    assertHeavyAllowed();
+    try {
+      await api(sessions.driver.idToken, 'POST', '/taxi/membership/accept', { kind: 'INDEPENDENT' });
+    } catch {
+      /* optional */
+    }
+    const r = await api(sessions.driver.idToken, 'POST', '/taxi/membership/payments/initiate', {
+      kind: 'INDEPENDENT',
+      idempotencyKey: `e2e-ind-${Date.now()}`,
+    });
+    stopIfQuota(r, 'membership_initiate_independent');
+    const initiated = r.status === 201 || r.ok;
+    step({
+      step: 'membership_initiate_independent',
+      ok: initiated,
+      status: r.status,
+      requestId: r.requestId,
+      code: r.json?.code,
+      amountCents: r.json?.amountCents,
+      mode: r.json?.mode,
+      provider: r.json?.provider,
+      hasAuthorizationUrl: Boolean(r.json?.authorizationUrl),
+      referencePrefix: String(r.json?.reference || '').slice(0, 8),
+    });
+    writeEvidence('04-membership-initiate-independent.json', {
+      status: r.status,
+      requestId: r.requestId,
+      at: r.at,
+      body: safeBody(r.json),
+    });
+
+    if (r.json?.reference) {
+      const v = await api(sessions.driver.idToken, 'POST', '/taxi/membership/payments/verify', {
+        reference: r.json.reference,
+      });
+      stopIfQuota(v, 'membership_verify_unpaid');
+      step({
+        step: 'membership_verify_before_pay',
+        ok: v.json?.paid !== true,
+        status: v.status,
+        requestId: v.requestId,
+        paid: v.json?.paid === true,
+        activated: Boolean(v.json?.subscriptionActivation?.activated),
+        note: 'Must remain unpaid until TEST card completes',
+      });
+      writeEvidence('05-membership-verify-unpaid.json', {
+        status: v.status,
+        requestId: v.requestId,
+        body: safeBody(v.json),
+      });
+    }
+
+    // TEST card completion + signed webhook require browser/dashboard — mark BLOCKED remaining.
+    if (initiated && r.json?.authorizationUrl) {
+      mark('independentMembership', 'BLOCKED');
+      report.sectionResults.independent = 'BLOCKED';
+      report.blockers.push(
+        'Independent initiate returned TEST authorizationUrl — card completion + webhook verify still require founder/provider actions'
+      );
+      step({
+        step: 'independent_paystack_card_and_webhook',
+        ok: false,
+        status: 'BLOCKED',
+        reason: 'Manual TEST card + PAYSTACK_WEBHOOK_SECRET verification outstanding',
+      });
+    } else if (initiated) {
+      mark('independentMembership', 'FAIL');
+      report.sectionResults.independent = 'FAIL';
+    } else {
+      mark('independentMembership', 'FAIL');
+      report.sectionResults.independent = 'FAIL';
+    }
+  }
+
+  // ---------- FLEET ----------
+  async function sectionFleet() {
+    assertHeavyAllowed();
+    const r = await api(sessions.driver.idToken, 'POST', '/taxi/membership/payments/initiate', {
       kind: 'FLEET_VEHICLE',
       idempotencyKey: `e2e-flt-${Date.now()}`,
     });
     stopIfQuota(r, 'membership_initiate_fleet');
-    report.steps.push({
+    const initiated = r.status === 201 || r.ok;
+    step({
       step: 'membership_initiate_fleet',
-      ok: r.status === 201 || r.ok,
+      ok: initiated,
       status: r.status,
+      requestId: r.requestId,
       code: r.json?.code,
       amountCents: r.json?.amountCents,
       billableVehicleCount: r.json?.billableVehicleCount,
@@ -560,56 +741,309 @@ async function main() {
     });
     writeEvidence('13-membership-initiate-fleet.json', {
       status: r.status,
-      code: r.json?.code,
-      amountCents: r.json?.amountCents,
-      billableVehicleCount: r.json?.billableVehicleCount,
-      message: r.json?.error || r.json?.message || r.json?.note,
+      requestId: r.requestId,
+      body: safeBody(r.json),
+    });
+    if (initiated && r.json?.authorizationUrl) {
+      mark('fleetMembership', 'BLOCKED');
+      report.sectionResults.fleet = 'BLOCKED';
+      report.blockers.push(
+        'Fleet initiate returned TEST authorizationUrl — card + webhook still require founder/provider actions'
+      );
+    } else if (
+      r.status === 400 ||
+      r.status === 403 ||
+      ['NOT_FLEET_OWNER', 'NO_BILLABLE_AMOUNT', 'FLEET_REQUIRED'].includes(String(r.json?.code || ''))
+    ) {
+      mark('fleetMembership', 'BLOCKED');
+      report.sectionResults.fleet = 'BLOCKED';
+      report.blockers.push(
+        `Fleet initiate blocked by account role/state: ${r.json?.code || r.status} — need fleet operator credentials with billable vehicles`
+      );
+    } else {
+      mark('fleetMembership', 'FAIL');
+      report.sectionResults.fleet = 'FAIL';
+    }
+  }
+
+  // ---------- ADMIN ----------
+  async function sectionAdmin() {
+    assertHeavyAllowed();
+    // Prefer filtered list over full desk-report scan when possible.
+    const list = await api(
+      sessions.admin.idToken,
+      'GET',
+      '/taxi/admin/subscriptions?kind=INDEPENDENT'
+    );
+    stopIfQuota(list, 'admin_list_independent');
+    step({
+      step: 'admin_list_independent',
+      ok: list.ok,
+      status: list.status,
+      requestId: list.requestId,
+      count: list.json?.count,
+    });
+    writeEvidence('06-admin-list-independent.json', {
+      status: list.status,
+      requestId: list.requestId,
+      count: list.json?.count,
+      commercial: list.json?.commercial,
+    });
+
+    const first = (list.json?.subscriptions || [])[0];
+    if (!first?.subscriptionId) {
+      // Fallback desk-report only if list empty — still stop on quota.
+      const desk = await api(sessions.admin.idToken, 'GET', '/taxi/admin/subscriptions/desk-report');
+      stopIfQuota(desk, 'admin_desk_report');
+      step({
+        step: 'admin_desk_report',
+        ok: desk.ok,
+        status: desk.status,
+        requestId: desk.requestId,
+        totals: desk.json?.totals,
+      });
+      writeEvidence('06-admin-desk-report.json', {
+        status: desk.status,
+        requestId: desk.requestId,
+        totals: desk.json?.totals,
+        revenue: desk.json?.revenue,
+      });
+    }
+
+    const subId = first?.subscriptionId;
+    if (!subId) {
+      mark('adminDesk', 'FAIL');
+      report.sectionResults.admin = 'FAIL';
+      step({
+        step: 'admin_record_payment_ops',
+        ok: false,
+        reason: 'No independent subscription row available for ops record test',
+      });
+      return;
+    }
+
+    const bad = await api(
+      sessions.admin.idToken,
+      'POST',
+      `/taxi/admin/subscriptions/${encodeURIComponent(subId)}/record-payment`,
+      { paymentReference: 'PAYSTACK:FORGED_LIVE_LOOKING', reason: 'e2e negative test' }
+    );
+    stopIfQuota(bad, 'admin_reject_fake_paystack');
+    step({
+      step: 'admin_record_payment_reject_fake_paystack',
+      ok: bad.status >= 400,
+      status: bad.status,
+      requestId: bad.requestId,
+      code: bad.json?.code,
+    });
+    writeEvidence('07-admin-reject-fake-paystack.json', {
+      status: bad.status,
+      requestId: bad.requestId,
+      body: safeBody(bad.json),
+    });
+
+    const ref = `OPS-E2E-${Date.now().toString(36).toUpperCase()}`;
+    const rec = await api(
+      sessions.admin.idToken,
+      'POST',
+      `/taxi/admin/subscriptions/${encodeURIComponent(subId)}/record-payment`,
+      {
+        paymentReference: ref,
+        reason: 'Controlled staging E2E ops manual record — not PSP settlement',
+      }
+    );
+    stopIfQuota(rec, 'admin_record_payment');
+    const opsOk =
+      rec.ok &&
+      String(rec.json?.settlementClass || '').includes('OPS') &&
+      rec.json?.paymentCollectedByApp !== true;
+    step({
+      step: 'admin_record_payment_ops',
+      ok: opsOk,
+      status: rec.status,
+      requestId: rec.requestId,
+      settlementClass: rec.json?.settlementClass,
+      replayed: rec.json?.replayed,
+    });
+    writeEvidence('08-admin-record-payment-ops.json', {
+      status: rec.status,
+      requestId: rec.requestId,
+      body: safeBody(rec.json),
+    });
+
+    const passed = list.ok && bad.status >= 400 && opsOk;
+    mark('adminDesk', passed ? 'PASS' : 'FAIL');
+    report.sectionResults.admin = passed ? 'PASS' : 'FAIL';
+  }
+
+  // ---------- WEBHOOK SECURITY (read-only unless secret configured) ----------
+  async function sectionWebhook() {
+    const configured = report.health?.webhookSigningSecretConfigured === true;
+    writeEvidence('14-paystack-webhook-security.json', {
+      webhookSigningSecretConfigured: configured,
+      exposedFingerprintToRotate: '307e1720c0d7',
+      liveChargingEnabled: false,
+      status: configured ? 'CONFIGURED_PENDING_EVENT_PROOF' : 'BLOCKED_FOUNDER_SECRET',
+      note: configured
+        ? 'Secret present on health — deliver genuine TEST webhook + invalid signature rejection still required'
+        : 'Founder must set PAYSTACK_WEBHOOK_SECRET on Render and rotate fingerprint 307e1720c0d7',
+    });
+    if (!configured) {
+      mark('paystackWebhookSecurity', 'BLOCKED');
+      report.sectionResults.webhook = 'BLOCKED';
+      step({
+        step: 'paystack_webhook_security',
+        ok: false,
+        status: 'BLOCKED',
+        reason: 'webhookSigningSecretConfigured=false',
+      });
+      return;
+    }
+    mark('paystackWebhookSecurity', 'BLOCKED');
+    report.sectionResults.webhook = 'BLOCKED';
+    report.blockers.push(
+      'Webhook secret configured but signed/invalid/duplicate event proofs not yet delivered in this run'
+    );
+    step({
+      step: 'paystack_webhook_security',
+      ok: false,
+      status: 'BLOCKED',
+      reason: 'Awaiting genuine TEST webhook delivery proof',
     });
   }
 
-  const failed = report.steps.filter((s) => s.ok === false);
-  const criticalAuthOk = ['passenger_auth', 'driver_auth', 'admin_auth'].every(
-    (n) => report.steps.find((s) => s.step === n)?.ok
-  );
+  const runners = {
+    preflight: sectionPreflight,
+    auth: sectionAuth,
+    architecture: sectionArchitecture,
+    cash: sectionCash,
+    independent: sectionIndependent,
+    fleet: sectionFleet,
+    admin: sectionAdmin,
+    webhook: sectionWebhook,
+  };
+
+  const planned = resolveSections(args);
+  // Always run preflight first if any heavy section is planned.
+  if (planned.some((s) => HEAVY.has(s)) && !planned.includes('preflight')) {
+    planned.unshift('preflight');
+  }
+  if (planned.some((s) => HEAVY.has(s) || s === 'architecture') && !planned.includes('auth') && !sessions.driver) {
+    // auth required unless already done — inject before heavy
+    const ai = planned.indexOf('auth');
+    if (ai < 0) {
+      const insertAt = planned.includes('preflight') ? 1 : 0;
+      planned.splice(insertAt, 0, 'auth');
+    }
+  }
+
+  try {
+    for (const name of planned) {
+      if (HEAVY.has(name)) {
+        // Re-check health immediately before each heavy section (no auth burn).
+        const h = await fetchHealth();
+        report.health = { ...report.health, ...h, lastHeavyGateAt: h.timestamp };
+        writeEvidence(`00-health-before-${name}.json`, h);
+        if (h.paused || h.status !== 'healthy') {
+          report.sectionResults[name] = 'BLOCKED';
+          mark(
+            name === 'cash'
+              ? 'cashRide'
+              : name === 'independent'
+                ? 'independentMembership'
+                : name === 'fleet'
+                  ? 'fleetMembership'
+                  : name === 'admin'
+                    ? 'adminDesk'
+                    : 'paystackWebhookSecurity',
+            'BLOCKED'
+          );
+          report.blockers.push(`Refused section ${name}: paused=${h.paused} status=${h.status}`);
+          report.verdict = 'BLOCKED_QUOTA';
+          break;
+        }
+      }
+      await runners[name]();
+    }
+
+    const statuses = Object.values(report.workflows);
+    const anyFail = statuses.includes('FAIL');
+    const anyBlocked = statuses.includes('BLOCKED');
+    const anyNotRun = statuses.includes('NOT RUN');
+    if (report.verdict === 'IN_PROGRESS') {
+      if (anyFail) report.verdict = 'PARTIAL_WITH_FAILURES';
+      else if (anyBlocked || anyNotRun) report.verdict = 'PARTIAL_BLOCKED';
+      else report.verdict = 'PASS';
+    }
+  } catch (err) {
+    if (err instanceof QuotaExceededError || err.code === 'FIRESTORE_QUOTA_EXCEEDED') {
+      report.verdict = 'BLOCKED_QUOTA';
+      report.failedStep = err.step || null;
+      report.quotaEvidence = err.result || null;
+      report.blockers.push(`RESOURCE_EXHAUSTED at ${err.step || 'unknown'} — stopped immediately`);
+      writeEvidence('QUOTA_STOP.json', {
+        step: err.step || null,
+        result: err.result || { message: String(err.message) },
+        at: new Date().toISOString(),
+      });
+      // Mark in-progress heavy workflows as FAIL (interrupted ≠ pass).
+      for (const [wf, st] of Object.entries(report.workflows)) {
+        if (st === 'NOT RUN') continue;
+      }
+    } else if (
+      err.code === 'BLOCKED_QUOTA_PAUSED' ||
+      err.code === 'REFUSE_HEAVY_QUOTA_PAUSED'
+    ) {
+      report.verdict = 'BLOCKED_QUOTA';
+    } else {
+      report.verdict = 'SCRIPT_ERROR';
+      report.error = String(err.message || err);
+      report.errorCode = err.code || null;
+    }
+  }
+
   report.finishedAt = new Date().toISOString();
-  report.failedSteps = failed.map((s) => s.step);
-  report.verdict = !criticalAuthOk
-    ? 'FAILED_AUTH'
-    : failed.length === 0
-      ? 'PARTIAL_PASS_AUTH_AND_API'
-      : 'PARTIAL_WITH_FAILURES';
+  report.failedSteps = report.steps.filter((s) => s.ok === false).map((s) => s.step);
   report.note =
-    'Paystack TEST card completion and signed webhook delivery require provider dashboard / browser checkout and PAYSTACK_WEBHOOK_SECRET. LIVE_CHARGING_ENABLED remains false.';
+    'Interrupted workflows are not PASS. LIVE_CHARGING_ENABLED must remain false. Do not invent payment success. Founder Paystack webhook secret + secret rotation (fingerprint 307e1720c0d7) remain required for webhook PASS.';
 
   writeEvidence('SUMMARY.json', report);
+  writeRootSummary({
+    latestRunId: runId,
+    latestEvidenceDir: EVIDENCE_DIR,
+    historicalPreserved: true,
+    historicalRun: 'run-2026-12-09T1624Z-historical',
+    verdict: report.verdict,
+    workflows: report.workflows,
+    blockers: report.blockers,
+    health: report.health,
+    finishedAt: report.finishedAt,
+    deploymentExpected: report.deploymentExpected,
+    commitExpected: report.commitExpected,
+  });
+
   console.log(
     JSON.stringify(
       {
         verdict: report.verdict,
-        failedSteps: report.failedSteps,
-        stepCount: report.steps.length,
+        runId,
         evidenceDir: EVIDENCE_DIR,
-        webhookSigningSecretConfigured: report.health.webhookSigningSecretConfigured,
-        liveChargingEnabled: report.health.liveChargingEnabled,
+        workflows: report.workflows,
+        blockers: report.blockers,
+        failedSteps: report.failedSteps,
+        webhookSigningSecretConfigured: report.health?.webhookSigningSecretConfigured,
+        liveChargingEnabled: report.health?.liveChargingEnabled,
       },
       null,
       2
     )
   );
+
+  if (report.verdict === 'BLOCKED_QUOTA' || report.verdict === 'SCRIPT_ERROR') process.exit(2);
+  if (report.verdict === 'PARTIAL_WITH_FAILURES') process.exit(1);
 }
 
 main().catch((err) => {
-  const payload = {
-    verdict: 'SCRIPT_ERROR',
-    error: String(err.message || err),
-    step: err.step || null,
-    at: new Date().toISOString(),
-  };
-  try {
-    writeEvidence('SUMMARY.json', payload);
-  } catch {
-    /* ignore */
-  }
-  console.error(JSON.stringify(payload));
+  console.error(JSON.stringify({ verdict: 'SCRIPT_ERROR', error: String(err.message || err) }));
   process.exit(1);
 });

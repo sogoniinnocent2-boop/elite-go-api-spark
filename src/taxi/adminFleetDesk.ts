@@ -386,7 +386,16 @@ export async function adminListSubscriptions(db: TaxiDb, query: Record<string, s
   const statusFilter = clip(query.status, 64).toUpperCase();
   const kindFilter = clip(query.kind, 64).toUpperCase();
   const clock = Date.now();
-  const rows = (await db.list(COL.subscriptions))
+  // Prefer targeted queries over full-collection scans (Spark free-tier quota).
+  let source: Array<{ id: string; data: Record<string, any> }>;
+  if (ownerUid) {
+    source = await db.queryEq(COL.subscriptions, 'uid', ownerUid, 80);
+  } else if (kindFilter) {
+    source = await db.queryEq(COL.subscriptions, 'kind', kindFilter, 120);
+  } else {
+    source = await db.list(COL.subscriptions);
+  }
+  const rows = source
     .map((r) => r.data)
     .filter((s) => (ownerUid ? String(s.ownerUid || s.uid || '') === ownerUid : true))
     .filter((s) => (kindFilter ? String(s.kind || '').toUpperCase() === kindFilter : true))

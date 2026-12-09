@@ -7,6 +7,13 @@ export interface TaxiDb {
   get(col: string, id: string): Promise<Record<string, any> | null>;
   set(col: string, id: string, data: Record<string, any>): Promise<void>;
   list(col: string): Promise<Array<{ id: string; data: Record<string, any> }>>;
+  /** Single-field equality query — prefer over list()+filter to reduce Spark quota burn. */
+  queryEq(
+    col: string,
+    field: string,
+    value: string | number | boolean,
+    limitCount?: number
+  ): Promise<Array<{ id: string; data: Record<string, any> }>>;
   transact<T>(fn: (tx: TaxiTx) => Promise<T>): Promise<T>;
 }
 
@@ -31,6 +38,10 @@ export function createMemoryDb(): TaxiDb {
         if (k.startsWith(prefix)) rows.push({ id: k.slice(prefix.length), data: clone(v) });
       }
       return rows;
+    },
+    async queryEq(col, field, value, limitCount = 100) {
+      const rows = await db.list(col);
+      return rows.filter((row) => row.data?.[field] === value).slice(0, limitCount);
     },
     transact(fn) {
       const run = async () => {

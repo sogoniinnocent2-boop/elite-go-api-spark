@@ -1082,8 +1082,11 @@ function membershipGateStatus(rows: Array<Record<string, any>>): 'COVERED_BY_FLE
 
 export async function refreshSubscription(db: TaxiDb, uid: string, kind: 'INDEPENDENT' | 'FLEET_VEHICLE'): Promise<Record<string, any>> {
   const commercial = await configOf(db);
-  const allVehicles = (await db.list(COL.vehicles)).map((row) => row.data);
-  const vehicles = enrolledVehicles(allVehicles, uid);
+  // Independent membership does not need a full vehicle collection scan.
+  const vehicles =
+    kind === 'FLEET_VEHICLE'
+      ? enrolledVehicles((await db.queryEq(COL.vehicles, 'ownerUid', uid, 100)).map((row) => row.data), uid)
+      : [];
   const billableCount = kind === 'FLEET_VEHICLE' ? vehicles.length : 1;
   // Amount due is always recalculated from founder-approved commercial config — never from client body.
   const quote = subscriptionQuote({
@@ -1092,7 +1095,9 @@ export async function refreshSubscription(db: TaxiDb, uid: string, kind: 'INDEPE
     independentMonthlyCents: commercial.independentMonthlyCents,
     fleetVehicleMonthlyCents: commercial.fleetVehicleMonthlyCents,
   });
-  const existing = (await db.list(COL.subscriptions)).map((row) => row.data).find((row) => row.uid === uid && row.kind === kind && row.coverage !== 'COVERED_BY_FLEET');
+  const existing = (await db.queryEq(COL.subscriptions, 'uid', uid, 40))
+    .map((row) => row.data)
+    .find((row) => row.uid === uid && row.kind === kind && row.coverage !== 'COVERED_BY_FLEET');
   const opened = existing?.periodStart || now();
   const subscription = {
     ...(existing || {}),
@@ -1133,7 +1138,7 @@ export async function acceptMembershipTerms(db: TaxiDb, uid: string, kind: 'INDE
 }
 
 export async function billingFor(db: TaxiDb, uid: string): Promise<Array<Record<string, any>>> {
-  const rows = (await db.list(COL.subscriptions)).map((row) => row.data).filter((row) => row.uid === uid);
+  const rows = (await db.queryEq(COL.subscriptions, 'uid', uid, 40)).map((row) => row.data);
   return rows.map((row) => ({ ...row, status: derivedBillingStatus(row), paid: false, paymentCollectedByApp: false }));
 }
 

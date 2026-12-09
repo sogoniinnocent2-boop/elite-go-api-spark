@@ -37,6 +37,28 @@ function asyncRoute(handler: (req: AuthenticatedRequest, res: Response) => Promi
         res.status(error.status).json({ error: error.message, code: error.code });
         return;
       }
+      const msg = String((error as any)?.message || error || '');
+      const code = String((error as any)?.code || '');
+      if (
+        code === '8' ||
+        code === 'RESOURCE_EXHAUSTED' ||
+        /RESOURCE_EXHAUSTED|Quota exceeded|FIRESTORE_QUOTA/i.test(msg)
+      ) {
+        void import('../platform/firestoreQuotaGuard').then(({ noteFirestoreQuotaExhausted }) => {
+          noteFirestoreQuotaExhausted(error);
+        });
+        const retryAfterSeconds = 300;
+        res.setHeader('Retry-After', String(retryAfterSeconds));
+        res.status(503).json({
+          error:
+            'Firestore quota exceeded. Retry after the daily free-tier reset. This is not a payment success.',
+          code: 'FIRESTORE_QUOTA_EXCEEDED',
+          retryAfterSeconds,
+          paid: false,
+          collectedLive: false,
+        });
+        return;
+      }
       next(error);
     });
   };
