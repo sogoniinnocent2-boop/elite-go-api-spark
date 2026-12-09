@@ -21,9 +21,9 @@ import { taxiNotificationProviders } from '../taxi/notify';
 
 const router = Router();
 const db = createFirestoreTaxiDb();
-const ops = ['SUPER_ADMIN', 'OPERATIONS_ADMIN'];
-const safety = ['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER'];
-const support = ['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SUPPORT_AGENT', 'SAFETY_OFFICER'];
+const ops = ['SUPER_ADMIN', 'FOUNDER', 'OPERATIONS_ADMIN'];
+const safety = ['SUPER_ADMIN', 'FOUNDER', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER'];
+const support = ['SUPER_ADMIN', 'FOUNDER', 'OPERATIONS_ADMIN', 'SUPPORT_AGENT', 'SAFETY_OFFICER'];
 const review = [...TAXI_ADMIN_REVIEW_ROLES];
 const finance = [...TAXI_ADMIN_CASH_ROLES];
 /** View taxi passengers / complaints: ops + support. Suspend/reinstate: ops only (not SUPPORT_AGENT alone). */

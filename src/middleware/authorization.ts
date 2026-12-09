@@ -4,7 +4,8 @@ import { db } from '../config/firebase';
 
 export function isRoleAllowed(role: string | undefined | null, allowedRoles: string[]): boolean {
   if (!role || typeof role !== 'string') return false;
-  return allowedRoles.includes(role) || role === 'SUPER_ADMIN';
+  // Founder / super-admin inherit ops-level taxi admin capability.
+  return allowedRoles.includes(role) || role === 'SUPER_ADMIN' || role === 'FOUNDER';
 }
 
 export function requireRole(allowedRoles: string[]) {
@@ -43,6 +44,16 @@ export function requireRole(allowedRoles: string[]) {
 
       next();
     } catch (error: any) {
+      const msg = String(error?.message || error || '');
+      if (/RESOURCE_EXHAUSTED|Quota exceeded|FIRESTORE_QUOTA/i.test(msg)) {
+        console.error('[authorization] Firestore quota during role lookup');
+        res.status(503).json({
+          error: 'Firestore quota exceeded during authorization. Retry after quota resets.',
+          code: 'FIRESTORE_QUOTA_EXCEEDED',
+          paid: false,
+        });
+        return;
+      }
       console.error('[authorization] Internal error:', error?.message || error);
       res.status(500).json({ error: 'Internal authorization error.', code: 'AUTHORIZATION_INTERNAL' });
     }
