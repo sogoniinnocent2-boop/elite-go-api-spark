@@ -183,6 +183,35 @@ export async function handlePaystackPaymentWebhook(req: Request, res: Response):
     currency,
   });
 
+  let membershipActivation: Record<string, unknown> | null = null;
+  try {
+    const { isMembershipPaystackPurpose, applyMembershipActivationFromPaystack } = await import(
+      '../taxi/membershipPaystack'
+    );
+    const intentSnap = await (await import('../config/firebase')).db
+      .collection('paystack_transactions')
+      .doc(reference)
+      .get();
+    const purpose = intentSnap.exists ? intentSnap.data()?.purpose : null;
+    if (paid && isMembershipPaystackPurpose(purpose)) {
+      const { createFirestoreTaxiDb } = await import('../taxi/firestoreDb');
+      membershipActivation = await applyMembershipActivationFromPaystack(
+        createFirestoreTaxiDb(),
+        reference,
+        intentSnap.data()
+      );
+    }
+  } catch (err) {
+    console.error('[membershipPaystack] webhook activation failed; Paystack may retry', reference, err);
+    res.status(500).json({
+      accepted: false,
+      provider: 'PAYSTACK',
+      reference,
+      reason: 'MEMBERSHIP_ACTIVATION_RETRY',
+    });
+    return;
+  }
+
   let eliteTopUp: Record<string, unknown> = { credited: false };
   try {
     eliteTopUp = await creditEliteTopUpForReference(reference);
@@ -202,6 +231,7 @@ export async function handlePaystackPaymentWebhook(req: Request, res: Response):
 
   res.status(200).json({
     eliteTopUp,
+    membershipActivation,
     accepted: true,
     provider: 'PAYSTACK',
     event,

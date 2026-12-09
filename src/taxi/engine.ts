@@ -1175,13 +1175,28 @@ async function activateSubscriptionFromVerifiedPayment(
   actorUid: string,
   subscriptionId: string,
   paymentReference: string,
-  paymentId?: string
+  paymentId?: string,
+  meta: {
+    settlementClass?: 'OPS_MANUAL_RECORD' | 'PROVIDER_TEST_VERIFIED' | 'SANDBOX_CHECKOUT';
+    reason?: string | null;
+  } = {}
 ) {
   const sub = await db.get(COL.subscriptions, subscriptionId);
   if (!sub) throw new TaxiError(404, 'SUBSCRIPTION_NOT_FOUND', 'Subscription not found.');
-  const sandboxRef = paymentReference.startsWith('SANDBOX:') ? paymentReference : `SANDBOX:${paymentReference}`;
+  const rawRef = paymentReference.trim();
+  const isPaystackTest = rawRef.startsWith('PAYSTACK_TEST:') || rawRef.includes('PAYSTACK_TEST:');
+  const sandboxRef = rawRef.startsWith('SANDBOX:') ? rawRef : `SANDBOX:${rawRef}`;
+  const settlementClass =
+    meta.settlementClass ||
+    (isPaystackTest ? 'PROVIDER_TEST_VERIFIED' : 'OPS_MANUAL_RECORD');
   if (sub.paymentReference === sandboxRef && (sub.status === 'SANDBOX_RECORDED' || derivedBillingStatus(sub) === 'SANDBOX_RECORDED')) {
-    return { ...sub, status: derivedBillingStatus(sub), replayed: true, message: 'Sandbox reference already recorded for this membership.' };
+    return {
+      ...sub,
+      status: derivedBillingStatus(sub),
+      replayed: true,
+      settlementClass: sub.settlementClass || settlementClass,
+      message: 'Sandbox reference already recorded for this membership.',
+    };
   }
   if (sub.paymentReference && sub.paymentReference !== sandboxRef && derivedBillingStatus(sub) === 'SANDBOX_RECORDED') {
     throw new TaxiError(409, 'MEMBERSHIP_ALREADY_PAID', 'This membership already has a recorded payment reference.');
@@ -1190,9 +1205,14 @@ async function activateSubscriptionFromVerifiedPayment(
   sub.status = 'SANDBOX_RECORDED';
   sub.paid = false;
   sub.paymentCollectedByApp = false;
-  sub.sandboxNote = 'Sandbox reference only. This is not a collected live payment.';
+  sub.settlementClass = settlementClass;
+  sub.sandboxNote =
+    settlementClass === 'PROVIDER_TEST_VERIFIED'
+      ? 'Paystack TEST verified reference. Not live bank settlement. Distinct from ops manual record-payment.'
+      : 'Ops/sandbox reference only. This is not a verified PSP live settlement and not a Paystack live charge.';
   sub.recordedBy = actorUid;
   sub.recordedAt = now();
+  sub.recordReason = meta.reason || null;
   if (paymentId) sub.lastPaymentId = paymentId;
   sub.paymentHistory = Array.isArray(sub.paymentHistory) ? sub.paymentHistory : [];
   sub.paymentHistory.push({
@@ -1201,21 +1221,35 @@ async function activateSubscriptionFromVerifiedPayment(
     recordedAt: now(),
     sandbox: true,
     collected: false,
+    settlementClass,
+    recordedBy: actorUid,
+    reason: meta.reason || null,
   });
   await db.set(COL.subscriptions, subscriptionId, sub);
   const operator = await db.get(COL.operators, sub.uid);
   if (operator && (operator.accountStatus === 'APPROVED_PENDING_PAYMENT' || operator.applicationStatus === 'APPROVED')) {
     operator.accountStatus = 'ACTIVE';
     operator.activationBlockedReason =
-      'Sandbox membership payment verified. This is not a collected live payment and it does not replace a municipal permit.';
+      settlementClass === 'PROVIDER_TEST_VERIFIED'
+        ? 'Paystack TEST membership verified. Not live settlement; not a municipal permit.'
+        : 'Sandbox/ops membership payment recorded. This is not a collected live payment and it does not replace a municipal permit.';
     await db.set(COL.operators, sub.uid, operator);
   }
-  await audit(db, actorUid, 'SUBSCRIPTION_SANDBOX_RECORDED', { subscriptionId, paymentId: paymentId || null });
+  await audit(db, actorUid, 'SUBSCRIPTION_SANDBOX_RECORDED', {
+    subscriptionId,
+    paymentId: paymentId || null,
+    settlementClass,
+    reason: meta.reason || null,
+  });
   return {
     ...sub,
     status: derivedBillingStatus(sub),
     replayed: false,
-    message: 'Sandbox reference stored. No live money was collected. Membership payment gate cleared for sandbox eligibility.',
+    settlementClass,
+    message:
+      settlementClass === 'PROVIDER_TEST_VERIFIED'
+        ? 'Paystack TEST reference stored. No live money claimed. Membership gate cleared for TEST eligibility.'
+        : 'Ops/sandbox reference stored. No live money was collected. Membership payment gate cleared for sandbox eligibility.',
   };
 }
 
@@ -1223,12 +1257,25 @@ export async function recordExternalPayment(
   db: TaxiDb,
   actorUid: string,
   subscriptionId: string,
-  paymentReference: string
+  paymentReference: string,
+  meta: { reason?: string; settlementClass?: 'OPS_MANUAL_RECORD' | 'PROVIDER_TEST_VERIFIED' | 'SANDBOX_CHECKOUT' } = {}
 ) {
   if (!paymentReference || paymentReference.trim().length < 4) {
     throw new TaxiError(400, 'PAYMENT_REFERENCE_REQUIRED', 'A verified external payment reference is required.');
   }
-  return activateSubscriptionFromVerifiedPayment(db, actorUid, subscriptionId, paymentReference.trim());
+  const ref = paymentReference.trim();
+  // Ops UI must not pass a fake PAYSTACK_ live-looking ref without the PAYSTACK_TEST: prefix from verify.
+  if (/^PAYSTACK:/i.test(ref) && !/^PAYSTACK_TEST:/i.test(ref)) {
+    throw new TaxiError(
+      400,
+      'INVALID_SETTLEMENT_REFERENCE',
+      'Ops record-payment cannot use a live PAYSTACK: prefix. Use an external bank/ref code, or complete Paystack TEST verify which writes PAYSTACK_TEST:…'
+    );
+  }
+  return activateSubscriptionFromVerifiedPayment(db, actorUid, subscriptionId, ref, undefined, {
+    settlementClass: meta.settlementClass || (ref.startsWith('PAYSTACK_TEST:') ? 'PROVIDER_TEST_VERIFIED' : 'OPS_MANUAL_RECORD'),
+    reason: meta.reason || null,
+  });
 }
 
 function payableMembershipStatuses(status: string) {

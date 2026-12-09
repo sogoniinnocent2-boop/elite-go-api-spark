@@ -333,7 +333,46 @@ router.get('/billing', authenticate, asyncRoute(async (req, res) => {
 }));
 
 router.post('/membership/payments/initiate', authenticate, asyncRoute(async (req, res) => {
-  res.status(201).json(await taxi.initiateMembershipSandboxCheckout(db, req.uid!, req.body || {}));
+  const body = req.body || {};
+  const rail = String(body.rail || body.provider || 'PAYSTACK').toUpperCase();
+  if (rail === 'SANDBOX' || rail === 'ELITE_GO_SANDBOX') {
+    res.status(201).json(await taxi.initiateMembershipSandboxCheckout(db, req.uid!, body));
+    return;
+  }
+  const { initiateMembershipPaystackCheckout } = await import('../taxi/membershipPaystack');
+  const email =
+    String((req.user as { email?: string } | undefined)?.email || body.email || '').trim() ||
+    `${req.uid}@users.elitego.local`;
+  try {
+    res.status(201).json(await initiateMembershipPaystackCheckout(db, req.uid!, email, body));
+  } catch (err: any) {
+    if (err?.code === 'PAYSTACK_TEST_REQUIRED' || err?.code === 'PAYSTACK_NOT_CONFIGURED' || err?.code === 'PAYSTACK_LIVE_BLOCKED') {
+      // Honest fallback only for emulator pilot sandbox — staging without TEST keys uses ops desk.
+      try {
+        res.status(201).json(await taxi.initiateMembershipSandboxCheckout(db, req.uid!, body));
+        return;
+      } catch (sandboxErr: any) {
+        throw new TaxiError(
+          503,
+          'MEMBERSHIP_CHECKOUT_UNAVAILABLE',
+          sandboxErr?.message ||
+            'Paystack TEST membership checkout unavailable and sandbox initiate is PILOT_ONLY. Use Admin record-payment or configure sk_test_.'
+        );
+      }
+    }
+    throw err;
+  }
+}));
+
+router.post('/membership/payments/verify', authenticate, asyncRoute(async (req, res) => {
+  const { verifyMembershipPaystackPayment } = await import('../taxi/membershipPaystack');
+  res.json(
+    await verifyMembershipPaystackPayment(
+      db,
+      req.uid!,
+      String(req.body?.reference || req.query.reference || '')
+    )
+  );
 }));
 
 router.post('/membership/payments/:paymentId/confirm-sandbox', authenticate, asyncRoute(async (req, res) => {
@@ -816,7 +855,12 @@ router.post('/admin/inspections', authenticate, requireRole(safety), asyncRoute(
 }));
 
 router.post('/admin/subscriptions/:subscriptionId/record-payment', authenticate, requireRole(ops), asyncRoute(async (req, res) => {
-  res.json(await taxi.recordExternalPayment(db, req.uid!, req.params.subscriptionId, req.body?.paymentReference || ''));
+  res.json(
+    await taxi.recordExternalPayment(db, req.uid!, req.params.subscriptionId, req.body?.paymentReference || '', {
+      reason: req.body?.reason ? String(req.body.reason).slice(0, 400) : undefined,
+      settlementClass: 'OPS_MANUAL_RECORD',
+    })
+  );
 }));
 
 router.get('/admin/operators', authenticate, requireRole(support), asyncRoute(async (_req, res) => {
