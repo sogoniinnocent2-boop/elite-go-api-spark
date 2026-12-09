@@ -278,9 +278,23 @@ async function main() {
 
   // ---------- PREFLIGHT ----------
   async function sectionPreflight() {
+    const pacificNow = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Los_Angeles',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(new Date());
     const health = await fetchHealth();
-    report.health = health;
-    writeEvidence('00-health.json', health);
+    report.health = {
+      ...health,
+      pacificLocal: pacificNow,
+      quotaResetHint:
+        'Spark free-tier daily quotas reset around midnight America/Los_Angeles (~08:00 UTC in December)',
+    };
+    writeEvidence('00-health.json', report.health);
     if (health.status !== 'healthy') {
       report.sectionResults.preflight = 'FAIL';
       throw Object.assign(new Error('SERVICE_UNHEALTHY'), { code: 'SERVICE_UNHEALTHY' });
@@ -300,24 +314,115 @@ async function main() {
         'PAYSTACK_WEBHOOK_SECRET not configured (webhookSigningSecretConfigured=false) — founder action required'
       );
     }
-    // Stability sample: two spaced health reads (no auth Firestore burn).
-    await new Promise((r) => setTimeout(r, 1500));
-    const health2 = await fetchHealth();
-    writeEvidence('00-health-recheck.json', health2);
-    if (health2.paused) {
-      report.sectionResults.preflight = 'BLOCKED';
-      report.blockers.push('firestoreQuota flipped to paused during preflight recheck');
-      throw Object.assign(new Error('BLOCKED_QUOTA_PAUSED'), { code: 'BLOCKED_QUOTA_PAUSED' });
+
+    // Commercial is zero-Firestore after a0349a5 — success here does NOT prove quota recovery.
+    // One minimal Firestore-touching read is required before any heavy section.
+    const envE2e = loadEnvFile('C:/egb/elite-go-web-hosting/.env.e2e');
+    const apiKey = envE2e.VITE_FIREBASE_API_KEY;
+    if (!apiKey) throw new Error('Missing VITE_FIREBASE_API_KEY in .env.e2e');
+    sessions.apiKey = apiKey;
+    const driverCredFile = readJson(path.join(GATE0, 'STAGING_DRIVER_CREDENTIALS.txt'));
+    let driverPassword = driverCredFile.password;
+    if (!driverPassword && driverCredFile.passwordFile) {
+      const pf = path.isAbsolute(driverCredFile.passwordFile)
+        ? driverCredFile.passwordFile
+        : path.join(GATE0, driverCredFile.passwordFile);
+      if (fs.existsSync(pf)) {
+        const raw = fs.readFileSync(pf, 'utf8').trim();
+        try {
+          driverPassword = JSON.parse(raw).password || raw;
+        } catch {
+          driverPassword = raw;
+        }
+      }
     }
+    const driverEmail = driverCredFile.email;
+    if (!driverEmail || !driverPassword) throw new Error('Driver gate0 credentials incomplete for preflight');
+
+    const drv = await signIn(apiKey, driverEmail, driverPassword);
+    sessions.driver = drv;
+    step({
+      step: 'preflight_driver_auth',
+      ok: true,
+      email: redactEmail(drv.email),
+      uid: drv.localId?.slice(0, 6) + '…',
+      note: 'Single login reused for Firestore proof — not a full auth section',
+    });
+
+    const commercial = await api(drv.idToken, 'GET', '/taxi/commercial');
+    writeEvidence('00-commercial-zero-fs.json', {
+      status: commercial.status,
+      requestId: commercial.requestId,
+      independentMonthlyCents: commercial.json?.independentMonthlyCents,
+      fleetVehicleMonthlyCents: commercial.json?.fleetVehicleMonthlyCents,
+      note: 'Zero-Firestore commercial probe — not proof of Spark recovery',
+    });
+    step({
+      step: 'preflight_commercial_zero_fs',
+      ok: commercial.ok,
+      status: commercial.status,
+      requestId: commercial.requestId,
+      independentMonthlyCents: commercial.json?.independentMonthlyCents,
+      fleetVehicleMonthlyCents: commercial.json?.fleetVehicleMonthlyCents,
+    });
+
+    // Single-doc get on taxi_operators/{uid} — proves Firestore reads work.
+    const op = await api(drv.idToken, 'GET', '/taxi/operators/me');
+    writeEvidence('00-firestore-proof-operators-me.json', {
+      status: op.status,
+      requestId: op.requestId,
+      at: op.at,
+      code: op.json?.code || null,
+      hasOperator: Boolean(op.json?.operator),
+      body: safeBody(op.json),
+    });
+    if (isQuotaResult(op)) {
+      report.sectionResults.preflight = 'BLOCKED';
+      report.blockers.push(
+        'Firestore proof GET /taxi/operators/me returned FIRESTORE_QUOTA_EXCEEDED — daily reset not usable yet; refuse heavy sections'
+      );
+      step({
+        step: 'preflight_firestore_proof',
+        ok: false,
+        status: op.status,
+        requestId: op.requestId,
+        code: op.json?.code || null,
+      });
+      throw new QuotaExceededError('preflight_firestore_proof', {
+        status: op.status,
+        code: op.json?.code || null,
+        requestId: op.requestId,
+        at: op.at,
+        body: safeBody(op.json),
+      });
+    }
+    if (!op.ok && op.status >= 500) {
+      report.sectionResults.preflight = 'FAIL';
+      throw Object.assign(new Error(`FIRESTORE_PROOF_FAILED_${op.status}`), {
+        code: 'FIRESTORE_PROOF_FAILED',
+        result: { status: op.status, body: safeBody(op.json), requestId: op.requestId },
+      });
+    }
+    step({
+      step: 'preflight_firestore_proof',
+      ok: true,
+      status: op.status,
+      requestId: op.requestId,
+      hasOperator: Boolean(op.json?.operator),
+      note: 'Single taxi_operators doc get succeeded — Spark reads appear available',
+    });
+
     report.sectionResults.preflight = 'PASS';
     step({
       step: 'preflight',
       ok: true,
       paused: false,
+      firestoreProof: true,
       webhookSigningSecretConfigured: health.webhookSigningSecretConfigured,
       liveChargingEnabled: false,
+      pacificLocal: pacificNow,
     });
-    return health;
+    return report.health;
   }
 
   function assertHeavyAllowed() {
