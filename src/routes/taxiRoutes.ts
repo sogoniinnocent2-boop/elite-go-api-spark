@@ -876,9 +876,14 @@ router.get('/admin/inspections', authenticate, requireRole(safety), asyncRoute(a
     vehicleId: req.query.vehicleId ? String(req.query.vehicleId) : undefined,
   }));
 }));
+router.get('/admin/subscriptions/desk-report', authenticate, requireRole(ops), asyncRoute(async (_req, res) => {
+  res.json(await fleetAdmin.adminSubscriptionDeskReport(db));
+}));
 router.get('/admin/subscriptions', authenticate, requireRole(ops), asyncRoute(async (req, res) => {
   res.json(await fleetAdmin.adminListSubscriptions(db, {
     ownerUid: req.query.ownerUid ? String(req.query.ownerUid) : undefined,
+    status: req.query.status ? String(req.query.status) : undefined,
+    kind: req.query.kind ? String(req.query.kind) : undefined,
   }));
 }));
 router.get('/admin/fleet-ops-report', authenticate, requireRole(ops), asyncRoute(async (_req, res) => {

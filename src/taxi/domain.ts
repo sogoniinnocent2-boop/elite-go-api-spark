@@ -270,6 +270,10 @@ export function orderQueue(entries: QueueEntry[], policy: QueuePolicy): QueueEnt
   return [...sorted, ...rest];
 }
 
+/** Founder-approved commercial list prices (2026-12-09). Do not change silently. */
+export const APPROVED_INDEPENDENT_MONTHLY_CENTS = 38000; // R380/month
+export const APPROVED_FLEET_VEHICLE_MONTHLY_CENTS = 21000; // R210 per billable vehicle/month
+
 export function subscriptionQuote(input: {
   kind: 'INDEPENDENT' | 'FLEET_VEHICLE';
   vehicleCount: number;

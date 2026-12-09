@@ -25,6 +25,8 @@ import {
   releaseExpiredSeats,
   sosView,
   subscriptionQuote,
+  APPROVED_INDEPENDENT_MONTHLY_CENTS,
+  APPROVED_FLEET_VEHICLE_MONTHLY_CENTS,
   LOCATION_FRESH_MS,
   REQUEST_CLOSE_MS,
 } from './domain';
@@ -88,12 +90,18 @@ export const COL = {
   schoolCalendars: 'taxi_school_calendars',
 } as const;
 
+export { APPROVED_INDEPENDENT_MONTHLY_CENTS, APPROVED_FLEET_VEHICLE_MONTHLY_CENTS };
+
 const DEFAULT_CONFIG = {
   configId: 'default',
-  independentMonthlyCents: 38000,
-  fleetVehicleMonthlyCents: 21000,
+  independentMonthlyCents: APPROVED_INDEPENDENT_MONTHLY_CENTS,
+  fleetVehicleMonthlyCents: APPROVED_FLEET_VEHICLE_MONTHLY_CENTS,
   currency: 'ZAR',
   parcelTransportEnabled: false,
+  founderApprovedCommercialTerms: true,
+  commercialApprovedAt: '2026-12-09',
+  commercialApprovalNote:
+    'Founder approved: independent R380/month; fleet R210 per registered billable vehicle/month.',
 };
 
 function id(prefix: string): string {
@@ -122,7 +130,17 @@ function ref(): string {
 }
 
 async function configOf(db: TaxiDb) {
-  return (await db.get(COL.config, 'default')) || DEFAULT_CONFIG;
+  const stored = (await db.get(COL.config, 'default')) || {};
+  // Always enforce founder-approved list prices server-side; never trust stored overrides that diverge.
+  return {
+    ...DEFAULT_CONFIG,
+    ...stored,
+    independentMonthlyCents: APPROVED_INDEPENDENT_MONTHLY_CENTS,
+    fleetVehicleMonthlyCents: APPROVED_FLEET_VEHICLE_MONTHLY_CENTS,
+    founderApprovedCommercialTerms: true,
+    currency: 'ZAR',
+    configId: 'default',
+  };
 }
 
 async function audit(db: TaxiDb, actorUid: string, action: string, details: Record<string, unknown>) {
@@ -163,6 +181,7 @@ function quantumLayout(capacity: number): SeatCell[] {
 
 export async function getCommercial(db: TaxiDb) {
   const config = await configOf(db);
+  const fleetUnit = config.fleetVehicleMonthlyCents;
   return {
     ...config,
     independent: subscriptionQuote({
@@ -171,30 +190,60 @@ export async function getCommercial(db: TaxiDb) {
       independentMonthlyCents: config.independentMonthlyCents,
       fleetVehicleMonthlyCents: config.fleetVehicleMonthlyCents,
     }),
-    fleetExamplePerTaxiCents: config.fleetVehicleMonthlyCents,
+    fleetExamplePerTaxiCents: fleetUnit,
+    fleetExamples: [
+      { billableVehicles: 1, amountCents: 1 * fleetUnit, label: 'R210.00/month' },
+      { billableVehicles: 5, amountCents: 5 * fleetUnit, label: 'R1,050.00/month' },
+      { billableVehicles: 10, amountCents: 10 * fleetUnit, label: 'R2,100.00/month' },
+      { billableVehicles: 20, amountCents: 20 * fleetUnit, label: 'R4,200.00/month' },
+    ],
+    founderApprovedCommercialTerms: true,
     paymentNote:
-      'These are proposed monthly membership amounts. Elite Go does not collect them in the app. A membership stays unpaid until staff record a verified external payment.',
+      'Founder-approved monthly membership: independent R380; fleet R210 per registered billable vehicle. Amount due is calculated by the server. Live in-app collection stays disabled until merchant approval and LIVE_CHARGING_ENABLED. Until then membership clears only via verified ops/sandbox payment records.',
   };
 }
 
 export async function saveCommercial(
   db: TaxiDb,
   actorUid: string,
-  patch: { independentMonthlyCents?: number; fleetVehicleMonthlyCents?: number }
+  patch: { independentMonthlyCents?: number; fleetVehicleMonthlyCents?: number; parcelTransportEnabled?: boolean }
 ) {
+  if (
+    patch.independentMonthlyCents != null &&
+    Number(patch.independentMonthlyCents) !== APPROVED_INDEPENDENT_MONTHLY_CENTS
+  ) {
+    throw new TaxiError(
+      400,
+      'COMMERCIAL_PRICE_LOCKED',
+      'Founder-approved independent price is R380/month and cannot be changed via API.'
+    );
+  }
+  if (
+    patch.fleetVehicleMonthlyCents != null &&
+    Number(patch.fleetVehicleMonthlyCents) !== APPROVED_FLEET_VEHICLE_MONTHLY_CENTS
+  ) {
+    throw new TaxiError(
+      400,
+      'COMMERCIAL_PRICE_LOCKED',
+      'Founder-approved fleet price is R210 per billable vehicle/month and cannot be changed via API.'
+    );
+  }
   const current = await configOf(db);
   const next = {
     ...current,
     ...patch,
+    independentMonthlyCents: APPROVED_INDEPENDENT_MONTHLY_CENTS,
+    fleetVehicleMonthlyCents: APPROVED_FLEET_VEHICLE_MONTHLY_CENTS,
+    founderApprovedCommercialTerms: true,
     configId: 'default',
     updatedBy: actorUid,
     updatedAt: now(),
   };
-  if (Number(next.independentMonthlyCents) < 0 || Number(next.fleetVehicleMonthlyCents) < 0) {
-    throw new TaxiError(400, 'INVALID_PRICE', 'Membership amounts cannot be negative.');
-  }
   await db.set(COL.config, 'default', next);
-  await audit(db, actorUid, 'COMMERCIAL_UPDATED', patch);
+  await audit(db, actorUid, 'COMMERCIAL_UPDATED', {
+    ...patch,
+    note: 'Approved list prices remain locked at R380 independent / R210 per fleet vehicle.',
+  });
   return getCommercial(db);
 }
 
@@ -991,8 +1040,13 @@ const BILLING_MONTH_MS = 30 * 24 * 60 * 60 * 1000;
 const BILLING_DUE_MS = 7 * 24 * 60 * 60 * 1000;
 const BILLING_GRACE_MS = 14 * 24 * 60 * 60 * 1000;
 
+/** Registered billable fleet vehicles: owned, not removed, not duplicate-held. Server-authoritative. */
 function enrolledVehicles(rows: Array<Record<string, any>>, uid: string) {
   return rows.filter((row) => row.ownerUid === uid && row.operatingStatus !== 'REMOVED' && row.operatingStatus !== 'DUPLICATE_HELD');
+}
+
+export function billableFleetVehicleCount(rows: Array<Record<string, any>>, ownerUid: string): number {
+  return enrolledVehicles(rows, ownerUid).length;
 }
 
 function derivedBillingStatus(sub: Record<string, any>) {
@@ -1022,10 +1076,13 @@ function membershipGateStatus(rows: Array<Record<string, any>>): 'COVERED_BY_FLE
 
 export async function refreshSubscription(db: TaxiDb, uid: string, kind: 'INDEPENDENT' | 'FLEET_VEHICLE'): Promise<Record<string, any>> {
   const commercial = await configOf(db);
-  const vehicles = enrolledVehicles((await db.list(COL.vehicles)).map((row) => row.data), uid);
+  const allVehicles = (await db.list(COL.vehicles)).map((row) => row.data);
+  const vehicles = enrolledVehicles(allVehicles, uid);
+  const billableCount = kind === 'FLEET_VEHICLE' ? vehicles.length : 1;
+  // Amount due is always recalculated from founder-approved commercial config — never from client body.
   const quote = subscriptionQuote({
     kind,
-    vehicleCount: kind === 'FLEET_VEHICLE' ? vehicles.length : 1,
+    vehicleCount: billableCount,
     independentMonthlyCents: commercial.independentMonthlyCents,
     fleetVehicleMonthlyCents: commercial.fleetVehicleMonthlyCents,
   });
@@ -1040,7 +1097,10 @@ export async function refreshSubscription(db: TaxiDb, uid: string, kind: 'INDEPE
     currency: 'ZAR',
     coversAssignedDriver: quote.coversAssignedDriver,
     enrolledVehicleIds: vehicles.map((row) => row.vehicleId),
-    vehicleCount: kind === 'FLEET_VEHICLE' ? vehicles.length : 1,
+    vehicleCount: billableCount,
+    billableVehicleCount: kind === 'FLEET_VEHICLE' ? billableCount : null,
+    unitPriceCents: kind === 'FLEET_VEHICLE' ? commercial.fleetVehicleMonthlyCents : commercial.independentMonthlyCents,
+    priceSource: 'FOUNDER_APPROVED_COMMERCIAL',
     invoiceReference: existing?.invoiceReference || `INV-${randomBytes(3).toString('hex').toUpperCase()}`,
     invoiceDate: existing?.invoiceDate || opened,
     status: existing?.status || 'AWAITING_PAYMENT',
@@ -1058,7 +1118,7 @@ export async function refreshSubscription(db: TaxiDb, uid: string, kind: 'INDEPE
   await db.set(COL.subscriptions, subscription.subscriptionId, subscription);
   return {
     ...subscription,
-    message: 'No payment has been collected. An unpaid membership is not active.',
+    message: 'No payment has been collected. An unpaid membership is not active. Amount is server-calculated from founder-approved prices.',
   };
 }
 

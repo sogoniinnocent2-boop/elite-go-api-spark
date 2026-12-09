@@ -383,21 +383,112 @@ export async function adminListInspections(db: TaxiDb, query: Record<string, str
 
 export async function adminListSubscriptions(db: TaxiDb, query: Record<string, string | undefined>) {
   const ownerUid = clip(query.ownerUid, 128);
+  const statusFilter = clip(query.status, 64).toUpperCase();
+  const kindFilter = clip(query.kind, 64).toUpperCase();
+  const clock = Date.now();
   const rows = (await db.list(COL.subscriptions))
     .map((r) => r.data)
     .filter((s) => (ownerUid ? String(s.ownerUid || s.uid || '') === ownerUid : true))
-    .map((s) => ({
-      subscriptionId: s.subscriptionId || s.id,
-      ownerUid: s.ownerUid || s.uid || null,
-      kind: s.kind || null,
-      status: s.status || null,
-      coverage: s.coverage || null,
-      paymentReference: s.paymentReference ? 'REDACTED_PRESENT' : null,
-      dueAt: s.dueAt || null,
-      sandbox: true,
-      note: 'Membership payment references are sandbox unless a live provider gate is activated.',
-    }));
-  return { subscriptions: rows, count: rows.length };
+    .filter((s) => (kindFilter ? String(s.kind || '').toUpperCase() === kindFilter : true))
+    .filter((s) => (statusFilter ? String(s.status || '').toUpperCase() === statusFilter : true))
+    .map((s) => {
+      const status = String(s.status || '').toUpperCase();
+      const dueAt = typeof s.dueAt === 'number' ? s.dueAt : null;
+      const periodEnd = typeof s.periodEnd === 'number' ? s.periodEnd : null;
+      const amountCents = typeof s.amountCents === 'number' ? s.amountCents : null;
+      const vehicleCount = typeof s.vehicleCount === 'number' ? s.vehicleCount : typeof s.billableVehicleCount === 'number' ? s.billableVehicleCount : null;
+      return {
+        subscriptionId: s.subscriptionId || s.id,
+        uid: s.uid || null,
+        ownerUid: s.ownerUid || s.uid || null,
+        kind: s.kind || null,
+        status: s.status || null,
+        coverage: s.coverage || null,
+        amountCents,
+        unitPriceCents: typeof s.unitPriceCents === 'number' ? s.unitPriceCents : null,
+        billableVehicleCount: typeof s.billableVehicleCount === 'number' ? s.billableVehicleCount : vehicleCount,
+        vehicleCount,
+        invoiceReference: s.invoiceReference || null,
+        paymentReference: s.paymentReference ? 'REDACTED_PRESENT' : null,
+        paid: s.paid === true,
+        paymentCollectedByApp: s.paymentCollectedByApp === true,
+        dueAt,
+        periodEnd,
+        graceUntil: typeof s.graceUntil === 'number' ? s.graceUntil : null,
+        renewalDueSoon: !!(dueAt && dueAt > clock && dueAt - clock <= 7 * 24 * 60 * 60 * 1000),
+        expired: !!(periodEnd && periodEnd < clock && !['ACTIVE', 'SANDBOX_RECORDED', 'COVERED_BY_FLEET'].includes(status)),
+        sandbox: true,
+        note: 'Membership payment references are sandbox/ops-recorded unless a live provider gate is activated. LIVE_CHARGING_ENABLED=false.',
+      };
+    })
+    .sort((a, b) => String(a.subscriptionId).localeCompare(String(b.subscriptionId)));
+  return {
+    subscriptions: rows,
+    count: rows.length,
+    commercial: {
+      founderApprovedCommercialTerms: true,
+      independentMonthlyCents: 38000,
+      fleetVehicleMonthlyCents: 21000,
+    },
+  };
+}
+
+/** Dedicated Admin subscription desk aggregates — renewals, failed queue, revenue (sandbox-labelled). */
+export async function adminSubscriptionDeskReport(db: TaxiDb) {
+  const listed = await adminListSubscriptions(db, {});
+  const rows = listed.subscriptions;
+  const clock = Date.now();
+  const byStatus: Record<string, number> = {};
+  for (const row of rows) {
+    const key = String(row.status || 'UNKNOWN').toUpperCase();
+    byStatus[key] = (byStatus[key] || 0) + 1;
+  }
+  const independent = rows.filter((r) => String(r.kind || '').toUpperCase() === 'INDEPENDENT');
+  const fleet = rows.filter((r) => String(r.kind || '').toUpperCase() === 'FLEET_VEHICLE');
+  const renewals = rows.filter((r) => r.renewalDueSoon === true || (typeof r.periodEnd === 'number' && r.periodEnd > clock && r.periodEnd - clock <= 7 * 24 * 60 * 60 * 1000));
+  const failedQueue = rows.filter((r) =>
+    ['OVERDUE', 'SUSPENDED', 'AWAITING_PAYMENT', 'FLEET_AWAITING_PAYMENT'].includes(String(r.status || '').toUpperCase())
+  );
+  const sandboxRecorded = rows.filter((r) => String(r.status || '').toUpperCase() === 'SANDBOX_RECORDED');
+  const sandboxRevenueCents = sandboxRecorded.reduce((sum, r) => sum + (typeof r.amountCents === 'number' ? r.amountCents : 0), 0);
+  const outstandingCents = failedQueue.reduce((sum, r) => sum + (typeof r.amountCents === 'number' ? r.amountCents : 0), 0);
+  return {
+    generatedAt: clock,
+    founderApprovedCommercialTerms: true,
+    independentMonthlyCents: 38000,
+    fleetVehicleMonthlyCents: 21000,
+    fleetExamples: [
+      { billableVehicles: 1, amountCents: 21000 },
+      { billableVehicles: 5, amountCents: 105000 },
+      { billableVehicles: 10, amountCents: 210000 },
+      { billableVehicles: 20, amountCents: 420000 },
+    ],
+    totals: {
+      subscriptions: rows.length,
+      independent: independent.length,
+      fleet: fleet.length,
+      byStatus,
+    },
+    renewalsMonitoring: {
+      count: renewals.length,
+      subscriptions: renewals,
+      note: 'Rows with due/period end within 7 days. Not live PSP renewal events.',
+    },
+    failedPaymentQueue: {
+      count: failedQueue.length,
+      subscriptions: failedQueue,
+      outstandingCents,
+      note: 'Awaiting/overdue/suspended — not provider decline webhooks until live membership PSP is wired.',
+    },
+    revenue: {
+      sandboxRecordedCount: sandboxRecorded.length,
+      sandboxRevenueCents,
+      liveRevenueCents: 0,
+      liveChargingEnabled: false,
+      note: 'Sandbox/ops-recorded amounts are not bank settlement. liveRevenueCents stays 0 while LIVE_CHARGING_ENABLED=false.',
+    },
+    liveCollection: false,
+  };
 }
 
 export async function adminFilterAudit(db: TaxiDb, query: Record<string, string | undefined>) {
