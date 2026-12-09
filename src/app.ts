@@ -38,6 +38,7 @@ import {
   listPaymentMethods,
   listSavedCards,
   validateCardPayment,
+  paystackBrowserCallback,
 } from './controllers/paystackController';
 import { authenticate } from './middleware/auth';
 import { buildHealthPayload } from './platform/healthSnapshot';
@@ -107,6 +108,10 @@ app.use('/api/v1/admin/identity', adminIdentityRouter);
 app.use('/api/v1/admin', adminRoutes);
 app.use('/api/v1/financial', financialRoutes);
 // Paystack TEST MODE — secret stays on server; Android only opens authorizationUrl.
+// Public browser return URL (Paystack Dashboard → Test Callback URL). No auth — verifies via Paystack API.
+app.get('/api/v1/payments/paystack/callback', (req, res, next) => {
+  void paystackBrowserCallback(req, res).catch(next);
+});
 app.get('/api/v1/payments/paystack/status', authenticate, getPaystackStatus);
 app.get('/api/v1/payments/methods', authenticate, (req, res, next) => {
   void listPaymentMethods(req as any, res).catch(next);

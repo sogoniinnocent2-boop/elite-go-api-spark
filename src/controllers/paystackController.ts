@@ -1,13 +1,15 @@
 /**
  * Authenticated Paystack initialize + verify (TEST MODE first).
+ * Public browser callback verifies server-side — never trusts the redirect alone.
  * Client never receives the secret key — only access_code / authorization_url.
  */
-import { Response } from 'express';
+import { Request, Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/auth';
 import {
   initializePaystackTransaction,
   newPaystackReference,
   paystackReadinessSummary,
+  resolvePaystackMode,
   verifyPaystackTransaction,
 } from '../platform/paystackProvider';
 import { createPaystackIntent, applyPaystackVerification } from '../services/paystackTransactions';
@@ -20,6 +22,92 @@ import {
   listPassengerPaymentMethods,
   validateCardEligibilityForTrip,
 } from '../services/cardPaymentEligibilityService';
+
+function frontendReturnBase(): string {
+  const configured = String(process.env.PAYSTACK_FRONTEND_RETURN_URL || '').trim();
+  if (configured) return configured.replace(/\/$/, '');
+  return 'https://elitego-staging.web.app';
+}
+
+/**
+ * GET /api/v1/payments/paystack/callback
+ * Public Paystack browser return URL. Query: reference | trxref.
+ * Always verifies with Paystack API before any SUCCESS ledger write, then redirects to the web app.
+ */
+export async function paystackBrowserCallback(req: Request, res: Response): Promise<void> {
+  const reference = String(req.query.reference || req.query.trxref || '').trim();
+  const base = frontendReturnBase();
+  const redirect = (params: Record<string, string>) => {
+    const q = new URLSearchParams(params);
+    // Passenger wallet / trip surfaces can read these query flags without inventing paid state.
+    res.redirect(302, `${base}/passenger?${q.toString()}`);
+  };
+
+  if (!reference) {
+    redirect({ payment: 'error', code: 'MISSING_REFERENCE' });
+    return;
+  }
+
+  const mode = resolvePaystackMode();
+  if (mode === 'DISABLED' || mode === 'LIVE_BLOCKED') {
+    redirect({ payment: 'error', code: 'PAYSTACK_NOT_CONFIGURED', reference });
+    return;
+  }
+
+  try {
+    const verified = await verifyPaystackTransaction(reference);
+    const applied = await applyPaystackVerification({
+      reference: verified.reference,
+      providerStatus: verified.status,
+      amountCents: verified.amountCents,
+      paid: verified.paid,
+      gatewayResponse: verified.gatewayResponse,
+      source: 'VERIFY_API',
+      mode: verified.mode,
+      currency: verified.currency,
+      eventId: `callback:${verified.reference}:${verified.status}`,
+    });
+
+    try {
+      await creditEliteTopUpForReference(verified.reference);
+    } catch {
+      /* top-up retry via webhook / verify API */
+    }
+
+    if (verified.paid && applied.status === 'SUCCESS') {
+      redirect({
+        payment: 'success',
+        reference: verified.reference,
+        status: applied.status,
+        mode: verified.mode,
+        note: verified.mode === 'TEST' ? 'test_not_live_settlement' : 'verified',
+      });
+      return;
+    }
+
+    const st = String(verified.status || '').toLowerCase();
+    if (st === 'abandoned') {
+      redirect({ payment: 'abandoned', reference: verified.reference, status: applied.status });
+      return;
+    }
+    if (st === 'ongoing' || st === 'pending' || st === 'processing') {
+      redirect({ payment: 'pending', reference: verified.reference, status: applied.status });
+      return;
+    }
+    redirect({
+      payment: 'failed',
+      reference: verified.reference,
+      status: applied.status,
+      providerStatus: verified.status,
+    });
+  } catch (err: any) {
+    redirect({
+      payment: 'error',
+      reference,
+      code: String(err?.code || 'VERIFY_FAILED').slice(0, 64),
+    });
+  }
+}
 
 function clientError(res: Response, err: any) {
   const status = typeof err?.status === 'number' ? err.status : 500;
