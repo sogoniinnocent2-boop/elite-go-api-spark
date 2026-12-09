@@ -8,6 +8,7 @@ import {
   withdrawFunds,
   getPayoutDestination,
   putBankPayoutDestination,
+  deletePayoutDestination,
   getStatements,
   generateOnDemandStatement,
   getStatementPDF,
@@ -37,6 +38,7 @@ router.get('/balance', authenticate, asDriver, getBalance);
 router.get('/history', authenticate, asDriver, getTransactionHistory);
 router.get('/payout-destination', authenticate, asDriver, getPayoutDestination);
 router.put('/payout-destination/bank', authenticate, asDriver, putBankPayoutDestination);
+router.delete('/payout-destination', authenticate, asDriver, deletePayoutDestination);
 router.post('/withdraw', authenticate, asDriver, withdrawFunds);
 router.get('/statements', authenticate, asDriver, getStatements);
 router.post('/statements/generate', authenticate, asDriver, generateOnDemandStatement);

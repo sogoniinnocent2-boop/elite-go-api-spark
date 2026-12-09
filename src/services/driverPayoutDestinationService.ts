@@ -142,6 +142,16 @@ export async function upsertDriverBankDestination(input: DriverBankDestinationIn
   return getDriverPayoutDestinationPublic(input.driverUid);
 }
 
+export async function deleteDriverPayoutDestination(driverUid: string) {
+  const ref = db.collection(COL).doc(driverUid);
+  const snap = await ref.get();
+  if (!snap.exists) {
+    return { deleted: false, reason: 'NOT_REGISTERED' as const };
+  }
+  await ref.delete();
+  return { deleted: true as const, reason: 'REMOVED' as const };
+}
+
 export async function getDriverPayoutDestinationPublic(driverUid: string) {
   const snap = await db.collection(COL).doc(driverUid).get();
   const readiness = payoutProviderReadiness();

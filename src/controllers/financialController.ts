@@ -23,6 +23,7 @@ import {
 } from '../services/financialReconciliationService';
 import { confirmElectronicSettlement } from '../services/settlementService';
 import {
+  deleteDriverPayoutDestination,
   getDriverPayoutDestinationPublic,
   upsertDriverBankDestination,
 } from '../services/driverPayoutDestinationService';
@@ -123,6 +124,24 @@ export async function putBankPayoutDestination(req: Request, res: Response): Pro
   } catch (err: any) {
     const status = typeof err?.status === 'number' ? err.status : 400;
     res.status(status).json({ error: err?.message || 'Invalid bank details.', code: err?.code });
+  }
+}
+
+/** DELETE /api/v1/financial/payout-destination — remove registered bank destination (no transfer). */
+export async function deletePayoutDestination(req: Request, res: Response): Promise<void> {
+  const driverUid = (req as any).user?.uid;
+  if (!driverUid) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+  try {
+    const result = await deleteDriverPayoutDestination(driverUid);
+    res.status(200).json({
+      ...result,
+      note: 'Payout destination removed. No bank transfer was initiated or cancelled at the provider.',
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Delete failed.' });
   }
 }
 
