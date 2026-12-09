@@ -23,4 +23,12 @@ describe('firestoreQuotaGuard', () => {
     expect(isFirestoreQuotaPaused()).toBe(true);
     expect(firestoreQuotaPauseRemainingMs()).toBeGreaterThan(0);
   });
+
+  it('clears the pause after a successful Firestore operation', () => {
+    const { noteFirestoreQuotaRecovered } = require('../src/platform/firestoreQuotaGuard');
+    noteFirestoreQuotaExhausted(new Error('8 RESOURCE_EXHAUSTED: Quota exceeded.'));
+    expect(isFirestoreQuotaPaused()).toBe(true);
+    noteFirestoreQuotaRecovered();
+    expect(isFirestoreQuotaPaused()).toBe(false);
+  });
 });

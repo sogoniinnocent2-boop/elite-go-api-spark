@@ -5,6 +5,7 @@ import { identityRevealLimiter, sensitiveOperationLimiter } from '../middleware/
 import {
   isFirestoreQuotaError,
   noteFirestoreQuotaExhausted,
+  noteFirestoreQuotaRecovered,
 } from '../platform/firestoreQuotaGuard';
 import {
   IDENTITY_REVEAL_ROLES,
@@ -48,12 +49,15 @@ export const identityRouter = Router();
 
 identityRouter.post('/', authenticate, sensitiveOperationLimiter, handle(async (req, res) => {
   const result = await recordOwnIdentity(req.uid!, req.body ?? {});
+  noteFirestoreQuotaRecovered();
   res.status(result.replayed ? 200 : 201).json(result);
   if (!result.replayed) void welcomeAfterIdentity(req.uid!, req.body?.purpose);
 }));
 
 identityRouter.get('/me', authenticate, handle(async (req, res) => {
-  res.json(await getOwnIdentity(req.uid!));
+  const view = await getOwnIdentity(req.uid!);
+  noteFirestoreQuotaRecovered();
+  res.json(view);
 }));
 
 /** Mounted at /api/v1/admin/identity */

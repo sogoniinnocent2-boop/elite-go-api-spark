@@ -55,6 +55,22 @@ export function isFirestoreQuotaPaused(nowMs = Date.now()): boolean {
   return firestoreQuotaPauseRemainingMs(nowMs) > 0;
 }
 
+/**
+ * Clear the circuit when a live Firestore operation succeeds again.
+ * Prevents a stale pause from blocking staging schedulers after quota recovers
+ * (Pacific midnight reset or intermittent exhaustion that clears early).
+ */
+export function noteFirestoreQuotaRecovered(nowMs = Date.now()): void {
+  if (pausedUntilMs > 0 && nowMs >= 0) {
+    if (pausedUntilMs > nowMs) {
+      console.warn(
+        `[firestoreQuotaGuard] Clearing pause early after successful Firestore operation (was until ${new Date(pausedUntilMs).toISOString()}).`
+      );
+    }
+    pausedUntilMs = 0;
+  }
+}
+
 /** Test helper — do not use in production paths. */
 export function _resetFirestoreQuotaGuardForTests(): void {
   pausedUntilMs = 0;
