@@ -3,6 +3,10 @@ import { AuthenticatedRequest, authenticate } from '../middleware/auth';
 import { requireRole } from '../middleware/authorization';
 import { identityRevealLimiter, sensitiveOperationLimiter } from '../middleware/rateLimiter';
 import {
+  isFirestoreQuotaError,
+  noteFirestoreQuotaExhausted,
+} from '../platform/firestoreQuotaGuard';
+import {
   IDENTITY_REVEAL_ROLES,
   IdentityError,
   adminIdentityView,
@@ -21,7 +25,20 @@ function handle(fn: (req: AuthenticatedRequest, res: Response) => Promise<void>)
         res.status(error.status).json({ error: error.message, code: error.code, fieldErrors: error.fieldErrors });
         return;
       }
-      res.status(500).json({ error: 'Identity service error.' });
+      const raw = error instanceof Error ? error.message : String(error ?? 'unknown');
+      // Never log identity numbers / tokens — only the operational failure class.
+      if (isFirestoreQuotaError(error)) {
+        noteFirestoreQuotaExhausted(error);
+        console.error('[identity] FIRESTORE_QUOTA_EXCEEDED', raw.slice(0, 160));
+        res.status(503).json({
+          error:
+            'Identity temporarily unavailable: Firestore free-tier daily quota exhausted. Retry after the Pacific midnight reset.',
+          code: 'FIRESTORE_QUOTA_EXCEEDED',
+        });
+        return;
+      }
+      console.error('[identity] INTERNAL', raw.slice(0, 200));
+      res.status(500).json({ error: 'Identity service error.', code: 'IDENTITY_INTERNAL' });
     });
   };
 }
