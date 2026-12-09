@@ -1,6 +1,26 @@
 import { Response, NextFunction } from 'express';
 import { AuthenticatedRequest } from './auth';
 import { db } from '../config/firebase';
+import { getCachedRole, pruneRoleCache, setCachedRole } from './roleCache';
+
+function isQuotaExhausted(error: unknown): boolean {
+  const msg = String((error as any)?.message || error || '');
+  const code = String((error as any)?.code || '');
+  return (
+    code === '8' ||
+    code === 'RESOURCE_EXHAUSTED' ||
+    /RESOURCE_EXHAUSTED|Quota exceeded/i.test(msg)
+  );
+}
+
+function sendQuotaError(res: Response, context: string): void {
+  res.setHeader('Retry-After', '300');
+  res.status(503).json({
+    error: `${context}: Firestore quota exceeded. Retry after the daily free-tier reset or reduce polling.`,
+    code: 'FIRESTORE_QUOTA_EXCEEDED',
+    retryAfterSeconds: 300,
+  });
+}
 
 /**
  * True when uid has an active admin_users record (optionally role-scoped).
@@ -22,13 +42,29 @@ export async function assertActiveAdmin(
 }
 
 export async function assertIsDriver(driverUid: string): Promise<boolean> {
+  const cached = getCachedRole(driverUid);
+  if (cached === 'DRIVER') return true;
+  if (cached && cached !== 'DRIVER') return false;
   const snap = await db.collection('users').doc(driverUid).get();
-  return snap.exists && snap.data()?.role === 'DRIVER';
+  const role = snap.exists ? String(snap.data()?.role || '') : '';
+  if (role) {
+    setCachedRole(driverUid, role);
+    pruneRoleCache();
+  }
+  return role === 'DRIVER';
 }
 
 export async function assertIsPassenger(uid: string): Promise<boolean> {
+  const cached = getCachedRole(uid);
+  if (cached === 'PASSENGER') return true;
+  if (cached && cached !== 'PASSENGER') return false;
   const snap = await db.collection('users').doc(uid).get();
-  return snap.exists && snap.data()?.role === 'PASSENGER';
+  const role = snap.exists ? String(snap.data()?.role || '') : '';
+  if (role) {
+    setCachedRole(uid, role);
+    pruneRoleCache();
+  }
+  return role === 'PASSENGER';
 }
 
 /**
@@ -46,6 +82,7 @@ export async function assertActivePassenger(
   if (user.role !== 'PASSENGER') {
     throw Object.assign(new Error('PERMISSION_DENIED: PASSENGER role required.'), { status: 403 });
   }
+  setCachedRole(uid, 'PASSENGER');
   const suspended =
     user.accountStatus === 'SUSPENDED' ||
     user.status === 'SUSPENDED' ||
@@ -73,6 +110,10 @@ export function requireDriver() {
       }
       next();
     } catch (error: any) {
+      if (isQuotaExhausted(error)) {
+        sendQuotaError(res, 'Driver authorization');
+        return;
+      }
       res.status(500).json({ error: `Driver authorization error: ${error.message || ''}` });
     }
   };
@@ -90,6 +131,10 @@ export function requirePassenger() {
       await assertActivePassenger(uid);
       next();
     } catch (error: any) {
+      if (isQuotaExhausted(error)) {
+        sendQuotaError(res, 'Passenger authorization');
+        return;
+      }
       const status = typeof error?.status === 'number' ? error.status : 403;
       const message = String(error?.message || 'Forbidden: PASSENGER role required.');
       if (message.startsWith('NOT_FOUND:')) {

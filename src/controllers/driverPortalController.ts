@@ -85,6 +85,10 @@ export async function putPreferences(req: Request, res: Response) {
   }
 }
 
+/** Throttle expensive eligibility re-checks on location-only heartbeats (quota safety). */
+const eligibilityRecheckAt = new Map<string, number>();
+const ELIGIBILITY_RECHECK_MS = 120_000;
+
 export async function postHeartbeat(req: Request, res: Response) {
   const driverUid = uid(req);
   if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
@@ -100,6 +104,7 @@ export async function postHeartbeat(req: Request, res: Response) {
     matchingLongitude,
   } = req.body ?? {};
   try {
+    let locationWritten = false;
     if (typeof latitude === 'number' && typeof longitude === 'number') {
       const matchingOpts: { matchingLatitude?: number | null; matchingLongitude?: number | null } =
         matchingLatitude === null && matchingLongitude === null
@@ -115,42 +120,57 @@ export async function postHeartbeat(req: Request, res: Response) {
         speedMps: typeof speedMps === 'number' ? speedMps : undefined,
         ...matchingOpts,
       });
+      locationWritten = true;
     }
     const userSnap = await db.collection('users').doc(driverUid).get();
     const user = userSnap.data() ?? {};
 
     if (typeof isOnline === 'boolean') {
+      const transitioningOnline = isOnline === true && user.isOnline !== true;
+      const stayingOnline = isOnline === true && user.isOnline === true;
       if (isOnline === true) {
-        try {
-          await assertDriverOtpSession(driverUid);
-        } catch (otpErr: any) {
-          if (otpErr?.code === 'OTP_REQUIRED') {
+        // OTP + full eligibility on go-online; while already online, re-check at most every 2 minutes.
+        const dueForRecheck =
+          transitioningOnline ||
+          Date.now() - (eligibilityRecheckAt.get(driverUid) ?? 0) >= ELIGIBILITY_RECHECK_MS;
+        if (dueForRecheck) {
+          try {
+            await assertDriverOtpSession(driverUid);
+          } catch (otpErr: any) {
+            if (otpErr?.code === 'OTP_REQUIRED') {
+              res.status(403).json({
+                error: otpErr.message || 'Driver OTP verification is required before going online.',
+                code: 'OTP_REQUIRED',
+              });
+              return;
+            }
+            throw otpErr;
+          }
+          const eligibility = await checkEliteDriverOnlineEligibility(driverUid, user);
+          eligibilityRecheckAt.set(driverUid, Date.now());
+          if (!eligibility.eligible) {
+            await forceOfflineIfIneligible(driverUid, eligibility, {
+              ...user,
+              isOnline: stayingOnline || transitioningOnline,
+            });
             res.status(403).json({
-              error: otpErr.message || 'Driver OTP verification is required before going online.',
-              code: 'OTP_REQUIRED',
+              error: eligibility.reasons[0]?.message || 'You cannot go online yet.',
+              code: 'ONLINE_NOT_ELIGIBLE',
+              reasons: eligibility.reasons,
+              ...(stayingOnline ? { forcedOffline: true } : {}),
             });
             return;
           }
-          throw otpErr;
-        }
-        const eligibility = await checkEliteDriverOnlineEligibility(driverUid, user);
-        if (!eligibility.eligible) {
-          await forceOfflineIfIneligible(driverUid, eligibility, { ...user, isOnline: true });
-          res.status(403).json({
-            error: eligibility.reasons[0]?.message || 'You cannot go online yet.',
-            code: 'ONLINE_NOT_ELIGIBLE',
-            reasons: eligibility.reasons,
-          });
-          return;
         }
       }
-      await db.collection('users').doc(driverUid).set(
-        { isOnline, lastHeartbeat: Date.now() },
-        { merge: true }
-      );
+      // Location heartbeat already stamps lastHeartbeat; avoid a second write when already online with GPS.
+      if (!(locationWritten && stayingOnline)) {
+        await db.collection('users').doc(driverUid).set(
+          { isOnline, lastHeartbeat: Date.now() },
+          { merge: true }
+        );
+      }
       if (isOnline === true) {
-        // M26 Identity Shield — opportunistic interval challenge while online (never interrupts ACTIVE trips).
-        // Issuance itself force-offlines the driver for new matching (PENDING = not eligible).
         void import('../services/identityChallengeService')
           .then((m) =>
             m.maybeIssueIdentityChallenge({
@@ -161,41 +181,46 @@ export async function postHeartbeat(req: Request, res: Response) {
           )
           .catch(() => null);
       }
-      try {
-        const { recordWorkSessionEvent } = await import('../services/driverExperienceService');
-        await recordWorkSessionEvent(driverUid, isOnline ? 'ONLINE' : 'OFFLINE');
-      } catch {
-        /* non-blocking work-session accrual */
+      // Only record ONLINE/OFFLINE transitions — HEARTBEAT events were 1 read + 2 writes every 20s.
+      if (user.isOnline !== isOnline) {
+        try {
+          const { recordWorkSessionEvent } = await import('../services/driverExperienceService');
+          await recordWorkSessionEvent(driverUid, isOnline ? 'ONLINE' : 'OFFLINE');
+        } catch {
+          /* non-blocking work-session accrual */
+        }
       }
     } else if (user.isOnline === true) {
-      // Location-only heartbeat: re-enforce standing / Identity Shield while still marked online.
-      const eligibility = await checkEliteDriverOnlineEligibility(driverUid, user);
-      if (!eligibility.eligible) {
-        await forceOfflineIfIneligible(driverUid, eligibility, user);
-        res.status(403).json({
-          error: eligibility.reasons[0]?.message || 'You cannot stay online.',
-          code: 'ONLINE_NOT_ELIGIBLE',
-          reasons: eligibility.reasons,
-          forcedOffline: true,
-        });
-        return;
+      // Location-only heartbeat: re-check eligibility at most every 2 minutes (was every heartbeat).
+      const lastCheck = eligibilityRecheckAt.get(driverUid) ?? 0;
+      if (Date.now() - lastCheck >= ELIGIBILITY_RECHECK_MS) {
+        const eligibility = await checkEliteDriverOnlineEligibility(driverUid, user);
+        eligibilityRecheckAt.set(driverUid, Date.now());
+        if (!eligibility.eligible) {
+          await forceOfflineIfIneligible(driverUid, eligibility, user);
+          res.status(403).json({
+            error: eligibility.reasons[0]?.message || 'You cannot stay online.',
+            code: 'ONLINE_NOT_ELIGIBLE',
+            reasons: eligibility.reasons,
+            forcedOffline: true,
+          });
+          return;
+        }
       }
-      try {
-        const { recordWorkSessionEvent } = await import('../services/driverExperienceService');
-        await recordWorkSessionEvent(driverUid, 'HEARTBEAT');
-      } catch {
-        /* non-blocking */
-      }
-    } else {
-      try {
-        const { recordWorkSessionEvent } = await import('../services/driverExperienceService');
-        await recordWorkSessionEvent(driverUid, 'HEARTBEAT');
-      } catch {
-        /* non-blocking */
-      }
+      // Intentionally skip HEARTBEAT workSessionEvents (high write amplification on Spark free tier).
     }
-    res.json({ ok: true });
+    res.json({ ok: true, locationWritten });
   } catch (e: any) {
+    const msg = String(e?.message || e || '');
+    if (/RESOURCE_EXHAUSTED|Quota exceeded/i.test(msg)) {
+      res.setHeader('Retry-After', '300');
+      res.status(503).json({
+        error: 'Firestore quota exceeded. Reduce polling and retry after reset.',
+        code: 'FIRESTORE_QUOTA_EXCEEDED',
+        retryAfterSeconds: 300,
+      });
+      return;
+    }
     res.status(400).json({ error: e.message });
   }
 }

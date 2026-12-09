@@ -274,7 +274,14 @@ export async function updateDriverHeartbeatLocation(
   void maybeNotifyApproaching(driverUid, lat, lng).catch(() => {});
 }
 
+/** Avoid querying ACCEPTED trips on every GPS heartbeat (Spark read amplification). */
+const approachingCheckAt = new Map<string, number>();
+const APPROACHING_CHECK_MS = 45_000;
+
 async function maybeNotifyApproaching(driverUid: string, lat: number, lng: number): Promise<void> {
+  const last = approachingCheckAt.get(driverUid) ?? 0;
+  if (Date.now() - last < APPROACHING_CHECK_MS) return;
+  approachingCheckAt.set(driverUid, Date.now());
   const snap = await db
     .collection('trips')
     .where('driverUid', '==', driverUid)
