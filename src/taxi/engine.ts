@@ -179,8 +179,17 @@ function quantumLayout(capacity: number): SeatCell[] {
   }));
 }
 
-export async function getCommercial(db: TaxiDb) {
-  const config = await configOf(db);
+export async function getCommercial(_db: TaxiDb) {
+  // Founder-approved list prices are code constants. Avoid a Firestore read on every
+  // commercial probe — Spark free-tier quota is exhausted by avoidable config gets.
+  const config = {
+    ...DEFAULT_CONFIG,
+    independentMonthlyCents: APPROVED_INDEPENDENT_MONTHLY_CENTS,
+    fleetVehicleMonthlyCents: APPROVED_FLEET_VEHICLE_MONTHLY_CENTS,
+    founderApprovedCommercialTerms: true,
+    currency: 'ZAR',
+    configId: 'default',
+  };
   const fleetUnit = config.fleetVehicleMonthlyCents;
   return {
     ...config,
@@ -201,9 +210,9 @@ export async function getCommercial(db: TaxiDb) {
     paymentNote:
       'Founder-approved monthly membership: independent R380; fleet R210 per registered billable vehicle. Amount due is calculated by the server. Live in-app collection stays disabled until merchant approval and LIVE_CHARGING_ENABLED. Until then membership clears only via verified ops/sandbox payment records.',
     architecture: {
-      independent: 'PAYSTACK_FIXED_PLAN_DECIDED_NOT_WIRED',
-      fleet: 'SERVER_INVOICE_THEN_CHARGE_DECIDED_NOT_WIRED',
-      interim: ['OPS_RECORD_PAYMENT', 'PILOT_SANDBOX_CHECKOUT'],
+      independent: 'PAYSTACK_FIXED_PLAN_TEST_WIRED',
+      fleet: 'SERVER_INVOICE_THEN_CHARGE_TEST_WIRED',
+      interim: ['OPS_RECORD_PAYMENT', 'PAYSTACK_TEST_CHECKOUT'],
       detailPath: 'GET /taxi/membership/architecture',
     },
   };

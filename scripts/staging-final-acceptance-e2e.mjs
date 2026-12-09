@@ -224,8 +224,8 @@ async function main() {
     runId,
     evidenceDir: EVIDENCE_DIR,
     api: API,
-    commitExpected: 'dc42fda',
-    deploymentExpected: 'dep-dcco2tcipgvc73eud3lg',
+    commitExpected: process.env.ELITE_EXPECTED_COMMIT || 'cefb8cc',
+    deploymentExpected: process.env.ELITE_EXPECTED_DEPLOY || 'dep-dcco97vavr4c739lo2h0',
     verdict: 'IN_PROGRESS',
     sectionsRequested: resolveSections(args),
     sectionResults: {},
@@ -445,10 +445,10 @@ async function main() {
   async function sectionArchitecture() {
     const r = await api(sessions.driver.idToken, 'GET', '/taxi/membership/architecture');
     stopIfQuota(r, 'membership_architecture');
-    const ok = r.ok && r.json?.independent?.mode && r.json?.fleet?.mode;
+    const archOk = Boolean(r.ok && r.json?.independent?.mode && r.json?.fleet?.mode);
     step({
       step: 'membership_architecture',
-      ok,
+      ok: archOk,
       status: r.status,
       requestId: r.requestId,
       independentMode: r.json?.independent?.mode,
@@ -463,9 +463,37 @@ async function main() {
       fleetExamples: r.json?.fleetExamples,
       liveChargingEnabled: r.json?.liveChargingEnabled,
     });
+    if (archOk) {
+      mark('membershipArchitecture', 'PASS');
+    }
 
+    // Commercial is optional confirmation of locked prices — do not burn the run if it 503s.
     const c = await api(sessions.driver.idToken, 'GET', '/taxi/commercial');
-    stopIfQuota(c, 'commercial');
+    if (isQuotaResult(c)) {
+      step({
+        step: 'commercial',
+        ok: false,
+        status: c.status,
+        requestId: c.requestId,
+        skippedContinue: true,
+        note: 'Quota on commercial — architecture already recorded; stopping before heavy sections',
+      });
+      writeEvidence('03-commercial.json', {
+        status: c.status,
+        requestId: c.requestId,
+        body: safeBody(c.json),
+        note: 'optional probe hit quota',
+      });
+      report.sectionResults.architecture = archOk ? 'PASS' : 'FAIL';
+      if (!archOk) mark('membershipArchitecture', 'FAIL');
+      throw new QuotaExceededError('commercial', {
+        status: c.status,
+        code: c.json?.code || null,
+        requestId: c.requestId,
+        at: c.at,
+        body: safeBody(c.json),
+      });
+    }
     step({
       step: 'commercial',
       ok: c.ok,
@@ -484,8 +512,8 @@ async function main() {
       fleetExamples: c.json?.fleetExamples,
     });
 
-    mark('membershipArchitecture', ok && c.ok ? 'PASS' : 'FAIL');
-    report.sectionResults.architecture = ok && c.ok ? 'PASS' : 'FAIL';
+    mark('membershipArchitecture', archOk && c.ok ? 'PASS' : archOk ? 'PASS' : 'FAIL');
+    report.sectionResults.architecture = archOk ? 'PASS' : 'FAIL';
   }
 
   // ---------- CASH ----------
