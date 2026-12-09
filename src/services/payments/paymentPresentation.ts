@@ -58,9 +58,17 @@ export function paymentConfirmationOf(trip: Record<string, any>): PaymentConfirm
   }
 
   if (rail === 'CASH') {
-    return completed
-      ? { state: 'CASH_COLLECTED', sandbox: false, label: 'Cash collected by the driver' }
-      : { state: 'CASH_DUE', sandbox: false, label: 'Pay the driver in cash at drop-off' };
+    // COMPLETED alone is not cash collection — driver must confirm CASH_COLLECTED.
+    if (status === 'CASH_COLLECTED' || trip.cashCollectedAt != null) {
+      return { state: 'CASH_COLLECTED', sandbox: false, label: 'Cash collected by the driver' };
+    }
+    return {
+      state: 'CASH_DUE',
+      sandbox: false,
+      label: completed
+        ? 'Trip completed — cash collection not yet confirmed by the driver'
+        : 'Pay the driver in cash at drop-off',
+    };
   }
 
   if (rail === 'ELITE_PAY') {

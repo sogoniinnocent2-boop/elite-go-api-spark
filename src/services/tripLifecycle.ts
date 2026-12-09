@@ -2478,6 +2478,88 @@ export async function submitTripTip(
   };
 }
 
+/**
+ * Driver confirms the passenger paid the trip fare in cash.
+ * COMPLETED does not imply collection — this write is the authoritative CASH_COLLECTED mark.
+ * Idempotent: replaying after CASH_COLLECTED returns the same confirmation without double ledger.
+ */
+export async function confirmCashCollection(tripId: string, driverUid: string) {
+  const tripRef = db.collection('trips').doc(tripId);
+  const snap = await tripRef.get();
+  if (!snap.exists) throw new Error('NOT_FOUND: Trip not found.');
+  const data = snap.data()!;
+  if (data.driverUid !== driverUid) {
+    throw new Error('PERMISSION_DENIED: Only the assigned driver can confirm cash collection.');
+  }
+  if (data.status !== 'COMPLETED') {
+    throw new Error('FAILED_PRECONDITION: Trip must be COMPLETED before confirming cash collection.');
+  }
+  const method = String(data.paymentMethod || 'CASH').toUpperCase();
+  if (method !== 'CASH') {
+    throw new Error('FAILED_PRECONDITION: Cash collection confirmation applies only to CASH trips.');
+  }
+  const already =
+    String(data.paymentStatus || '').toUpperCase() === 'CASH_COLLECTED' || data.cashCollectedAt != null;
+  if (already) {
+    return {
+      success: true,
+      tripId,
+      paymentStatus: 'CASH_COLLECTED',
+      cashCollectedAt: data.cashCollectedAt ?? null,
+      replayed: true,
+      paid: false,
+      collectedLive: false,
+      note: 'Cash collection was already confirmed. No duplicate mark was written.',
+    };
+  }
+
+  const now = Date.now();
+  const prevReceipt = (data.receipt as Record<string, unknown>) || {};
+  await tripRef.set(
+    {
+      paymentStatus: 'CASH_COLLECTED',
+      cashCollectedAt: now,
+      cashCollectedByUid: driverUid,
+      updatedAt: now,
+      receipt: {
+        ...prevReceipt,
+        paymentStatus: 'CASH_COLLECTED',
+        cashCollectedAt: now,
+      },
+    },
+    { merge: true }
+  );
+
+  try {
+    await db.collection('admin_audit_logs').add({
+      action: 'TRIP_CASH_COLLECTION_CONFIRMED',
+      tripId,
+      driverUid,
+      passengerUid: data.passengerUid ?? null,
+      amountCents:
+        typeof data.finalFareCents === 'number'
+          ? data.finalFareCents
+          : typeof data.fareEstimateCents === 'number'
+            ? data.fareEstimateCents
+            : null,
+      createdAt: now,
+    });
+  } catch {
+    /* audit best-effort */
+  }
+
+  return {
+    success: true,
+    tripId,
+    paymentStatus: 'CASH_COLLECTED',
+    cashCollectedAt: now,
+    replayed: false,
+    paid: false,
+    collectedLive: false,
+    note: 'Driver confirmed cash collection. This is not a card capture and not live electronic settlement.',
+  };
+}
+
 /** Driver confirms a cash tip was collected — then writes idempotent TIP_CREDIT (CASH). */
 export async function confirmCashTip(tripId: string, driverUid: string) {
   const tripRef = db.collection('trips').doc(tripId);
@@ -3706,9 +3788,11 @@ export async function getTripReceipt(tripId: string, requesterUid: string) {
     'PARTIALLY_REFUNDED',
     'SANDBOX_PARTIALLY_REFUNDED',
   ]);
-  const isCashSettled = paymentMethod === 'CASH' && data.status === 'COMPLETED';
+  const isCashSettled =
+    paymentMethod === 'CASH' &&
+    (paymentStatus === 'CASH_COLLECTED' || data.cashCollectedAt != null);
   const providerConfirmedPaid = paidStatuses.has(paymentStatus);
-  /** Paid receipt only when cash completed or provider/test status confirms — never browser return alone. */
+  /** Paid receipt only when cash collection is confirmed or provider/test status confirms — never COMPLETED alone. */
   const isPaidReceipt = isCashSettled || providerConfirmedPaid;
   const receiptKind = !isPaidReceipt
     ? 'UNPAID'

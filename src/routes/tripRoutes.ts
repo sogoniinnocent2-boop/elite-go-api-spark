@@ -16,6 +16,7 @@ import {
   getTripWaiting,
   tipTrip,
   confirmTip,
+  confirmCash,
   changePickup,
   editTrip,
   resolveTripEdit,
@@ -166,6 +167,14 @@ router.post(
   publishDriverLocation
 );
 router.post('/:tripId/complete', authenticate, requireDriver(), sensitiveOperationLimiter, completeTrip);
+/** Driver confirms passenger paid cash fare — distinct from COMPLETED. */
+router.post(
+  '/:tripId/cash/confirm',
+  authenticate,
+  requireDriver(),
+  sensitiveOperationLimiter,
+  confirmCash
+);
 router.post('/:tripId/cancel', authenticate, sensitiveOperationLimiter, validateBody(cancelTripSchema), cancelTrip);
 router.post('/:tripId/share/consent-solo', authenticate, requirePassenger(), sensitiveOperationLimiter, consentSolo);
 router.post('/:tripId/backup', authenticate, requireDriver(), sensitiveOperationLimiter, setBackup);

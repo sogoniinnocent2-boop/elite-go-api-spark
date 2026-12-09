@@ -14,6 +14,7 @@ import {
   proposeTripFare,
   increaseTripFare,
   confirmCashTip,
+  confirmCashCollection,
   consentShareSolo,
   markPassengerReady,
   createTripRequest,
@@ -438,6 +439,16 @@ export async function confirmTip(req: AuthenticatedRequest, res: Response): Prom
   try {
     const tripId = String(req.params.tripId || '').trim();
     const result = await confirmCashTip(tripId, req.uid!);
+    res.status(200).json(result);
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+export async function confirmCash(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const tripId = String(req.params.tripId || '').trim();
+    const result = await confirmCashCollection(tripId, req.uid!);
     res.status(200).json(result);
   } catch (error: any) {
     mapApiError(error, res);
