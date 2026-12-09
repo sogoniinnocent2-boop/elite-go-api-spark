@@ -26,6 +26,9 @@ import {
   confirmAdminTripRefund,
   listAdminTripRefunds,
   listStuckTrips,
+  listAdminPaymentDisputes,
+  createAdminPaymentDispute,
+  patchAdminPaymentDispute,
 } from '../controllers/financialController';
 import { getPaymentProviderReadiness } from '../controllers/paymentWebhookController';
 import * as paymentCentre from '../controllers/paymentCentreController';
@@ -60,6 +63,9 @@ router.get('/admin/stuck-trips', authenticate, financeAdmin, listStuckTrips);
 router.get('/admin/refunds', authenticate, financeAdmin, listAdminTripRefunds);
 router.post('/admin/refunds', authenticate, financeAdmin, requestAdminTripRefund);
 router.post('/admin/refunds/:id/confirm', authenticate, financeAdmin, confirmAdminTripRefund);
+router.get('/admin/payment-disputes', authenticate, financeAdmin, listAdminPaymentDisputes);
+router.post('/admin/payment-disputes', authenticate, financeAdmin, createAdminPaymentDispute);
+router.patch('/admin/payment-disputes/:id', authenticate, financeAdmin, patchAdminPaymentDispute);
 
 // M22.11 Payment Centre — read-only ledgers plus the audited Elite Pay wallet adjustment.
 router.get('/admin/payment-centre/summary', authenticate, financeAdmin, paymentCentre.getSummary);

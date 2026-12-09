@@ -13,6 +13,10 @@ import {
 } from '../config/projectIds';
 import { identityVerificationMode } from '../services/livenessProvider';
 import { liveSendAuthorized } from '../taxi/deliveryProviders';
+import {
+  firestoreQuotaPauseRemainingMs,
+  isFirestoreQuotaPaused,
+} from './firestoreQuotaGuard';
 
 /** Public /health body. No secrets. Does not claim FCM, SMS, email, or payment delivery. */
 export function buildHealthPayload(now = new Date()) {
@@ -58,6 +62,12 @@ export function buildHealthPayload(now = new Date()) {
     payments: 'SANDBOX_ONLY' as const,
     liveChargingEnabled: LIVE_CHARGING_ENABLED,
     paymentProviders: paymentProviderReadiness(),
+    firestoreQuota: {
+      paused: isFirestoreQuotaPaused(now.getTime()),
+      pauseRemainingSeconds: Math.ceil(firestoreQuotaPauseRemainingMs(now.getTime()) / 1000),
+      resetHint: 'Spark free-tier daily quotas typically reset around midnight America/Los_Angeles',
+      note: 'When paused, authenticated finance routes may return 503 FIRESTORE_QUOTA_EXCEEDED with paid=false. Never treat as payment success.',
+    },
     notifications: {
       sms: providers.sms,
       push: providers.push,

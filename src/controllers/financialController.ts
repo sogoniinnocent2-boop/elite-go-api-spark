@@ -624,3 +624,77 @@ export async function listAdminTripRefunds(req: Request, res: Response): Promise
   }
 }
 
+/** Payment money disputes — open/list/patch. Never invents refund or paid=true. */
+export async function listAdminPaymentDisputes(req: Request, res: Response): Promise<void> {
+  const adminUid = (req as any).uid || (req as any).user?.uid;
+  if (!adminUid || !(await assertAdmin(adminUid))) {
+    res.status(403).json({ error: 'Forbidden.' });
+    return;
+  }
+  try {
+    const { listPaymentDisputesForAdmin } = await import('../services/paymentDisputeService');
+    const disputes = await listPaymentDisputesForAdmin(80);
+    res.json({
+      disputes,
+      paid: false,
+      note: 'Disputes are evidence/audit only. Money movement requires trip refunds with provider confirmation.',
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+export async function createAdminPaymentDispute(req: Request, res: Response): Promise<void> {
+  const adminUid = (req as any).uid || (req as any).user?.uid;
+  if (!adminUid || !(await assertAdmin(adminUid))) {
+    res.status(403).json({ error: 'Forbidden.' });
+    return;
+  }
+  try {
+    const passengerUid = String(req.body?.passengerUid || '').trim();
+    if (!passengerUid) {
+      res.status(400).json({ error: 'passengerUid required', paid: false });
+      return;
+    }
+    const { createPaymentDispute } = await import('../services/paymentDisputeService');
+    const { dispute, created } = await createPaymentDispute({
+      tripId: req.body?.tripId || null,
+      passengerUid,
+      driverUid: req.body?.driverUid || null,
+      paystackReference: req.body?.paystackReference || null,
+      amountCentsDisputed: Number(req.body?.amountCentsDisputed),
+      reason: String(req.body?.reason || ''),
+      evidenceNotes: req.body?.evidenceNotes,
+      createdByUid: adminUid,
+      createdByRole: 'FOUNDER',
+      idempotencyKey: String(req.body?.idempotencyKey || '').trim(),
+    });
+    res.status(created ? 201 : 200).json({ dispute, created, paid: false, collectedLive: false });
+  } catch (err: any) {
+    const status = typeof err?.status === 'number' ? err.status : 400;
+    res.status(status).json({ error: String(err.message || err), paid: false });
+  }
+}
+
+export async function patchAdminPaymentDispute(req: Request, res: Response): Promise<void> {
+  const adminUid = (req as any).uid || (req as any).user?.uid;
+  if (!adminUid || !(await assertAdmin(adminUid))) {
+    res.status(403).json({ error: 'Forbidden.' });
+    return;
+  }
+  try {
+    const { patchPaymentDispute } = await import('../services/paymentDisputeService');
+    const dispute = await patchPaymentDispute({
+      disputeId: String(req.params.id),
+      adminUid,
+      status: String(req.body?.status || '').toUpperCase() as any,
+      resolutionNotes: req.body?.resolutionNotes,
+      linkedRefundId: req.body?.linkedRefundId ?? undefined,
+    });
+    res.json({ dispute, paid: false, collectedLive: false });
+  } catch (err: any) {
+    const status = typeof err?.status === 'number' ? err.status : 400;
+    res.status(status).json({ error: String(err.message || err), paid: false });
+  }
+}
+

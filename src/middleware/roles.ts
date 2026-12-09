@@ -2,6 +2,11 @@ import { Response, NextFunction } from 'express';
 import { AuthenticatedRequest } from './auth';
 import { db } from '../config/firebase';
 import { getCachedRole, pruneRoleCache, setCachedRole } from './roleCache';
+import {
+  firestoreQuotaPauseRemainingMs,
+  isFirestoreQuotaPaused,
+  noteFirestoreQuotaExhausted,
+} from '../platform/firestoreQuotaGuard';
 
 function isQuotaExhausted(error: unknown): boolean {
   const msg = String((error as any)?.message || error || '');
@@ -14,11 +19,16 @@ function isQuotaExhausted(error: unknown): boolean {
 }
 
 function sendQuotaError(res: Response, context: string): void {
-  res.setHeader('Retry-After', '300');
+  const remainingMs = firestoreQuotaPauseRemainingMs();
+  const retryAfterSeconds = Math.max(60, Math.ceil((remainingMs || 5 * 60_000) / 1000));
+  res.setHeader('Retry-After', String(retryAfterSeconds));
   res.status(503).json({
-    error: `${context}: Firestore quota exceeded. Retry after the daily free-tier reset or reduce polling.`,
+    error: `${context}: Firestore quota exceeded. Retry after the daily free-tier reset (approx. Pacific midnight) or reduce polling. This is not a payment success.`,
     code: 'FIRESTORE_QUOTA_EXCEEDED',
-    retryAfterSeconds: 300,
+    retryAfterSeconds,
+    paid: false,
+    collectedLive: false,
+    note: 'Do not invent wallet credit or trip paid state while Firestore Spark quota is exhausted.',
   });
 }
 
@@ -99,6 +109,11 @@ export async function assertActivePassenger(
 export function requireDriver() {
   return async (req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> => {
     try {
+      // Avoid further Firestore burns while Spark free-tier circuit is open.
+      if (isFirestoreQuotaPaused()) {
+        sendQuotaError(res, 'Driver authorization');
+        return;
+      }
       const driverUid = req.uid || req.user?.uid;
       if (!driverUid) {
         res.status(401).json({ error: 'Authentication required.' });
@@ -111,6 +126,7 @@ export function requireDriver() {
       next();
     } catch (error: any) {
       if (isQuotaExhausted(error)) {
+        noteFirestoreQuotaExhausted(error);
         sendQuotaError(res, 'Driver authorization');
         return;
       }
@@ -123,6 +139,11 @@ export function requireDriver() {
 export function requirePassenger() {
   return async (req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> => {
     try {
+      // Short-circuit while paused — top-up/verify must not look like payment success.
+      if (isFirestoreQuotaPaused()) {
+        sendQuotaError(res, 'Passenger authorization');
+        return;
+      }
       const uid = req.uid || req.user?.uid;
       if (!uid) {
         res.status(401).json({ error: 'Authentication required.' });
@@ -132,6 +153,7 @@ export function requirePassenger() {
       next();
     } catch (error: any) {
       if (isQuotaExhausted(error)) {
+        noteFirestoreQuotaExhausted(error);
         sendQuotaError(res, 'Passenger authorization');
         return;
       }
