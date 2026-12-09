@@ -46,6 +46,12 @@ router.get('/commercial', authenticate, asyncRoute(async (_req, res) => {
   res.json(await taxi.getCommercial(db));
 }));
 
+/** Public architecture decision for membership billing — not a live payment endpoint. */
+router.get('/membership/architecture', authenticate, asyncRoute(async (_req, res) => {
+  const { getMembershipArchitecturePublic } = await import('../taxi/membershipBillingArchitecture');
+  res.json(getMembershipArchitecturePublic());
+}));
+
 router.get('/routes', authenticate, asyncRoute(async (_req, res) => {
   res.json({ routes: await taxi.listRoutes(db) });
 }));

@@ -200,6 +200,12 @@ export async function getCommercial(db: TaxiDb) {
     founderApprovedCommercialTerms: true,
     paymentNote:
       'Founder-approved monthly membership: independent R380; fleet R210 per registered billable vehicle. Amount due is calculated by the server. Live in-app collection stays disabled until merchant approval and LIVE_CHARGING_ENABLED. Until then membership clears only via verified ops/sandbox payment records.',
+    architecture: {
+      independent: 'PAYSTACK_FIXED_PLAN_DECIDED_NOT_WIRED',
+      fleet: 'SERVER_INVOICE_THEN_CHARGE_DECIDED_NOT_WIRED',
+      interim: ['OPS_RECORD_PAYMENT', 'PILOT_SANDBOX_CHECKOUT'],
+      detailPath: 'GET /taxi/membership/architecture',
+    },
   };
 }
 
