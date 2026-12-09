@@ -22,6 +22,10 @@ import {
   retryPendingFinancialEvents,
 } from '../services/financialReconciliationService';
 import { confirmElectronicSettlement } from '../services/settlementService';
+import {
+  getDriverPayoutDestinationPublic,
+  upsertDriverBankDestination,
+} from '../services/driverPayoutDestinationService';
 import { db } from '../config/firebase';
 import { assertActiveAdmin } from '../middleware/roles';
 
@@ -68,6 +72,60 @@ export async function getTransactionHistory(req: Request, res: Response): Promis
 }
 
 // ── POST /api/v1/financial/withdraw ───────────────────────────────────────────
+/** GET /api/v1/financial/payout-destination — masked bank details only; never PAN/CVV. */
+export async function getPayoutDestination(req: Request, res: Response): Promise<void> {
+  const driverUid = (req as any).user?.uid;
+  if (!driverUid) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+  try {
+    res.status(200).json(await getDriverPayoutDestinationPublic(driverUid));
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Failed to load payout destination.' });
+  }
+}
+
+/**
+ * PUT /api/v1/financial/payout-destination/bank
+ * Registers ZAR bank (basa) destination. Does not create Paystack recipient or transfer until Transfers approved.
+ */
+export async function putBankPayoutDestination(req: Request, res: Response): Promise<void> {
+  const driverUid = (req as any).user?.uid;
+  if (!driverUid) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+  try {
+    const body = req.body || {};
+    // Reject any attempt to submit card secrets through this endpoint.
+    if (body.cvv || body.pin || body.cardNumber || body.pan) {
+      res.status(400).json({
+        error: 'Card PAN/CVV/PIN are not accepted. Register a bank account for payouts.',
+        code: 'CARD_SECRETS_REJECTED',
+      });
+      return;
+    }
+    const result = await upsertDriverBankDestination({
+      driverUid,
+      accountHolderName: String(body.accountHolderName || ''),
+      bankName: String(body.bankName || ''),
+      bankCode: String(body.bankCode || ''),
+      accountNumber: String(body.accountNumber || ''),
+      accountType: body.accountType === 'business' ? 'business' : 'personal',
+      branchCode: body.branchCode ? String(body.branchCode) : null,
+    });
+    res.status(200).json({
+      ...result,
+      note:
+        'Bank destination saved (masked). Paystack Transfer recipient is NOT created until Transfers are approved and LIVE gate policy allows. No money moved.',
+    });
+  } catch (err: any) {
+    const status = typeof err?.status === 'number' ? err.status : 400;
+    res.status(status).json({ error: err?.message || 'Invalid bank details.', code: err?.code });
+  }
+}
+
 export async function withdrawFunds(req: Request, res: Response): Promise<void> {
   const driverUid = (req as any).user?.uid;
   if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
