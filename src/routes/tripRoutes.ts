@@ -5,6 +5,8 @@ import {
   getPassengerTripShares,
   resolveTripShare,
   verifyPickupPin,
+  verifyPickupQr,
+  issuePickupQrCredential,
   createTrip,
   acceptTrip,
   declineTrip,
@@ -44,6 +46,7 @@ import {
 import {
   generateTripShareSchema,
   verifyPinSchema,
+  verifyQrSchema,
   createTripSchema,
   cancelTripSchema,
   tipTripSchema,
@@ -187,5 +190,8 @@ router.get('/share', authenticate, getPassengerTripShares);
 router.get('/share/resolve/:token', publicResolverLimiter, resolveTripShare);
 router.get('/share/resolve', publicResolverLimiter, resolveTripShare);
 router.post('/verify-pin', authenticate, sensitiveOperationLimiter, validateBody(verifyPinSchema), verifyPickupPin);
+// QR pickup verification: second method, same boarding result as the PIN.
+router.post('/verify-qr', authenticate, sensitiveOperationLimiter, validateBody(verifyQrSchema), verifyPickupQr);
+router.post('/:tripId/pickup-qr', authenticate, requirePassenger(), sensitiveOperationLimiter, issuePickupQrCredential);
 
 export default router;

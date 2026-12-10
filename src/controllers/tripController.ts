@@ -36,6 +36,7 @@ import {
   passengerScheduleCentre,
 } from '../services/scheduleCentreService';
 import { listJourneyGuardAlerts, runJourneyGuardScan } from '../services/journeyGuardService';
+import { issuePickupQr, verifyPickupQrTrusted } from '../services/pickupQr';
 
 function hashToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken).digest('hex');
@@ -376,6 +377,27 @@ export async function verifyPickupPin(req: AuthenticatedRequest, res: Response):
 
   try {
     const result = await verifyPickupPinTrusted(String(tripId), driverUid, String(pin));
+    res.status(200).json(result);
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+/** Passenger: obtain a fresh short-lived pickup QR credential for their active booking. */
+export async function issuePickupQrCredential(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const result = await issuePickupQr(String(req.params.tripId || ''), req.uid!);
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json(result);
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+/** Driver: verify a scanned passenger QR. Same boarding result as the 4-digit PIN. */
+export async function verifyPickupQr(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const result = await verifyPickupQrTrusted(String(req.body.tripId), req.uid!, req.body.token);
     res.status(200).json(result);
   } catch (error: any) {
     mapApiError(error, res);

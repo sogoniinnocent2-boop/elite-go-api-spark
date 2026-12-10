@@ -1403,7 +1403,7 @@ export async function markDriverArrived(
 }
 
 function arrivalVerificationRecord(
-  method: 'GPS' | 'PASSENGER_CONFIRMATION' | 'PIN',
+  method: 'GPS' | 'PASSENGER_CONFIRMATION' | 'PIN' | 'QR',
   evaluation: ArrivalEvaluation | null,
   now: number
 ) {
@@ -1475,6 +1475,72 @@ export async function confirmDriverArrivalByPassenger(tripId: string, passengerU
   });
 }
 
+export type PickupVerificationMethod = 'PIN' | 'QR';
+
+/**
+ * The ONE server-authoritative "pickup verified" commit. Both the 4-digit PIN and the QR
+ * credential finish here, so either method produces the identical boarding result
+ * (ACCEPTED/ARRIVED -> IN_PROGRESS). It never touches payment or cash state: boarding is not payment.
+ *
+ * Caller must already have authenticated the credential and checked driver + status inside `transaction`.
+ * `pinVerifiedAt` keeps its historical meaning ("pickup proof time") because waiting-time billing reads it.
+ * `arrivalState` stays 'PIN_VERIFIED' for QR too so existing Android/Web clients keep working;
+ * `pickupVerificationMethod` records which credential was actually used.
+ */
+export function commitPickupVerified(
+  transaction: FirebaseFirestore.Transaction,
+  tripId: string,
+  tripRef: FirebaseFirestore.DocumentReference,
+  data: FirebaseFirestore.DocumentData,
+  method: PickupVerificationMethod,
+  now: number
+) {
+  const waitingPause = waitingFieldsOnPause(data, now) ?? {};
+  // Starting straight from ACCEPTED: the pickup proof is the arrival proof; no waiting was ever billable.
+  const proofEstablishesArrival =
+    data.status === 'ACCEPTED'
+      ? {
+          arrivalState: 'PIN_VERIFIED',
+          arrivalVerification: arrivalVerificationRecord(method, null, now),
+        }
+      : {};
+  transaction.update(tripRef, {
+    status: 'IN_PROGRESS',
+    pinVerifiedAt: now,
+    pickupVerifiedAt: now,
+    pickupVerificationMethod: method,
+    startedAt: now,
+    updatedAt: now,
+    pinAttempts: 0,
+    qrAttempts: 0,
+    ...LEGACY_PIN_FIELDS_SCRUB,
+    ...waitingPause,
+    ...proofEstablishesArrival,
+  });
+  if (data.arrivalState === 'ARRIVED_GPS_UNVERIFIED') {
+    transaction.set(
+      db.collection('tripArrivalReviews').doc(tripId),
+      { status: 'RESOLVED_PIN_VERIFIED', resolvedAt: now, updatedAt: now },
+      { merge: true }
+    );
+  }
+
+  const waitingSnap = waitingSnapshotFromTrip(
+    { ...data, ...waitingPause, status: 'IN_PROGRESS', startedAt: now, pinVerifiedAt: now },
+    now
+  );
+
+  return {
+    success: true,
+    status: 'IN_PROGRESS',
+    tripId,
+    passengerUid: data.passengerUid,
+    verificationMethod: method,
+    waitingBillableMs: waitingSnap.waitingBillableMs,
+    waitingChargesCents: waitingSnap.waitingChargesCents,
+  };
+}
+
 export async function verifyPickupPinTrusted(tripId: string, driverUid: string, pin: string) {
   const trimmedPin = pin.trim();
   if (!/^\d{4}$/.test(trimmedPin)) {
@@ -1515,47 +1581,7 @@ export async function verifyPickupPinTrusted(tripId: string, driverUid: string, 
       return { wrongPin: true as const, attemptsRemaining: Math.max(0, MAX_PIN_ATTEMPTS - attempts - 1) };
     }
 
-    const now = Date.now();
-    const waitingPause = waitingFieldsOnPause(data, now) ?? {};
-    // Starting straight from ACCEPTED: the PIN is the pickup proof; no waiting was ever billable.
-    const pinEstablishesArrival =
-      data.status === 'ACCEPTED'
-        ? {
-            arrivalState: 'PIN_VERIFIED',
-            arrivalVerification: arrivalVerificationRecord('PIN', null, now),
-          }
-        : {};
-    transaction.update(tripRef, {
-      status: 'IN_PROGRESS',
-      pinVerifiedAt: now,
-      startedAt: now,
-      updatedAt: now,
-      pinAttempts: 0,
-      ...LEGACY_PIN_FIELDS_SCRUB,
-      ...waitingPause,
-      ...pinEstablishesArrival,
-    });
-    if (data.arrivalState === 'ARRIVED_GPS_UNVERIFIED') {
-      transaction.set(
-        db.collection('tripArrivalReviews').doc(tripId),
-        { status: 'RESOLVED_PIN_VERIFIED', resolvedAt: now, updatedAt: now },
-        { merge: true }
-      );
-    }
-
-    const waitingSnap = waitingSnapshotFromTrip(
-      { ...data, ...waitingPause, status: 'IN_PROGRESS', startedAt: now, pinVerifiedAt: now },
-      now
-    );
-
-    return {
-      success: true,
-      status: 'IN_PROGRESS',
-      tripId,
-      passengerUid: data.passengerUid,
-      waitingBillableMs: waitingSnap.waitingBillableMs,
-      waitingChargesCents: waitingSnap.waitingChargesCents,
-    };
+    return commitPickupVerified(transaction, tripId, tripRef, data, 'PIN', Date.now());
   }).then((result) => {
     if ('wrongPin' in result) {
       throw new Error(

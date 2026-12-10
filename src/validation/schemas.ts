@@ -21,6 +21,12 @@ export const verifyPinSchema = z.object({
   pin: z.string().regex(/^\d{4}$/, "4-digit pickup PIN is required")
 });
 
+export const verifyQrSchema = z.object({
+  tripId: z.string().min(1, "Valid tripId is required"),
+  // Raw 256-bit base64url token, or the scanned payload "EGPQ1.<token>".
+  token: z.string().min(43, "Scanned QR is required").max(60)
+});
+
 const locationSchema = z.object({
   address: z.string().min(1).max(300),
   latitude: z.number().min(-90).max(90),
