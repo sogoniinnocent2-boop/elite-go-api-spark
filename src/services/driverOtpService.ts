@@ -354,7 +354,12 @@ export async function startDriverOtpChallenge(params: {
     ipHash: params.ipHash || null,
   });
 
-  let delivery: { deliveryStatus: string; deliveryProvider: string };
+  let delivery: {
+    deliveryStatus: string;
+    deliveryProvider: string;
+    providerConfirmation?: string | null;
+    deliveryEvidence?: string | null;
+  };
   if (channel === 'EMAIL') {
     delivery = await deliverEmailOtp(destination, code, params.uid, challengeId);
   } else {
