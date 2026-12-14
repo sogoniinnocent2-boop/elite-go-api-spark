@@ -18,7 +18,7 @@ import crypto from 'crypto';
 import { FieldValue } from 'firebase-admin/firestore';
 import { db } from '../config/firebase';
 import { sendEmailWithRetry, maskEmail, isValidEmailAddress } from './emailService';
-import { resolveSmsProvider } from '../taxi/deliveryProviders';
+import { liveSendAuthorized, resolveSmsProvider } from '../taxi/deliveryProviders';
 import { logAdminAction } from '../audit/auditLogger';
 import { assertStagingOtpDestinationAllowed } from './otpStagingDestinations';
 
@@ -73,6 +73,64 @@ function httpError(status: number, message: string, code: string) {
   return Object.assign(new Error(message), { status, code });
 }
 
+
+/**
+ * OTP must not pretend a code was delivered when the provider only dry-ran or queued to console.
+ * Live Twilio returns QUEUED with providerConfirmation (SID). Dev-console/dry-run QUEUED is not delivery.
+ */
+function assertOtpDeliveryUsable(params: {
+  channel: OtpChannel;
+  deliveryStatus: string;
+  deliveryProvider: string;
+  providerConfirmation?: string | null;
+  deliveryEvidence?: string | null;
+}): void {
+  const status = String(params.deliveryStatus || '').toUpperCase();
+  const provider = String(params.deliveryProvider || '').toLowerCase();
+  const evidence = String(params.deliveryEvidence || '').toUpperCase();
+  const confirmation = String(params.providerConfirmation || '').trim();
+  const live = liveSendAuthorized('OTP');
+
+  if (status === 'ACCEPTED' || status === 'SENT' || status === 'DELIVERED') {
+    return;
+  }
+
+  if (status === 'UNAVAILABLE' || status === 'FAILED' || status === 'BOUNCED') {
+    throw httpError(
+      503,
+      params.channel === 'EMAIL'
+        ? 'Email OTP cannot be delivered on this environment. Configure a live email provider and authorize OTP_LIVE_SEND.'
+        : 'SMS OTP cannot be delivered on this environment. Configure Twilio and authorize OTP_LIVE_SEND.',
+      'OTP_DELIVERY_UNAVAILABLE'
+    );
+  }
+
+  const nonLiveProvider =
+    provider.includes('dry-run') ||
+    provider.includes('dev-console') ||
+    provider.includes('unavailable') ||
+    provider.includes('unconfigured') ||
+    evidence.includes('DEV_CONSOLE_QUEUE_ONLY') ||
+    evidence.includes('DRY_RUN_NO_NETWORK') ||
+    evidence.includes('SMTP_ENV_MISSING') ||
+    evidence.includes('TWILIO_ENV_MISSING') ||
+    evidence.includes('EMAIL_PROVIDER_UNCONFIGURED');
+
+  // Live Twilio uses QUEUED + SID confirmation. Anything else QUEUED without live auth is not delivery.
+  if (status === 'QUEUED' && confirmation && live && !nonLiveProvider) {
+    return;
+  }
+
+  if (!live || nonLiveProvider || status === 'QUEUED' || status === 'RETRY_PENDING') {
+    throw httpError(
+      503,
+      params.channel === 'EMAIL'
+        ? 'Email OTP was not delivered (provider not live). Do not wait for a mailbox code until EMAIL_PROVIDER + OTP_LIVE_SEND are configured.'
+        : 'SMS OTP was not delivered (provider not live). Do not wait for an SMS until Twilio + OTP_LIVE_SEND are configured.',
+      'OTP_DELIVERY_UNAVAILABLE'
+    );
+  }
+}
 async function writeOtpEvent(event: Record<string, unknown>): Promise<void> {
   const id = crypto.randomBytes(12).toString('hex');
   await db.collection(OTP_EVENTS).doc(id).set({
@@ -144,7 +202,7 @@ async function deliverEmailOtp(email: string, code: string, uid: string, challen
       uidHash: crypto.createHash('sha256').update(uid).digest('hex').slice(0, 16),
     },
   });
-  return { deliveryStatus: log.status, deliveryProvider: log.provider };
+  return { deliveryStatus: log.status, deliveryProvider: log.provider, providerConfirmation: log.providerMessageId || null, deliveryEvidence: log.evidence || null };
 }
 
 export async function getDriverOtpStatus(uid: string): Promise<{
@@ -309,7 +367,8 @@ export async function startDriverOtpChallenge(params: {
     delivery = {
       deliveryStatus: result.status,
       deliveryProvider: result.provider,
-      // providerConfirmation is persisted on the challenge only as masked evidence below.
+      providerConfirmation: result.providerConfirmation ?? null,
+      deliveryEvidence: result.evidence || null,
     };
     await db.collection(OTP_CHALLENGES).doc(challengeId).set(
       {
@@ -339,6 +398,36 @@ export async function startDriverOtpChallenge(params: {
     deliveryProvider: delivery.deliveryProvider,
     deviceId: params.deviceId || null,
   });
+
+  try {
+    assertOtpDeliveryUsable({
+      channel,
+      deliveryStatus: delivery.deliveryStatus,
+      deliveryProvider: delivery.deliveryProvider,
+      providerConfirmation: delivery.providerConfirmation ?? null,
+      deliveryEvidence: delivery.deliveryEvidence ?? null,
+    });
+  } catch (err) {
+    await db.collection(OTP_CHALLENGES).doc(challengeId).set(
+      {
+        status: 'FAILED',
+        failedAt: Date.now(),
+        failureCode: 'OTP_DELIVERY_UNAVAILABLE',
+        codeHash: FieldValue.delete(),
+        salt: FieldValue.delete(),
+      },
+      { merge: true }
+    );
+    await writeOtpEvent({
+      type: 'OTP_DELIVERY_FAILED',
+      uid: params.uid,
+      challengeId,
+      channel,
+      deliveryStatus: delivery.deliveryStatus,
+      deliveryProvider: delivery.deliveryProvider,
+    });
+    throw err;
+  }
 
   const exposeDev =
     process.env.ELITE_ENV === 'EMULATOR_PILOT' && process.env.OTP_DEV_EXPOSE === '1';
