@@ -555,20 +555,34 @@ export async function getDriverStatements(
   type?: StatementType,
   limitN = 24
 ): Promise<DriverStatement[]> {
-  let q = db
-    .collection('driverStatements')
-    .where('driverUid', '==', driverUid)
-    .orderBy('periodStart', 'desc')
-    .limit(limitN);
+  const filterRows = (rows: DriverStatement[]) => {
+    const active = rows.filter((s) => !s.supersededBy);
+    const typed = type ? active.filter((s) => s.type === type) : active;
+    return typed
+      .sort((a, b) => Number(b.periodStart || 0) - Number(a.periodStart || 0))
+      .slice(0, limitN);
+  };
 
-  if (type) {
-    // Firestore doesn't allow combining where() after orderBy on different fields without an index
-    // so we filter client-side for type
+  try {
+    const snap = await db
+      .collection('driverStatements')
+      .where('driverUid', '==', driverUid)
+      .orderBy('periodStart', 'desc')
+      .limit(Math.max(limitN, 50))
+      .get();
+    return filterRows(snap.docs.map((d) => d.data() as DriverStatement));
+  } catch (err: any) {
+    // Composite index (driverUid + periodStart) can be missing/building — keep the driver app usable.
+    const code = String(err?.code || '');
+    const msg = String(err?.message || '');
+    if (code !== '9' && !/FAILED_PRECONDITION|requires an index/i.test(msg)) throw err;
+    console.warn('[statements] composite index missing/building; using in-memory periodStart sort', {
+      driverUid,
+      type,
+    });
+    const snap = await db.collection('driverStatements').where('driverUid', '==', driverUid).limit(200).get();
+    return filterRows(snap.docs.map((d) => d.data() as DriverStatement));
   }
-
-  const snap = await q.get();
-  const stmts = snap.docs.map((d) => d.data() as DriverStatement).filter((s) => !s.supersededBy);
-  return type ? stmts.filter((s) => s.type === type) : stmts;
 }
 
 /**
