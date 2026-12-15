@@ -571,10 +571,22 @@ export async function getTripHistory(req: Request, res: Response) {
     }
     res.json({ trips });
   } catch (e: any) {
-    // Fallback without composite index
+    // Fallback without composite index (driverUid + status + updatedAt).
+    // Must still attach `earnings` — the Android wallet filters on that field.
     try {
-      const snap = await db.collection('trips').where('driverUid', '==', driverUid).limit(limitN).get();
-      let trips = snap.docs.map((d) => {
+      const snap = await db.collection('trips').where('driverUid', '==', driverUid).limit(Math.max(limitN * 3, 80)).get();
+      let docs = snap.docs;
+      if (status === 'COMPLETED' || status === 'CANCELLED') {
+        docs = docs.filter((d) => d.data().status === status);
+      }
+      docs = [...docs]
+        .sort(
+          (a, b) =>
+            Number(b.data().updatedAt || b.data().completedAt || 0) -
+            Number(a.data().updatedAt || a.data().completedAt || 0)
+        )
+        .slice(0, limitN);
+      let trips: Array<Record<string, unknown>> = docs.map((d) => {
         const t = d.data();
         return {
           tripId: d.id,
@@ -583,18 +595,47 @@ export async function getTripHistory(req: Request, res: Response) {
           destinationAddress: t.destination?.address ?? '',
           fareEstimate: t.fareEstimate ?? null,
           finalFareCents: t.finalFareCents ?? null,
+          commissionAmountCents: null,
+          driverNetCents: null,
           paymentMethod: t.paymentMethod ?? null,
           completedAt: t.completedAt ?? null,
+          cancelledAt: t.cancelledAt ?? null,
           createdAt: t.createdAt ?? null,
+          receipt: t.receipt ?? null,
         };
       });
-      if (status) trips = trips.filter((t) => t.status === status);
       const { driverFiguresForTrips } = await import('../services/companyTripFinancials');
-      const figures = await driverFiguresForTrips(driverUid, trips.map((t) => t.tripId));
-      trips = trips.map((t) => ({ ...t, ...(figures.get(t.tripId) || {}) }));
+      const figures = await driverFiguresForTrips(
+        driverUid,
+        trips.map((t) => String(t.tripId))
+      );
+      const { driverEarningsForTrips } = await import('../services/payments/driverEarningsSnapshot');
+      const earnings = await driverEarningsForTrips(
+        driverUid,
+        docs.map((d) => ({ tripId: d.id, trip: d.data() }))
+      );
+      trips = trips.map((t) => {
+        const fig = figures.get(String(t.tripId));
+        const withFigures = fig ? { ...t, ...fig } : t;
+        return { ...withFigures, earnings: earnings.get(String(t.tripId)) ?? null };
+      });
+      if (q) {
+        trips = trips.filter(
+          (t) =>
+            String(t.pickupAddress || '')
+              .toLowerCase()
+              .includes(q) ||
+            String(t.destinationAddress || '')
+              .toLowerCase()
+              .includes(q) ||
+            String(t.tripId || '')
+              .toLowerCase()
+              .includes(q)
+        );
+      }
       res.json({ trips });
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: err.message || e.message });
     }
   }
 }

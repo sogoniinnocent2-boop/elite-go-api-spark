@@ -44,6 +44,15 @@ export async function getBalance(req: Request, res: Response): Promise<void> {
     const isThursday = isThursdayInJohannesburg();
     const nextThursday = nextThursdayMidnightJoziMs();
     const payoutProvider = payoutProviderReadiness();
+    const cashHeldByDriver =
+      wallet.availableBalanceCents === 0 &&
+      wallet.pendingBalanceCents === 0 &&
+      wallet.totalEarnedCents > 0;
+    const cashNote =
+      'Cash trip fares are collected by you — see Total Earned. Available Balance only holds settled electronic payouts.';
+    const providerNote = [payoutProvider.note, cashHeldByDriver ? cashNote : null]
+      .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      .join(' ');
     res.json({
       ...wallet,
       cashOutInfo: {
@@ -51,7 +60,11 @@ export async function getBalance(req: Request, res: Response): Promise<void> {
         earlyFeeCents: isThursday ? 0 : EARLY_CASHOUT_FEE_CENTS,
         nextFreeCashOutMs: isThursday ? null : nextThursday,
       },
-      payoutProvider,
+      payoutProvider: {
+        ...payoutProvider,
+        note: providerNote || payoutProvider.note || null,
+      },
+      cashHeldByDriver,
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
