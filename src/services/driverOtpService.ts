@@ -20,6 +20,7 @@ import { db } from '../config/firebase';
 import { sendEmailWithRetry, maskEmail, isValidEmailAddress } from './emailService';
 import { resolveSmsProvider } from '../taxi/deliveryProviders';
 import { logAdminAction } from '../audit/auditLogger';
+import { renderBrandedEmailHtml } from '../documents/emailLayout';
 import { assertStagingOtpDestinationAllowed } from './otpStagingDestinations';
 
 export const OTP_CHALLENGES = 'auth_otp_challenges';
@@ -132,19 +133,31 @@ async function deliverEmailOtp(email: string, code: string, uid: string, challen
       `It expires in 10 minutes. Do not share this code.\n\n` +
       `If you did not request this, secure your account immediately.\n\n` +
       `Kind regards,\nElite Go\nThe Elite Crew (Pty) Ltd\nThe Elite Crew\n\nOfficial Elite Go communication.`,
-    htmlBody:
-      `<p>Your <strong>Elite Go</strong> verification code:</p>` +
-      `<p style="font-size:28px;letter-spacing:6px;font-weight:700;">${code}</p>` +
-      `<p>Valid for 10 minutes. Do not share this code.</p>` +
-      `<p>If you did not request this, secure your account immediately.</p>` +
-      `<p>Kind regards,<br/><strong>Elite Go</strong><br/>The Elite Crew (Pty) Ltd<br/>The Elite Crew<br/>Official Elite Go communication.</p>`,
+    category: 'SECURITY',
+    htmlBody: renderBrandedEmailHtml({
+      heading: 'Your verification code',
+      category: 'SECURITY',
+      preheader: 'Your Elite Go verification code',
+      bodyText:
+        `Your Elite Go verification code is ${code}.\n\n` +
+        `It expires in 10 minutes. Do not share this code with anyone, including Elite Go staff.\n\n` +
+        `If you did not request this, secure your account immediately.`,
+    }),
     idempotencyKey: `driver-otp:${challengeId}`,
     metadata: {
       purpose: 'DRIVER_OTP',
       uidHash: crypto.createHash('sha256').update(uid).digest('hex').slice(0, 16),
     },
   });
-  return { deliveryStatus: log.status, deliveryProvider: log.provider };
+  const isNonLive =
+    log.provider === 'dev-console' ||
+    String(log.evidence || '').includes('DEV_CONSOLE') ||
+    String(log.evidence || '').includes('DRY_RUN');
+  return {
+    // Never tell clients a live mailbox submission occurred for console/dry adapters.
+    deliveryStatus: isNonLive ? 'DRY_RUN' : log.status,
+    deliveryProvider: log.provider,
+  };
 }
 
 export async function getDriverOtpStatus(uid: string): Promise<{
@@ -307,7 +320,8 @@ export async function startDriverOtpChallenge(params: {
       idempotencyKey: `driver-otp-sms:${challengeId}`,
     });
     delivery = {
-      deliveryStatus: result.status,
+      // Dry-run is not a live queue — clients must not claim the code was submitted for delivery.
+      deliveryStatus: result.dryRun ? 'DRY_RUN' : result.status,
       deliveryProvider: result.provider,
       // providerConfirmation is persisted on the challenge only as masked evidence below.
     };
@@ -370,84 +384,103 @@ export async function verifyDriverOtpChallenge(params: {
   }
 
   const ref = db.collection(OTP_CHALLENGES).doc(params.challengeId);
-  const snap = await ref.get();
-  if (!snap.exists) {
-    throw httpError(404, 'Verification challenge not found.', 'OTP_CHALLENGE_NOT_FOUND');
-  }
-  const challenge = snap.data()!;
-  if (challenge.uid !== params.uid) {
-    throw httpError(403, 'Verification challenge mismatch.', 'OTP_CHALLENGE_MISMATCH');
-  }
-  if (challenge.status === 'CONSUMED') {
-    throw httpError(409, 'This verification code was already used.', 'OTP_REPLAY');
-  }
-  if (challenge.status !== 'PENDING') {
-    throw httpError(400, 'This verification challenge is no longer valid.', 'OTP_CHALLENGE_INACTIVE');
-  }
-  if (Date.now() > Number(challenge.expiresAt || 0)) {
-    await ref.set({ status: 'EXPIRED', expiredAt: Date.now() }, { merge: true });
-    await writeOtpEvent({ type: 'OTP_EXPIRED', uid: params.uid, challengeId: params.challengeId });
-    throw httpError(400, 'Verification code expired. Request a new code.', 'OTP_EXPIRED');
-  }
+  const sessionRef = db.collection(OTP_SESSIONS).doc(params.uid);
 
-  const attempts = Number(challenge.attempts || 0) + 1;
-  if (attempts > Number(challenge.maxAttempts || MAX_VERIFY_ATTEMPTS)) {
-    await ref.set({ status: 'LOCKED', attempts, lockedAt: Date.now() }, { merge: true });
-    await writeOtpEvent({ type: 'OTP_LOCKED', uid: params.uid, challengeId: params.challengeId });
-    throw httpError(429, 'Too many incorrect attempts. Request a new code.', 'OTP_LOCKED');
+  // The whole check-and-consume runs in ONE transaction. Without it, two parallel requests could both read the
+  // challenge as PENDING and both succeed (code used twice), and parallel wrong guesses could each read the same
+  // attempt count and so exceed the cap. Errors are returned (not thrown) so that a wrong-code attempt counter
+  // is committed rather than rolled back.
+  type VerifyOutcome =
+    | { ok: false; status: number; message: string; code: string; event?: Record<string, unknown> }
+    | { ok: true; channel: unknown; prevDevice: string; attempts: number; sessionExpiresAt: number };
+
+  const outcome: VerifyOutcome = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const prevSession = await tx.get(sessionRef);
+    if (!snap.exists) {
+      return { ok: false, status: 404, message: 'Verification challenge not found.', code: 'OTP_CHALLENGE_NOT_FOUND' };
+    }
+    const challenge = snap.data()!;
+    if (challenge.uid !== params.uid) {
+      return { ok: false, status: 403, message: 'Verification challenge mismatch.', code: 'OTP_CHALLENGE_MISMATCH' };
+    }
+    if (challenge.status === 'CONSUMED') {
+      return { ok: false, status: 409, message: 'This verification code was already used.', code: 'OTP_REPLAY' };
+    }
+    if (challenge.status !== 'PENDING') {
+      return { ok: false, status: 400, message: 'This verification challenge is no longer valid.', code: 'OTP_CHALLENGE_INACTIVE' };
+    }
+    if (Date.now() > Number(challenge.expiresAt || 0)) {
+      tx.set(ref, { status: 'EXPIRED', expiredAt: Date.now() }, { merge: true });
+      return {
+        ok: false, status: 400, message: 'Verification code expired. Request a new code.', code: 'OTP_EXPIRED',
+        event: { type: 'OTP_EXPIRED', uid: params.uid, challengeId: params.challengeId },
+      };
+    }
+
+    const attempts = Number(challenge.attempts || 0) + 1;
+    if (attempts > Number(challenge.maxAttempts || MAX_VERIFY_ATTEMPTS)) {
+      tx.set(ref, { status: 'LOCKED', attempts, lockedAt: Date.now() }, { merge: true });
+      return {
+        ok: false, status: 429, message: 'Too many incorrect attempts. Request a new code.', code: 'OTP_LOCKED',
+        event: { type: 'OTP_LOCKED', uid: params.uid, challengeId: params.challengeId },
+      };
+    }
+
+    const expected = hashOtp(code, String(challenge.salt || ''));
+    if (expected !== challenge.codeHash) {
+      tx.set(ref, { attempts }, { merge: true });
+      return {
+        ok: false, status: 400, message: 'Incorrect verification code.', code: 'OTP_INVALID',
+        event: { type: 'OTP_VERIFY_FAILED', uid: params.uid, challengeId: params.challengeId, attempts },
+      };
+    }
+
+    const now = Date.now();
+    const sessionExpiresAt = now + SESSION_TTL_MS;
+    const prevDevice = prevSession.exists ? String(prevSession.data()?.deviceId || '') : '';
+    const suspicious = !!params.deviceId && !!prevDevice && prevDevice !== params.deviceId;
+    tx.set(
+      ref,
+      {
+        status: 'CONSUMED',
+        consumedAt: now,
+        attempts,
+        // Wipe hash material after success
+        codeHash: FieldValue.delete(),
+        salt: FieldValue.delete(),
+      },
+      { merge: true }
+    );
+    tx.set(
+      sessionRef,
+      {
+        uid: params.uid,
+        verified: true,
+        verifiedAt: now,
+        expiresAt: sessionExpiresAt,
+        challengeId: params.challengeId,
+        channel: challenge.channel,
+        deviceId: params.deviceId || null,
+        deviceLabel: params.deviceLabel || null,
+        ipHash: params.ipHash || null,
+        previousDeviceId: prevDevice || null,
+        suspiciousDeviceChange: suspicious,
+        updatedAt: now,
+      },
+      { merge: true }
+    );
+    return { ok: true, channel: challenge.channel, prevDevice, attempts, sessionExpiresAt };
+  });
+
+  if (!outcome.ok) {
+    if (outcome.event) await writeOtpEvent(outcome.event);
+    throw httpError(outcome.status, outcome.message, outcome.code);
   }
-
-  const expected = hashOtp(code, String(challenge.salt || ''));
-  if (expected !== challenge.codeHash) {
-    await ref.set({ attempts }, { merge: true });
-    await writeOtpEvent({
-      type: 'OTP_VERIFY_FAILED',
-      uid: params.uid,
-      challengeId: params.challengeId,
-      attempts,
-    });
-    throw httpError(400, 'Incorrect verification code.', 'OTP_INVALID');
-  }
-
-  const now = Date.now();
-  const sessionExpiresAt = now + SESSION_TTL_MS;
-
-  // Detect device change vs previous verified session
-  const prevSession = await db.collection(OTP_SESSIONS).doc(params.uid).get();
-  const prevDevice = prevSession.exists ? String(prevSession.data()?.deviceId || '') : '';
-  const suspiciousDeviceChange =
-    !!params.deviceId && !!prevDevice && prevDevice !== params.deviceId;
-
-  await ref.set(
-    {
-      status: 'CONSUMED',
-      consumedAt: now,
-      attempts,
-      // Wipe hash material after success
-      codeHash: FieldValue.delete(),
-      salt: FieldValue.delete(),
-    },
-    { merge: true }
-  );
-
-  await db.collection(OTP_SESSIONS).doc(params.uid).set(
-    {
-      uid: params.uid,
-      verified: true,
-      verifiedAt: now,
-      expiresAt: sessionExpiresAt,
-      challengeId: params.challengeId,
-      channel: challenge.channel,
-      deviceId: params.deviceId || null,
-      deviceLabel: params.deviceLabel || null,
-      ipHash: params.ipHash || null,
-      previousDeviceId: prevDevice || null,
-      suspiciousDeviceChange,
-      updatedAt: now,
-    },
-    { merge: true }
-  );
-
+  const challenge = { channel: outcome.channel };
+  const prevDevice = outcome.prevDevice;
+  const sessionExpiresAt = outcome.sessionExpiresAt;
+  const suspiciousDeviceChange = !!params.deviceId && !!prevDevice && prevDevice !== params.deviceId;
   await writeOtpEvent({
     type: 'OTP_VERIFIED',
     uid: params.uid,
@@ -472,6 +505,14 @@ export async function verifyDriverOtpChallenge(params: {
         await sendEmailWithRetry({
           to: email,
           subject: 'Elite Go security alert — new device sign-in',
+          category: 'SECURITY',
+          htmlBody: renderBrandedEmailHtml({
+            heading: 'New device verified on your account',
+            category: 'SECURITY',
+            bodyText:
+              'A new device completed Elite Go driver verification for your account.\n\n' +
+              'If this was you, no action is needed. If not, reset your password and contact Elite Go support.',
+          }),
           textBody:
             `A new device completed Elite Go driver verification for your account.\n\n` +
             `If this was you, no action is needed. If not, reset your password and contact Elite Go support.\n\n` +
@@ -486,6 +527,40 @@ export async function verifyDriverOtpChallenge(params: {
   }
 
   return { verified: true, sessionExpiresAt, suspiciousDeviceChange };
+}
+
+/**
+ * Ends the caller's OWN OTP session (sign-out). The next sign-in on any device needs a brand-new code, so a
+ * shared or handed-on phone can never ride a previous driver's verification. Idempotent.
+ */
+export async function endOwnDriverOtpSession(uid: string, reason: 'LOGOUT' = 'LOGOUT'): Promise<{ ended: boolean }> {
+  const ref = db.collection(OTP_SESSIONS).doc(uid);
+  const snap = await ref.get();
+  if (!snap.exists || snap.data()?.verified !== true) return { ended: true };
+  await ref.set({ verified: false, endedAt: Date.now(), endedReason: reason, expiresAt: 0 }, { merge: true });
+  await takeDriverOfflineForNewWork(uid, 'OTP_SESSION_ENDED');
+  await writeOtpEvent({ type: 'OTP_SESSION_ENDED', uid, reason });
+  return { ended: true };
+}
+
+/**
+ * Stops NEW dispatch to a driver whose OTP session ended. Never touches trips in progress; the next
+ * go-online attempt is re-checked immediately because the driver is no longer marked online.
+ */
+async function takeDriverOfflineForNewWork(uid: string, reasonCode: string): Promise<void> {
+  try {
+    await db.collection('users').doc(uid).set(
+      {
+        isOnline: false,
+        onlineBlockedAt: Date.now(),
+        onlineBlockedReasons: [reasonCode],
+        matchingLocation: FieldValue.delete(),
+      },
+      { merge: true }
+    );
+  } catch {
+    /* the session doc is authoritative; the heartbeat re-check enforces it regardless */
+  }
 }
 
 export async function revokeDriverOtpSession(params: {
@@ -507,6 +582,7 @@ export async function revokeDriverOtpSession(params: {
     },
     { merge: true }
   );
+  await takeDriverOfflineForNewWork(params.targetUid, 'OTP_SESSION_REVOKED');
   await writeOtpEvent({
     type: 'OTP_SESSION_REVOKED',
     uid: params.targetUid,
