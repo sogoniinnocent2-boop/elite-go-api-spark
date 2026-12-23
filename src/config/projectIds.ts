@@ -7,7 +7,11 @@
  * Never use demo-elite-go for Elite Go local Admin/API/Android consistency.
  */
 export const EXPECTED_LOCAL_EMULATOR_PROJECT_ID = 'szengo-3c533';
-/** @deprecated Name retained for boot gates — this is the legacy cloud/emulator ID, not elitego-staging. */
+/**
+ * Legacy cloud/emulator ID historically treated as production.
+ * This is NOT a founder-confirmed production lock. PRODUCTION boot requires
+ * FOUNDER_PRODUCTION_FIREBASE_PROJECT_ID named by the founder.
+ */
 export const PRODUCTION_FIREBASE_PROJECT_ID = 'szengo-3c533';
 /** Owner-intended Firebase staging project. Do not invent alternate IDs. */
 export const EXPECTED_STAGING_FIREBASE_PROJECT_ID = 'elitego-staging';

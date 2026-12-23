@@ -1,6 +1,7 @@
 import { createHash } from 'crypto';
 import { createMemoryDb, TaxiDb } from '../src/taxi/db';
 import * as taxi from '../src/taxi/engine';
+import { EXPLICIT_TAXI_CONSENT } from './helpers/taxiConsentFixture';
 
 const OWNER_ID = { saIdNumber: '8505055002083' };
 const DOB_BY_ID: Record<string, string> = { '8001015009087': '1980-01-01', '9002025001089': '1990-02-02' };
@@ -42,6 +43,7 @@ describe('fleet isolation and taxi application reference', () => {
         email: 'driver@example.com',
         saIdNumber: '8001015009087',
         servicesRequested: ['LOCAL'],
+        ...EXPLICIT_TAXI_CONSENT,
       })
     ).rejects.toMatchObject({ code: 'BAD_PHONE' });
   });
@@ -59,6 +61,7 @@ describe('fleet isolation and taxi application reference', () => {
       languages: ['Setswana', 'English'],
       businessType: 'Close corporation',
       yearsOperatingFleet: '6',
+      ...EXPLICIT_TAXI_CONSENT,
     });
     expect(first.applicationReference).toMatch(/^EGT/);
     expect(first.languages).toEqual(['Setswana', 'English']);
@@ -71,9 +74,10 @@ describe('fleet isolation and taxi application reference', () => {
       email: 'b@example.com',
       saIdNumber: '9503150141087',
       servicesRequested: ['WORK'],
+      ...EXPLICIT_TAXI_CONSENT,
     });
-    const vehicleA = await taxi.addVehicle(db, 'fleet-a', { registration: 'AAA111GP', capacity: 15 });
-    await taxi.addVehicle(db, 'fleet-b', { registration: 'BBB222GP', capacity: 15 });
+    const vehicleA = await taxi.addVehicle(db, 'fleet-a', { registration: 'AAA111GP', year: '2019', capacity: 15 });
+    await taxi.addVehicle(db, 'fleet-b', { registration: 'BBB222GP', year: '2019', capacity: 15 });
     const deskA = await taxi.fleetDashboard(db, 'fleet-a');
     expect(deskA.fleet.businessName).toBe('Fleet A Taxis');
     expect(deskA.vehicles.map((row: any) => row.registration)).toEqual(['AAA111GP']);
@@ -82,7 +86,7 @@ describe('fleet isolation and taxi application reference', () => {
     await expect(taxi.fleetDashboard(db, 'passenger-1')).rejects.toMatchObject({ code: 'NO_FLEET' });
     await expect(taxi.assignDriver(db, 'fleet-b', vehicleA.vehicleId, 'fleet-a')).rejects.toMatchObject({ code: 'NOT_YOUR_VEHICLE' });
     await expect(taxi.setAvailability(db, 'fleet-a', true)).rejects.toMatchObject({ code: 'FLEET_NOT_A_DRIVER' });
-    const replay = await taxi.addVehicle(db, 'fleet-a', { registration: 'AAA111GP', capacity: 15, clientRequestId: 'again' });
+    const replay = await taxi.addVehicle(db, 'fleet-a', { registration: 'AAA111GP', year: '2019', capacity: 15, clientRequestId: 'again' });
     expect(replay.replayed).toBe(true);
     expect(replay.vehicleId).toBe(vehicleA.vehicleId);
     await expect(taxi.assignDriver(db, 'fleet-a', vehicleA.vehicleId, 'driver-x')).rejects.toMatchObject({ code: 'VEHICLE_NOT_CERTIFIED' });
@@ -98,6 +102,7 @@ describe('fleet isolation and taxi application reference', () => {
       email: 'a@example.com',
       ...OWNER_ID,
       servicesRequested: ['LOCAL'],
+      ...EXPLICIT_TAXI_CONSENT,
     });
     const owner = await db.get('taxi_operators', 'fleet-a');
     owner!.applicationStatus = 'APPROVED';
@@ -115,13 +120,14 @@ describe('fleet isolation and taxi application reference', () => {
       clientRequestId: 'drv-1',
     });
     expect(replay.replayed).toBe(true);
-    await expect(taxi.consentFleetDriver(db, 'fleet-a', driver.applicationId, { declarationAccepted: true })).rejects.toMatchObject({ code: 'OWNER_CANNOT_CONSENT' });
+    await expect(taxi.consentFleetDriver(db, 'fleet-a', driver.applicationId, { ...EXPLICIT_TAXI_CONSENT })).rejects.toMatchObject({ code: 'OWNER_CANNOT_CONSENT' });
     await expect(taxi.registerOperator(db, 'fleet-a', {
       accountKind: 'INDEPENDENT_DRIVER',
       fullName: 'Fleet A Owner',
       phone: '0711111111',
       email: 'a@example.com',
       servicesRequested: ['LOCAL'],
+      ...EXPLICIT_TAXI_CONSENT,
     })).rejects.toMatchObject({ code: 'ROLE_CONFLICT' });
     const owner2 = await db.get('taxi_operators', 'fleet-a');
     expect(owner2?.accountKind).toBe('FLEET_OWNER');
@@ -137,6 +143,7 @@ describe('fleet isolation and taxi application reference', () => {
       email: 'a@example.com',
       ...OWNER_ID,
       servicesRequested: ['LOCAL', 'LONG_DISTANCE'],
+      ...EXPLICIT_TAXI_CONSENT,
     });
     const owner = await db.get('taxi_operators', 'fleet-a');
     owner!.applicationStatus = 'APPROVED';
@@ -158,13 +165,13 @@ describe('fleet isolation and taxi application reference', () => {
     });
     expect(first.servicesRequestedList).toEqual(['LOCAL']);
     expect(second.servicesRequestedList).toEqual(['LONG_DISTANCE', 'SCHOOL']);
-    await taxi.consentFleetDriver(db, 'driver-1', first.applicationId, { declarationAccepted: true }, { email: 'one@example.com', emailVerified: true });
-    await taxi.consentFleetDriver(db, 'driver-2', second.applicationId, { declarationAccepted: true }, { email: 'two@example.com', emailVerified: true });
+    await taxi.consentFleetDriver(db, 'driver-1', first.applicationId, { ...EXPLICIT_TAXI_CONSENT }, { email: 'one@example.com', emailVerified: true });
+    await taxi.consentFleetDriver(db, 'driver-2', second.applicationId, { ...EXPLICIT_TAXI_CONSENT }, { email: 'two@example.com', emailVerified: true });
     const docs = { identity: 'VERIFIED', drivingLicence: 'VERIFIED', prdp: 'VERIFIED', operatingLicence: 'VERIFIED' };
     await taxi.reviewOperator(db, 'admin', 'driver-1', { documents: docs, servicesApproved: ['LOCAL'] });
     await taxi.reviewOperator(db, 'admin', 'driver-2', { documents: docs, servicesApproved: ['LONG_DISTANCE', 'SCHOOL'] });
-    const van = await taxi.addVehicle(db, 'fleet-a', { registration: 'AAA111GP', capacity: 15 });
-    const bus = await taxi.addVehicle(db, 'fleet-a', { registration: 'BBB222GP', capacity: 15 });
+    const van = await taxi.addVehicle(db, 'fleet-a', { registration: 'AAA111GP', year: '2019', capacity: 15 });
+    const bus = await taxi.addVehicle(db, 'fleet-a', { registration: 'BBB222GP', year: '2019', capacity: 15 });
     await taxi.recordInspection(db, 'inspector', { vehicleId: van.vehicleId, outcome: 'PASS' });
     await taxi.recordInspection(db, 'inspector', { vehicleId: bus.vehicleId, outcome: 'PASS' });
     const assigned = await taxi.assignDriver(db, 'fleet-a', van.vehicleId, 'driver-1');
@@ -183,6 +190,9 @@ describe('fleet isolation and taxi application reference', () => {
     const db = createMemoryDb();
     await db.set('taxi_operators', 'driver-assigned', {
       uid: 'driver-assigned',
+      documents: { identity: 'VERIFIED', drivingLicence: 'VERIFIED', prdp: 'VERIFIED', operatingLicence: 'VERIFIED' },
+      licenceExpiry: '2099-12-31',
+      prdpExpiry: '2099-12-31',
       accountKind: 'INDEPENDENT_DRIVER',
       applicationStatus: 'APPROVED',
       accountStatus: 'ACTIVE',
@@ -228,6 +238,7 @@ async function approvedFleet(db: TaxiDb, ownerUid = 'fleet-p') {
     nationality: 'MZ',
     passportExpiry: '2031-06-30',
     servicesRequested: ['LOCAL'],
+    ...EXPLICIT_TAXI_CONSENT,
   });
   const owner = await db.get('taxi_operators', ownerUid);
   owner!.applicationStatus = 'APPROVED';
@@ -287,7 +298,7 @@ describe('fleet-added drivers with passports and consent ownership', () => {
     const db = createMemoryDb();
     await approvedFleet(db);
     const app = await taxi.registerFleetDriver(db, 'fleet-p', passportDriver('invited@example.com'));
-    const consent = { declarationAccepted: true };
+    const consent = { ...EXPLICIT_TAXI_CONSENT };
     await expect(
       taxi.consentFleetDriver(db, 'attacker', app.applicationId, consent, { email: 'attacker@example.com', emailVerified: true })
     ).rejects.toMatchObject({ code: 'NOT_INVITED_DRIVER' });
@@ -318,7 +329,7 @@ describe('fleet-added drivers with passports and consent ownership', () => {
     const db = createMemoryDb();
     await approvedFleet(db);
     const app = await taxi.registerFleetDriver(db, 'fleet-p', passportDriver('verify@example.com'));
-    await taxi.consentFleetDriver(db, 'driver-v', app.applicationId, { declarationAccepted: true }, { email: 'verify@example.com', emailVerified: true });
+    await taxi.consentFleetDriver(db, 'driver-v', app.applicationId, { ...EXPLICIT_TAXI_CONSENT }, { email: 'verify@example.com', emailVerified: true });
     const reviewed = await taxi.reviewOperator(db, 'admin', 'driver-v', {
       documents: { drivingLicence: 'VERIFIED', prdp: 'VERIFIED', operatingLicence: 'VERIFIED' },
       servicesApproved: ['LOCAL'],
@@ -360,7 +371,7 @@ describe('fleet-added drivers with passports and consent ownership', () => {
     expect(JSON.stringify(operator)).not.toContain('AB1234567');
     expect(JSON.stringify(operator)).not.toContain('Str0ng');
 
-    const ok = await taxi.consentFleetDriver(db, activated.uid, app.applicationId, { declarationAccepted: true });
+    const ok = await taxi.consentFleetDriver(db, activated.uid, app.applicationId, { ...EXPLICIT_TAXI_CONSENT });
     expect(ok.application.applicationStatus).toBe('SUBMITTED');
   });
 });

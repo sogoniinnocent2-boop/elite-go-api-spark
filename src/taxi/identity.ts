@@ -20,8 +20,10 @@ export function taxiUserProfile(input: {
   phone?: string | null;
   role: TaxiAccountRole;
   isTermsAccepted?: boolean;
+  termsConsent?: { version: string; acceptedAt: number } | null;
+  privacyAcknowledgement?: { version: string; acknowledgedAt: number } | null;
 }) {
-  return {
+  const base: Record<string, unknown> = {
     uid: input.uid,
     fullName: input.fullName || '',
     email: input.email || '',
@@ -31,4 +33,11 @@ export function taxiUserProfile(input: {
     isTermsAccepted: input.isTermsAccepted === true,
     createdAt: Date.now(),
   };
+  if (input.termsConsent) {
+    base.termsConsent = input.termsConsent;
+  }
+  if (input.privacyAcknowledgement) {
+    base.privacyAcknowledgement = input.privacyAcknowledgement;
+  }
+  return base;
 }

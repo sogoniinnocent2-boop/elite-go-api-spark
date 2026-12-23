@@ -48,7 +48,7 @@ export async function postMessage(db: TaxiDb, uid: string, bookingId: string, bo
   if (text.length < 1 || text.length > 500) throw new TaxiError(400, 'BAD_MESSAGE', 'Enter a message of up to 500 characters.');
   const requestKey = String(body.clientRequestId || '').slice(0, 80);
   if (requestKey) {
-    const prior = (await db.list(COL.messages)).map((row) => row.data).find((row) => row.bookingId === bookingId && row.clientRequestId === requestKey);
+    const prior = (await db.list(COL.messages, { field: 'bookingId', value: bookingId })).map((row) => row.data).find((row) => row.bookingId === bookingId && row.clientRequestId === requestKey);
     if (prior) {
       return {
         ...prior,
@@ -84,7 +84,7 @@ export async function postMessage(db: TaxiDb, uid: string, bookingId: string, bo
 
 export async function listMessages(db: TaxiDb, uid: string, bookingId: string) {
   await bookingForParty(db, uid, bookingId);
-  const rows = (await db.list(COL.messages)).map((row) => row.data).filter((row) => row.bookingId === bookingId);
+  const rows = (await db.list(COL.messages, { field: 'bookingId', value: bookingId })).map((row) => row.data).filter((row) => row.bookingId === bookingId);
   return { messages: rows.sort((a, b) => a.createdAt - b.createdAt), pushDelivery: 'UNAVAILABLE' };
 }
 
@@ -129,7 +129,7 @@ export async function markDriverArrived(db: TaxiDb, uid: string, departureId: st
   if (!departure || departure.operatorUid !== uid) throw new TaxiError(403, 'NOT_YOUR_DEPARTURE', 'Only the assigned driver can mark arrival at the pickup.');
   departure.driverAtPickupAt = now();
   await db.set(COL.departures, departureId, departure);
-  const bookings = (await db.list(COL.bookings)).map((row) => row.data).filter((row) => row.departureId === departureId && !['CANCELLED', 'EXPIRED', 'DECLINED'].includes(row.status));
+  const bookings = (await db.list(COL.bookings, { field: 'departureId', value: departureId })).map((row) => row.data).filter((row) => row.departureId === departureId && !['CANCELLED', 'EXPIRED', 'DECLINED'].includes(row.status));
   for (const booking of bookings) {
     await notify(db, booking.passengerUid, 'DRIVER_AT_PICKUP', 'Driver at pickup', `${departure.origin} to ${departure.destination}. The driver marked arrival at the pickup point.`);
   }
@@ -169,7 +169,7 @@ export async function reportNoShow(db: TaxiDb, uid: string, bookingId: string, b
 }
 
 async function offerWaitlist(db: TaxiDb, departure: Record<string, any>) {
-  const next = (await db.list(COL.waitlist)).map((row) => row.data)
+  const next = (await db.list(COL.waitlist, { field: 'departureId', value: departure.departureId })).map((row) => row.data)
     .filter((row) => row.departureId === departure.departureId && row.status === 'WAITING')
     .sort((a, b) => a.createdAt - b.createdAt)[0];
   if (!next) return null;
@@ -183,7 +183,7 @@ async function offerWaitlist(db: TaxiDb, departure: Record<string, any>) {
 export async function joinWaitlist(db: TaxiDb, uid: string, departureId: string) {
   const departure = await db.get(COL.departures, departureId);
   if (!departure || departure.status !== 'PUBLISHED') throw new TaxiError(404, 'DEPARTURE_NOT_FOUND', 'That departure is not open.');
-  const existing = (await db.list(COL.waitlist)).map((row) => row.data).find((row) => row.departureId === departureId && row.passengerUid === uid && row.status !== 'CANCELLED');
+  const existing = (await db.list(COL.waitlist, { field: 'departureId', value: departureId })).map((row) => row.data).find((row) => row.departureId === departureId && row.passengerUid === uid && row.status !== 'CANCELLED');
   if (existing) return { ...existing, replayed: true };
   const waitId = id('wait');
   const entry = { waitId, departureId, passengerUid: uid, status: 'WAITING', createdAt: now() };
@@ -275,7 +275,7 @@ export async function replaceVehicle(db: TaxiDb, uid: string, departureId: strin
   departure.vehicleRegistration = vehicle.registration;
   departure.vehicleLabel = vehicle.makeModel || departure.vehicleLabel;
   await db.set(COL.departures, departureId, departure);
-  const bookings = (await db.list(COL.bookings)).map((row) => row.data).filter((row) => row.departureId === departureId);
+  const bookings = (await db.list(COL.bookings, { field: 'departureId', value: departureId })).map((row) => row.data).filter((row) => row.departureId === departureId);
   for (const booking of bookings) {
     await notify(db, booking.passengerUid, 'VEHICLE_CHANGED', 'Taxi changed', `The vehicle is now ${vehicle.registration}. This does not change your fare.`);
   }
@@ -291,7 +291,7 @@ export async function saveTrustedContact(db: TaxiDb, uid: string, body: Record<s
 }
 
 export async function reliability(db: TaxiDb, uid: string) {
-  const departures = (await db.list(COL.departures)).map((row) => row.data).filter((row) => row.operatorUid === uid && row.departedAt);
+  const departures = (await db.list(COL.departures, { field: 'operatorUid', value: uid })).map((row) => row.data).filter((row) => row.operatorUid === uid && row.departedAt);
   const late = departures.filter((row) => {
     const leaves = departureEpoch(row.travelDate, row.departureTime);
     return Number.isFinite(leaves) && row.departedAt > leaves + 5 * 60 * 1000;
@@ -323,7 +323,7 @@ export async function issueRankTicket(db: TaxiDb, uid: string, body: Record<stri
 export async function latePassengers(db: TaxiDb, uid: string, departureId: string) {
   const departure = await db.get(COL.departures, departureId);
   if (!departure || departure.operatorUid !== uid) throw new TaxiError(403, 'NOT_YOUR_DEPARTURE', 'This departure is not yours.');
-  const rows = (await db.list(COL.bookings)).map((row) => row.data).filter((row) =>
+  const rows = (await db.list(COL.bookings, { field: 'departureId', value: departureId })).map((row) => row.data).filter((row) =>
     row.departureId === departureId && ['AWAITING_CASH_AT_BOARDING', 'CONFIRMED', 'BOARDING', 'REQUESTED'].includes(row.status) && !row.passengerArrivedAt && !row.boardedAt
   );
   return { passengers: rows.map((row) => ({ bookingId: row.bookingId, name: row.passengerName || row.passengers?.[0]?.fullName || 'Passenger', status: row.status })) };

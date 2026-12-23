@@ -85,6 +85,10 @@ export async function putPreferences(req: Request, res: Response) {
   }
 }
 
+/** Throttle expensive eligibility re-checks on location-only heartbeats (quota safety). */
+const eligibilityRecheckAt = new Map<string, number>();
+const ELIGIBILITY_RECHECK_MS = 120_000;
+
 export async function postHeartbeat(req: Request, res: Response) {
   const driverUid = uid(req);
   if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
@@ -100,6 +104,7 @@ export async function postHeartbeat(req: Request, res: Response) {
     matchingLongitude,
   } = req.body ?? {};
   try {
+    let locationWritten = false;
     if (typeof latitude === 'number' && typeof longitude === 'number') {
       const matchingOpts: { matchingLatitude?: number | null; matchingLongitude?: number | null } =
         matchingLatitude === null && matchingLongitude === null
@@ -115,40 +120,59 @@ export async function postHeartbeat(req: Request, res: Response) {
         speedMps: typeof speedMps === 'number' ? speedMps : undefined,
         ...matchingOpts,
       });
+      locationWritten = true;
     }
+    const userSnap = await db.collection('users').doc(driverUid).get();
+    const user = userSnap.data() ?? {};
+
     if (typeof isOnline === 'boolean') {
-      const userSnap = await db.collection('users').doc(driverUid).get();
-      const user = userSnap.data() ?? {};
+      const transitioningOnline = isOnline === true && user.isOnline !== true;
+      const stayingOnline = isOnline === true && user.isOnline === true;
       if (isOnline === true) {
-        try {
-          await assertDriverOtpSession(driverUid);
-        } catch (otpErr: any) {
-          if (otpErr?.code === 'OTP_REQUIRED') {
+        // OTP + full eligibility on go-online; while already online, re-check at most every 2 minutes.
+        const dueForRecheck =
+          transitioningOnline ||
+          Date.now() - (eligibilityRecheckAt.get(driverUid) ?? 0) >= ELIGIBILITY_RECHECK_MS;
+        if (dueForRecheck) {
+          try {
+            await assertDriverOtpSession(driverUid);
+          } catch (otpErr: any) {
+            if (otpErr?.code === 'OTP_REQUIRED') {
+              res.status(403).json({
+                error: otpErr.message || 'Driver OTP verification is required before going online.',
+                code: 'OTP_REQUIRED',
+              });
+              return;
+            }
+            throw otpErr;
+          }
+          const eligibility = await checkEliteDriverOnlineEligibility(driverUid, user);
+          eligibilityRecheckAt.set(driverUid, Date.now());
+          if (!eligibility.eligible) {
+            await forceOfflineIfIneligible(driverUid, eligibility, {
+              ...user,
+              isOnline: stayingOnline || transitioningOnline,
+            });
             res.status(403).json({
-              error: otpErr.message || 'Driver OTP verification is required before going online.',
-              code: 'OTP_REQUIRED',
+              error: eligibility.reasons[0]?.message || 'You cannot go online yet.',
+              code: 'ONLINE_NOT_ELIGIBLE',
+              reasons: eligibility.reasons,
+              status: eligibility.status,
+              outstanding: eligibility.outstanding,
+              ...(stayingOnline ? { forcedOffline: true } : {}),
             });
             return;
           }
-          throw otpErr;
-        }
-        const eligibility = await checkEliteDriverOnlineEligibility(driverUid, user);
-        if (!eligibility.eligible) {
-          await forceOfflineIfIneligible(driverUid, eligibility, user);
-          res.status(403).json({
-            error: eligibility.reasons[0]?.message || 'You cannot go online yet.',
-            code: 'ONLINE_NOT_ELIGIBLE',
-            reasons: eligibility.reasons,
-          });
-          return;
         }
       }
-      await db.collection('users').doc(driverUid).set(
-        { isOnline, lastHeartbeat: Date.now() },
-        { merge: true }
-      );
+      // Location heartbeat already stamps lastHeartbeat; avoid a second write when already online with GPS.
+      if (!(locationWritten && stayingOnline)) {
+        await db.collection('users').doc(driverUid).set(
+          { isOnline, lastHeartbeat: Date.now() },
+          { merge: true }
+        );
+      }
       if (isOnline === true) {
-        // M26 Identity Shield — opportunistic interval challenge while online (never interrupts ACTIVE trips).
         void import('../services/identityChallengeService')
           .then((m) =>
             m.maybeIssueIdentityChallenge({
@@ -159,22 +183,48 @@ export async function postHeartbeat(req: Request, res: Response) {
           )
           .catch(() => null);
       }
-      try {
-        const { recordWorkSessionEvent } = await import('../services/driverExperienceService');
-        await recordWorkSessionEvent(driverUid, isOnline ? 'ONLINE' : 'OFFLINE');
-      } catch {
-        /* non-blocking work-session accrual */
+      // Only record ONLINE/OFFLINE transitions — HEARTBEAT events were 1 read + 2 writes every 20s.
+      if (user.isOnline !== isOnline) {
+        try {
+          const { recordWorkSessionEvent } = await import('../services/driverExperienceService');
+          await recordWorkSessionEvent(driverUid, isOnline ? 'ONLINE' : 'OFFLINE');
+        } catch {
+          /* non-blocking work-session accrual */
+        }
       }
-    } else {
-      try {
-        const { recordWorkSessionEvent } = await import('../services/driverExperienceService');
-        await recordWorkSessionEvent(driverUid, 'HEARTBEAT');
-      } catch {
-        /* non-blocking */
+    } else if (user.isOnline === true) {
+      // Location-only heartbeat: re-check eligibility at most every 2 minutes (was every heartbeat).
+      const lastCheck = eligibilityRecheckAt.get(driverUid) ?? 0;
+      if (Date.now() - lastCheck >= ELIGIBILITY_RECHECK_MS) {
+        const eligibility = await checkEliteDriverOnlineEligibility(driverUid, user);
+        eligibilityRecheckAt.set(driverUid, Date.now());
+        if (!eligibility.eligible) {
+          await forceOfflineIfIneligible(driverUid, eligibility, user);
+          res.status(403).json({
+            error: eligibility.reasons[0]?.message || 'You cannot stay online.',
+            code: 'ONLINE_NOT_ELIGIBLE',
+            reasons: eligibility.reasons,
+              status: eligibility.status,
+              outstanding: eligibility.outstanding,
+            forcedOffline: true,
+          });
+          return;
+        }
       }
+      // Intentionally skip HEARTBEAT workSessionEvents (high write amplification on Spark free tier).
     }
-    res.json({ ok: true });
+    res.json({ ok: true, locationWritten });
   } catch (e: any) {
+    const msg = String(e?.message || e || '');
+    if (/RESOURCE_EXHAUSTED|Quota exceeded/i.test(msg)) {
+      res.setHeader('Retry-After', '300');
+      res.status(503).json({
+        error: 'Firestore quota exceeded. Reduce polling and retry after reset.',
+        code: 'FIRESTORE_QUOTA_EXCEEDED',
+        retryAfterSeconds: 300,
+      });
+      return;
+    }
     res.status(400).json({ error: e.message });
   }
 }
@@ -186,6 +236,30 @@ export async function getOnlineEligibility(req: Request, res: Response) {
     res.json(await checkEliteDriverOnlineEligibility(driverUid));
   } catch (e: any) {
     res.status(400).json({ error: e.message });
+  }
+}
+
+export async function postDailySafetyDeclaration(req: Request, res: Response) {
+  const driverUid = uid(req);
+  if (!driverUid) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+  const body = req.body ?? {};
+  const parseBool = (v: unknown) => v === true || v === 'true';
+  try {
+    const { submitDailySafetyDeclaration } = await import('../services/dailySafetyDeclarationService');
+    const result = await submitDailySafetyDeclaration(driverUid, {
+      tyresSafe: parseBool(body.tyresSafe),
+      brakesWorking: parseBool(body.brakesWorking),
+      lightsWorking: parseBool(body.lightsWorking),
+      seatbeltsWorking: parseBool(body.seatbeltsWorking),
+      noDangerousDamage: parseBool(body.noDangerousDamage),
+      noMechanicalWarning: parseBool(body.noMechanicalWarning),
+    });
+    res.status(200).json(result);
+  } catch (e: any) {
+    res.status(e.status || 400).json({ error: e.message, code: e.code });
   }
 }
 
@@ -334,7 +408,18 @@ export async function getCampaigns(req: Request, res: Response) {
   const driverUid = uid(req);
   if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
   try {
-    res.json({ campaigns: await listActiveCampaigns(driverUid) });
+    const result = await listActiveCampaigns(driverUid);
+    res.json({
+      campaigns: result.campaigns,
+      catalogueLimit: result.catalogueLimit,
+      catalogueTruncated: result.catalogueTruncated,
+      progressDocsRead: result.progressDocsRead,
+      progressDocsRequested: result.progressDocsRequested,
+      note:
+        result.catalogueTruncated
+          ? `Active campaign catalogue is bounded to ${result.catalogueLimit} documents.`
+          : undefined,
+    });
   } catch (e: any) {
     res.status(500).json({ error: e.message });
   }
@@ -501,10 +586,16 @@ export async function getTripHistory(req: Request, res: Response) {
     }
     res.json({ trips });
   } catch (e: any) {
-    // Fallback without composite index
+    // Fallback without composite index (driverUid + status + updatedAt).
+    // Must still attach `earnings` — the Android wallet filters on that field.
     try {
-      const snap = await db.collection('trips').where('driverUid', '==', driverUid).limit(limitN).get();
-      let trips = snap.docs.map((d) => {
+      const snap = await db.collection('trips').where('driverUid', '==', driverUid).limit(Math.max(limitN * 3, 80)).get();
+      let docs = snap.docs;
+      if (status === 'COMPLETED' || status === 'CANCELLED') {
+        docs = docs.filter((d) => d.data().status === status);
+      }
+      docs = [...docs].sort((a, b) => Number(b.data().updatedAt || b.data().completedAt || 0) - Number(a.data().updatedAt || a.data().completedAt || 0)).slice(0, limitN);
+      let trips: Array<Record<string, unknown>> = docs.map((d) => {
         const t = d.data();
         return {
           tripId: d.id,
@@ -513,18 +604,35 @@ export async function getTripHistory(req: Request, res: Response) {
           destinationAddress: t.destination?.address ?? '',
           fareEstimate: t.fareEstimate ?? null,
           finalFareCents: t.finalFareCents ?? null,
+          commissionAmountCents: null,
+          driverNetCents: null,
           paymentMethod: t.paymentMethod ?? null,
           completedAt: t.completedAt ?? null,
+          cancelledAt: t.cancelledAt ?? null,
           createdAt: t.createdAt ?? null,
+          receipt: t.receipt ?? null,
         };
       });
-      if (status) trips = trips.filter((t) => t.status === status);
       const { driverFiguresForTrips } = await import('../services/companyTripFinancials');
-      const figures = await driverFiguresForTrips(driverUid, trips.map((t) => t.tripId));
-      trips = trips.map((t) => ({ ...t, ...(figures.get(t.tripId) || {}) }));
+      const figures = await driverFiguresForTrips(driverUid, trips.map((t) => String(t.tripId)));
+      const { driverEarningsForTrips } = await import('../services/payments/driverEarningsSnapshot');
+      const earnings = await driverEarningsForTrips(driverUid, docs.map((d) => ({ tripId: d.id, trip: d.data() })));
+      trips = trips.map((t) => {
+        const fig = figures.get(String(t.tripId));
+        const withFigures = fig ? { ...t, ...fig } : t;
+        return { ...withFigures, earnings: earnings.get(String(t.tripId)) ?? null };
+      });
+      if (q) {
+        trips = trips.filter(
+          (t) =>
+            String(t.pickupAddress || '').toLowerCase().includes(q) ||
+            String(t.destinationAddress || '').toLowerCase().includes(q) ||
+            String(t.tripId || '').toLowerCase().includes(q)
+        );
+      }
       res.json({ trips });
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(500).json({ error: err.message || e.message });
     }
   }
 }
@@ -634,6 +742,41 @@ export async function adminPostDocumentReview(req: Request, res: Response) {
     const msg = String(e?.message ?? 'Document review failed.');
     const status = msg.startsWith('NOT_FOUND') ? 404 : msg.startsWith('FAILED_PRECONDITION') ? 409 : 400;
     res.status(status).json({ error: msg.replace(/^[A-Z_]+: /, ''), code: msg.match(/^([A-Z_]+): /)?.[1] ?? 'INVALID_ARGUMENT' });
+  }
+}
+
+/**
+ * Audited preview of one document file a driver uploaded. Admin-only, scoped to that driver's own folder,
+ * streamed through the API (no signed URL), never cached.
+ */
+export async function adminGetDriverDocumentFile(req: Request, res: Response) {
+  const adminUid = uid(req);
+  if (!adminUid || !(await assertActiveAdmin(adminUid, DOCUMENT_REVIEWER_ROLES))) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+  try {
+    const { readDriverDocumentFile } = await import('../services/adminDocumentFile');
+    const file = await readDriverDocumentFile({
+      adminUid,
+      driverUid: String(req.params.driverUid ?? ''),
+      path: req.query.path,
+      doc: req.query.doc,
+      reason: typeof req.query.reason === 'string' ? req.query.reason : undefined,
+    });
+    res.setHeader('Content-Type', file.contentType);
+    res.setHeader('Content-Length', String(file.bytes.length));
+    res.setHeader('Cache-Control', 'no-store, private');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader(
+      'Content-Disposition',
+      `${file.inline ? 'inline' : 'attachment'}; filename="${file.fileName.replace(/[^A-Za-z0-9._-]/g, '_')}"`
+    );
+    res.status(200).send(file.bytes);
+  } catch (e: any) {
+    const status = typeof e?.status === 'number' ? e.status : 500;
+    res.status(status).json({ error: status === 500 ? 'Could not read the document.' : e.message, code: e?.code ?? 'ERROR' });
   }
 }
 

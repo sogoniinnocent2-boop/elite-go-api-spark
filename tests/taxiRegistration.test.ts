@@ -1,6 +1,7 @@
 import { createMemoryDb } from '../src/taxi/db';
 import * as taxi from '../src/taxi/engine';
 import * as passenger from '../src/taxi/passengerServices';
+import { EXPLICIT_TAXI_CONSENT } from './helpers/taxiConsentFixture';
 
 describe('Elite Taxi registration', () => {
   it('stores experience and stays unapproved until review', async () => {
@@ -12,7 +13,7 @@ describe('Elite Taxi registration', () => {
       email: 'lerato@example.com',
       saIdNumber: '8001015009087',
       servicesRequested: ['LOCAL', 'SCHOOL'],
-      declarationAccepted: true,
+      ...EXPLICIT_TAXI_CONSENT,
       experience: {
         yearsInTransport: '8 years',
         operatedMinibus: true,
@@ -56,6 +57,7 @@ describe('Elite Taxi registration', () => {
       nationality: 'ZW',
       passportExpiry: '2099-01-31',
       servicesRequested: ['LOCAL'],
+      ...EXPLICIT_TAXI_CONSENT,
     });
     expect(saved.identityDocumentType).toBe('PASSPORT');
     expect(saved.saIdNumber).toBe('');
@@ -101,11 +103,12 @@ describe('Elite Taxi registration', () => {
       saIdNumber: '8505055002083',
       servicesRequested: ['LOCAL', 'LONG_DISTANCE', 'WORK'],
       fleetSize: 4,
+      ...EXPLICIT_TAXI_CONSENT,
     });
     const fleet = await db.get('taxi_fleets', 'fleet-1');
     expect(fleet?.businessName).toBe('Naidoo Taxi CC');
     const vehicle = await taxi.addVehicle(db, 'fleet-1', {
-      registration: 'XYZ789NW',
+      registration: 'XYZ789NW', year: '2019',
       capacity: 14,
       makeModel: 'Toyota Quantum',
       servicesEligible: ['LOCAL', 'WORK'],
@@ -128,6 +131,7 @@ describe('Elite Taxi registration', () => {
         phone: '0730000009',
         email: 'noid@example.com',
         servicesRequested: ['LOCAL'],
+        ...EXPLICIT_TAXI_CONSENT,
       })
     ).rejects.toMatchObject({ code: 'IDENTITY_REQUIRED' });
     await expect(
@@ -138,6 +142,7 @@ describe('Elite Taxi registration', () => {
         email: 'bad@example.com',
         saIdNumber: '8001015009088',
         servicesRequested: ['LOCAL'],
+        ...EXPLICIT_TAXI_CONSENT,
       })
     ).rejects.toMatchObject({ code: 'SA_ID_CHECKSUM' });
   });
@@ -151,6 +156,7 @@ describe('Elite Taxi registration', () => {
       email: 'lock@example.com',
       saIdNumber: '8001015009087',
       servicesRequested: ['LOCAL'],
+      ...EXPLICIT_TAXI_CONSENT,
     });
     const row = await db.get('taxi_operators', 'op-lock');
     await db.set('taxi_operators', 'op-lock', { ...row, documents: { ...(row?.documents ?? {}), identity: 'VERIFIED' } });
@@ -162,6 +168,7 @@ describe('Elite Taxi registration', () => {
         email: 'lock@example.com',
         saIdNumber: '9002025001089',
         servicesRequested: ['LOCAL'],
+        ...EXPLICIT_TAXI_CONSENT,
       })
     ).rejects.toMatchObject({ code: 'IDENTITY_LOCKED' });
     expect((await db.get('identity_private', 'op-lock'))?.number).toBe('8001015009087');

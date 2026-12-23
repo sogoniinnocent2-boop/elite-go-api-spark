@@ -6,6 +6,7 @@
 import crypto from 'crypto';
 import { FieldValue } from 'firebase-admin/firestore';
 import { db, admin } from '../config/firebase';
+import { collectAll, countOf, ScanCeilingExceeded } from './firestoreScan';
 
 export const OFFER_OUTCOMES = [
   'OFFERED',
@@ -84,7 +85,7 @@ export async function recordCampaignProgressOnTripCompletion(params: {
   skipped: Array<{ campaignId: string; reason: string }>;
 }> {
   const { driverUid, tripId, completedAt } = params;
-  const campaignsSnap = await db.collection('driverCampaigns').where('isActive', '==', true).limit(50).get();
+  const campaignsSnap = await (async () => ({ docs: await collectAll(db.collection('driverCampaigns').where('isActive', '==', true), { label: 'active-campaigns', ceiling: 5_000 }) }))();
   const processed: Array<{ campaignId: string; status: string; completedCount: number }> = [];
   const skipped: Array<{ campaignId: string; reason: string }> = [];
 
@@ -206,13 +207,9 @@ export async function evaluateReferralEligibility(referredUid: string): Promise<
     user.verificationStatus === 'APPROVED' &&
     (user.role === 'DRIVER' || attr.role === 'DRIVER');
 
-  const completedSnap = await db
-    .collection('trips')
-    .where('driverUid', '==', referredUid)
-    .where('status', '==', 'COMPLETED')
-    .limit(50)
-    .get();
-  const completedCount = completedSnap.size;
+  const completedCount = await countOf(
+    db.collection('trips').where('driverUid', '==', referredUid).where('status', '==', 'COMPLETED')
+  );
 
   const rulesSnap = await db.collection('referralRewardRules').where('isActive', '==', true).limit(5).get();
   const rule = rulesSnap.empty ? null : rulesSnap.docs[0].data();
@@ -684,28 +681,36 @@ export function computeAcceptanceRateFromOffers(
 
 export async function getPerformanceFromOfferHistory(driverUid: string) {
   const since = Date.now() - PERFORMANCE_WINDOW_MS;
-  const offerSnap = await db
-    .collection('driverOfferEvents')
-    .where('driverUid', '==', driverUid)
-    .where('updatedAt', '>=', since)
-    .limit(500)
-    .get()
-    .catch(async () => {
-      // Fallback without composite index
-      const all = await db
-        .collection('driverOfferEvents')
-        .where('driverUid', '==', driverUid)
-        .limit(500)
-        .get();
-      return {
-        docs: all.docs.filter((d) => (d.data().updatedAt ?? 0) >= since),
-      };
-    });
+  // Every offer of the window (was: any 500, so a busy driver's acceptance rate was computed on an arbitrary subset).
+  const offerSnap = {
+    docs: await collectAll(db.collection('driverOfferEvents').where('driverUid', '==', driverUid).where('updatedAt', '>=', since), {
+      label: 'driver-offer-events-window',
+      ceiling: 20_000,
+    }).catch(async (err) => {
+      if (err instanceof ScanCeilingExceeded) throw err;
+      // Fallback without the composite index: the driver's offers, filtered to the window in memory.
+      const all = await collectAll(db.collection('driverOfferEvents').where('driverUid', '==', driverUid), {
+        label: 'driver-offer-events-noindex',
+        ceiling: 20_000,
+      });
+      return all.filter((d) => (d.data().updatedAt ?? 0) >= since);
+    }),
+  };
 
   const events = offerSnap.docs.map((d) => d.data() as any);
   const acceptance = computeAcceptanceRateFromOffers(events);
 
-  const tripsSnap = await db.collection('trips').where('driverUid', '==', driverUid).limit(200).get();
+  // EVERY trip of the driver (was: any 200 of any status, so completed-trip counts used for Bronze/Silver/Gold were wrong
+  // for anyone with more than 200 trips). Only the fields used below are downloaded.
+  const tripsSnap = {
+    docs: await collectAll(
+      db
+        .collection('trips')
+        .where('driverUid', '==', driverUid)
+        .select('driverUid', 'status', 'cancelledBy', 'passengerRating', 'acceptedAt', 'arrivedAt'),
+      { label: 'driver-performance-trips', ceiling: 50_000 }
+    ),
+  };
   let completed = 0;
   let cancelledByDriver = 0;
   let ratingSum = 0;
@@ -840,8 +845,9 @@ export async function confirmDriverDocumentUpload(params: {
     throw new Error('Driver not found');
   }
   if (params.documentType === 'VEHICLE') {
-    const { vehicleYearBlocksOnline } = await import('./vehiclePolicy');
-    const block = vehicleYearBlocksOnline(userSnap.data()?.vehicleInfo);
+    const { resolveMinVehicleYear, vehicleYearBlocksOnline } = await import('./vehiclePolicy');
+    const minVehicleYear = await resolveMinVehicleYear();
+    const block = vehicleYearBlocksOnline(userSnap.data()?.vehicleInfo, minVehicleYear);
     if (block) throw new Error(block);
   }
   const prevVerification = userSnap.data()?.verificationStatus ?? 'PENDING';
@@ -935,8 +941,9 @@ export async function adminReviewDriverDocument(params: {
 
   if (decision === 'APPROVED') {
     if (keys.includes('vehicle')) {
-      const { vehicleYearBlocksOnline } = await import('./vehiclePolicy');
-      const block = vehicleYearBlocksOnline(user.vehicleInfo);
+      const { resolveMinVehicleYear, vehicleYearBlocksOnline } = await import('./vehiclePolicy');
+      const minVehicleYear = await resolveMinVehicleYear();
+      const block = vehicleYearBlocksOnline(user.vehicleInfo, minVehicleYear);
       if (block) throw new Error(`FAILED_PRECONDITION: ${block}`);
     }
     if (keys.includes('identity')) {
@@ -1069,19 +1076,22 @@ export async function adminReviewDriverDocument(params: {
   };
 }
 
-export async function listPendingDocumentReviews(limitN = 50) {
-  const snap = await db
+export async function listPendingDocumentReviews(limitN = Number.MAX_SAFE_INTEGER) {
+  // Complete queue (was: any `limitN` rows, or only the first 200 drivers when the index was missing).
+  const pendingQuery = db
     .collection('users')
     .where('role', '==', 'DRIVER')
-    .where('documentReview.overallStatus', '==', 'PENDING_REVIEW')
-    .limit(limitN)
-    .get()
-    .catch(async () => {
-      const all = await db.collection('users').where('role', '==', 'DRIVER').limit(200).get();
-      return {
-        docs: all.docs.filter((d) => d.data()?.documentReview?.overallStatus === 'PENDING_REVIEW'),
-      };
-    });
+    .where('documentReview.overallStatus', '==', 'PENDING_REVIEW');
+  let pendingDocs: FirebaseFirestore.QueryDocumentSnapshot[];
+  try {
+    pendingDocs = await collectAll(pendingQuery, { label: 'pending-document-reviews' });
+  } catch (err) {
+    if (err instanceof ScanCeilingExceeded) throw err;
+    pendingDocs = (await collectAll(db.collection('users').where('role', '==', 'DRIVER'), { label: 'pending-document-reviews-fallback' })).filter(
+      (d) => d.data()?.documentReview?.overallStatus === 'PENDING_REVIEW'
+    );
+  }
+  const snap = { docs: pendingDocs.slice(0, Math.max(1, limitN)) };
 
   return snap.docs.map((d) => {
     const u = d.data();

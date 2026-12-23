@@ -58,9 +58,17 @@ export function paymentConfirmationOf(trip: Record<string, any>): PaymentConfirm
   }
 
   if (rail === 'CASH') {
-    return completed
-      ? { state: 'CASH_COLLECTED', sandbox: false, label: 'Cash collected by the driver' }
-      : { state: 'CASH_DUE', sandbox: false, label: 'Pay the driver in cash at drop-off' };
+    // COMPLETED alone is not cash collection — driver must confirm CASH_COLLECTED.
+    if (status === 'CASH_COLLECTED' || trip.cashCollectedAt != null) {
+      return { state: 'CASH_COLLECTED', sandbox: false, label: 'Cash collected by the driver' };
+    }
+    return {
+      state: 'CASH_DUE',
+      sandbox: false,
+      label: completed
+        ? 'Trip completed — cash collection not yet confirmed by the driver'
+        : 'Pay the driver in cash at drop-off',
+    };
   }
 
   if (rail === 'ELITE_PAY') {
@@ -79,6 +87,26 @@ export function paymentConfirmationOf(trip: Record<string, any>): PaymentConfirm
   }
   if (FAILED.has(status)) return { state: 'FAILED', sandbox, label: `${RAIL_LABEL[rail]} payment failed` };
   return { state: 'PENDING', sandbox, label: `Awaiting verified ${RAIL_LABEL[rail]} payment` };
+}
+
+export type ReceiptKind = 'UNPAID' | 'SANDBOX_PAID' | 'PAID';
+
+/**
+ * Whether a trip receipt may be presented as paid. Cash needs the driver's collection confirmation
+ * (COMPLETED alone never counts); every other rail needs a provider, wallet or refund status.
+ */
+export function receiptKindOf(trip: Record<string, any>): ReceiptKind {
+  const status = String(trip.paymentStatus ?? '').toUpperCase();
+  const cashCollected = paymentConfirmationOf(trip).state === 'CASH_COLLECTED';
+  const statusConfirmed = PROVIDER_PAID.has(status) || REFUNDED.has(status) || PARTIALLY_REFUNDED.has(status);
+  if (!cashCollected && !statusConfirmed) return 'UNPAID';
+  const sandbox =
+    status.includes('SANDBOX') ||
+    status === 'PAYSTACK_TEST_SUCCESS' ||
+    trip.paymentSandbox === true ||
+    // Elite Pay tokens are bought with Paystack test cards until live charging is authorised.
+    (paymentRailOf(trip) === 'ELITE_PAY' && !LIVE_CHARGING_ENABLED);
+  return sandbox ? 'SANDBOX_PAID' : 'PAID';
 }
 
 export function isPaymentConfirmed(c: PaymentConfirmation): boolean {

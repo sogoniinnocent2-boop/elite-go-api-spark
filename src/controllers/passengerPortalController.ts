@@ -24,6 +24,17 @@ export async function providers(req: AuthenticatedRequest, res: Response) {
   res.status(200).json(portal.getProviderStatus());
 }
 
+export async function listTrips(req: AuthenticatedRequest, res: Response) {
+  try {
+    const limitRaw = Number(req.query?.limit ?? 20);
+    const limit = Number.isFinite(limitRaw) ? limitRaw : 20;
+    const trips = await portal.listPassengerTrips(req.uid!, limit);
+    res.status(200).json({ trips });
+  } catch (e: any) {
+    mapErr(e, res);
+  }
+}
+
 /**
  * Privacy-preserving nearby eligible drivers for Ride Now map markers.
  * Authenticated passengers only; never returns driver PII or Firebase uids.
@@ -238,7 +249,19 @@ export async function rateTrip(req: AuthenticatedRequest, res: Response) {
 
 export async function insights(req: AuthenticatedRequest, res: Response) {
   try {
-    res.status(200).json(await portal.getJourneyInsights(req.uid!));
+    const limitRaw = req.query.limit != null ? Number(req.query.limit) : undefined;
+    const sinceRaw = req.query.sinceCreatedAt != null ? Number(req.query.sinceCreatedAt) : undefined;
+    const beforeRaw = req.query.beforeCreatedAt != null ? Number(req.query.beforeCreatedAt) : undefined;
+    const beforeTripId =
+      typeof req.query.beforeTripId === 'string' ? req.query.beforeTripId : undefined;
+    res.status(200).json(
+      await portal.getJourneyInsights(req.uid!, {
+        limit: Number.isFinite(limitRaw as number) ? (limitRaw as number) : undefined,
+        sinceCreatedAt: Number.isFinite(sinceRaw as number) ? (sinceRaw as number) : null,
+        beforeCreatedAt: Number.isFinite(beforeRaw as number) ? (beforeRaw as number) : null,
+        beforeTripId: beforeTripId || null,
+      })
+    );
   } catch (e: any) {
     mapErr(e, res);
   }
@@ -278,6 +301,26 @@ export async function createSupport(req: AuthenticatedRequest, res: Response) {
   }
 }
 
+/** POST /passenger/vehicle-defects — structured vehicle condition report. */
+export async function reportVehicleDefect(req: AuthenticatedRequest, res: Response) {
+  try {
+    const { reportVehicleDefect: report } = await import('../services/vehicleDefectReportService');
+    const result = await report({
+      passengerUid: req.uid!,
+      tripId: req.body.tripId ? String(req.body.tripId) : undefined,
+      defectType: String(req.body.defectType || ''),
+      description: String(req.body.description || ''),
+      photoPaths: Array.isArray(req.body.photoPaths) ? req.body.photoPaths.map(String) : undefined,
+      idempotencyKey: req.body.idempotencyKey
+        ? String(req.body.idempotencyKey)
+        : req.header('Idempotency-Key') || undefined,
+    });
+    res.status(201).json(result);
+  } catch (e: any) {
+    mapErr(e, res);
+  }
+}
+
 export async function listSafetyCategories(_req: AuthenticatedRequest, res: Response) {
   try {
     const { listSafetyReportCategoriesPayload } = await import('../safety/safetyReportCategories');
@@ -290,6 +333,20 @@ export async function listSafetyCategories(_req: AuthenticatedRequest, res: Resp
 export async function listSupport(req: AuthenticatedRequest, res: Response) {
   try {
     res.status(200).json({ cases: await portal.listSupportCases(req.uid!) });
+  } catch (e: any) {
+    mapErr(e, res);
+  }
+}
+
+export async function followUpSupport(req: AuthenticatedRequest, res: Response) {
+  try {
+    const result = await portal.addSupportCaseFollowUp(
+      req.uid!,
+      String(req.params.caseId || ''),
+      String(req.body?.message || ''),
+      req.body?.idempotencyKey ? String(req.body.idempotencyKey) : req.header('Idempotency-Key') || undefined
+    );
+    res.status(200).json(result);
   } catch (e: any) {
     mapErr(e, res);
   }

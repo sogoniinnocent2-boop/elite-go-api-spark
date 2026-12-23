@@ -11,8 +11,8 @@ import {
 } from '../src/services/tripLifecycle';
 import { seedCompliantEliteDriver } from './fixtures/eliteDriver';
 import { setRoadRouteProviderForTests } from '../src/services/pricing/pricingRuntime';
-
-let firestoreReady = false;
+import { requireFirestoreEmulator } from './helpers/requireEmulator';
+import { mintHttpFareQuote } from './helpers/mintHttpFareQuote';
 
 describe('Trip lifecycle helpers', () => {
   test('generateSecurePickupPin returns 4 digits', () => {
@@ -97,91 +97,73 @@ describe('Trip API happy/unhappy paths with mock tokens', () => {
   afterAll(() => setRoadRouteProviderForTests(null));
 
   beforeAll(async () => {
-    try {
-      await Promise.race([
-        db.collection('_health').doc('tripLifecycle').set({ at: Date.now() }, { merge: true }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('firestore-timeout')), 4000)),
-      ]);
-      firestoreReady = true;
-    } catch {
-      firestoreReady = false;
-      console.warn('[tripLifecycle.test] Firestore emulator unavailable; integration flow tests will be skipped.');
-      return;
-    }
+    await requireFirestoreEmulator('tripLifecycle.test.ts');
     // Cancel any leftover active trips for all test accounts from previous runs
     // so that createTripRequest does not reject with FAILED_PRECONDITION.
     for (const uid of [passenger, 'other-passenger']) {
-      try {
-        const snap = await db.collection('trips')
-          .where('passengerUid', '==', uid)
-          .get();
-        if (!snap.empty) {
-          const batch = db.batch();
-          snap.docs.forEach(doc => {
-            const status = doc.data().status;
-            if (['REQUESTED', 'ACCEPTED', 'ARRIVED', 'IN_PROGRESS'].includes(status)) {
-              batch.update(doc.ref, { status: 'CANCELLED', cancellationReason: 'test-cleanup' });
-            }
-          });
-          await batch.commit();
-        }
-      } catch { /* emulator may be offline */ }
+      const snap = await db.collection('trips')
+        .where('passengerUid', '==', uid)
+        .get();
+      if (!snap.empty) {
+        const batch = db.batch();
+        snap.docs.forEach(doc => {
+          const status = doc.data().status;
+          if (['REQUESTED', 'ACCEPTED', 'ARRIVED', 'IN_PROGRESS'].includes(status)) {
+            batch.update(doc.ref, { status: 'CANCELLED', cancellationReason: 'test-cleanup' });
+          }
+        });
+        await batch.commit();
+      }
     }
 
-    try {
-      await db.collection('users').doc(passenger).set({
-        role: 'PASSENGER',
-        fullName: 'Stage3 Passenger',
-        email: 'p@example.com'
-      });
-      await seedCompliantEliteDriver(driver, {
-        isOnline: true,
-        fullName: 'Stage3 Driver',
-        email: 'd@example.com'
-      });
-      await seedCompliantEliteDriver(otherDriver, {
-        isOnline: true,
-        fullName: 'Stage3 Other Driver',
-        email: 'd2@example.com'
-      });
-      await db.collection('users').doc('driver-offline').set({
-        role: 'DRIVER',
-        verificationStatus: 'APPROVED',
-        isOnline: false
-      });
-      await db.collection('users').doc('driver-pending').set({
-        role: 'DRIVER',
-        verificationStatus: 'PENDING',
-        isOnline: true
-      });
-    } catch {
-      // emulator may be offline
-    }
+    await db.collection('users').doc(passenger).set({
+      role: 'PASSENGER',
+      fullName: 'Stage3 Passenger',
+      email: 'p@example.com'
+    });
+    await seedCompliantEliteDriver(driver, {
+      isOnline: true,
+      fullName: 'Stage3 Driver',
+      email: 'd@example.com'
+    });
+    await seedCompliantEliteDriver(otherDriver, {
+      isOnline: true,
+      fullName: 'Stage3 Other Driver',
+      email: 'd2@example.com'
+    });
+    await db.collection('users').doc('driver-offline').set({
+      role: 'DRIVER',
+      verificationStatus: 'APPROVED',
+      isOnline: false
+    });
+    await db.collection('users').doc('driver-pending').set({
+      role: 'DRIVER',
+      verificationStatus: 'PENDING',
+      isOnline: true
+    });
   });
 
   test('create → accept → arrive → bad pin → good pin → complete', async () => {
-    if (!firestoreReady) return;
+    const pickupLocation = { address: 'Sandton City', latitude: -26.1076, longitude: 28.0567 };
+    const destination = { address: 'OR Tambo', latitude: -26.1367, longitude: 28.2411 };
+    const fareQuoteId = await mintHttpFareQuote(app, passenger, pickupLocation, destination);
     const create = await request(app)
       .post('/api/v1/trips')
       .set('Authorization', `Bearer mock-token-${passenger}`)
       .send({
-        pickupLocation: { address: 'Sandton City', latitude: -26.1076, longitude: 28.0567 },
-        destination: { address: 'OR Tambo', latitude: -26.1367, longitude: 28.2411 },
-        fareEstimate: 300,
-        routeIsEstimated: true,
+        pickupLocation,
+        destination,
+        fareQuoteId,
+        routeIsEstimated: false,
         idempotencyKey: `stage3-${Date.now()}`
       });
-
-    if (create.status === 500) {
-      console.warn('Skipping emulator-dependent trip flow; Firestore emulator offline');
-      return;
-    }
 
     expect([200, 201]).toContain(create.status);
     expect(create.body.tripId).toBeTruthy();
     expect(create.body.pickupPin).toMatch(/^\d{4}$/);
     const tripId = create.body.tripId;
     const pin = create.body.pickupPin;
+    const bookedFare = (await db.collection('trips').doc(tripId).get()).data()?.fareEstimate;
 
     const offlineAccept = await request(app)
       .post(`/api/v1/trips/${tripId}/accept`)
@@ -255,24 +237,25 @@ describe('Trip API happy/unhappy paths with mock tokens', () => {
       .send({});
     expect(complete.status).toBe(200);
     expect(complete.body.status).toBe('COMPLETED');
-    expect(complete.body.finalFare).toBe(300);
+    expect(complete.body.finalFare).toBe(bookedFare);
     expect(complete.body.currency).toBe('ZAR');
 
     const tripSnap = await db.collection('trips').doc(tripId).get();
     expect(tripSnap.data()).not.toHaveProperty('pickupPinHash');
     expect(tripSnap.data()).not.toHaveProperty('pickupPin');
     expect(tripSnap.data()?.pinAttempts).toBe(0);
-    expect(tripSnap.data()?.receipt?.finalFare).toBe(300);
+    expect(tripSnap.data()?.receipt?.finalFare).toBe(bookedFare);
   });
 
   test('idempotency key returns same trip for owner and isolates other passengers', async () => {
-    if (!firestoreReady) return;
     const key = `idemp-owner-${Date.now()}`;
+    const pickupLocation = { address: 'Rosebank Mall', latitude: -26.146, longitude: 28.043 };
+    const destination = { address: 'Sandton City', latitude: -26.1076, longitude: 28.0567 };
     const payload = {
-      pickupLocation: { address: 'Rosebank Mall', latitude: -26.146, longitude: 28.043 },
-      destination: { address: 'Sandton City', latitude: -26.1076, longitude: 28.0567 },
-      fareEstimate: 95,
-      routeIsEstimated: true,
+      pickupLocation,
+      destination,
+      fareQuoteId: await mintHttpFareQuote(app, passenger, pickupLocation, destination),
+      routeIsEstimated: false,
       idempotencyKey: key
     };
 
@@ -280,11 +263,6 @@ describe('Trip API happy/unhappy paths with mock tokens', () => {
       .post('/api/v1/trips')
       .set('Authorization', `Bearer mock-token-${passenger}`)
       .send(payload);
-
-    if (first.status === 500) {
-      console.warn('Skipping idempotency test; Firestore emulator offline');
-      return;
-    }
 
     expect([200, 201]).toContain(first.status);
     expect(first.body.isExisting).toBe(false);
@@ -301,10 +279,14 @@ describe('Trip API happy/unhappy paths with mock tokens', () => {
 
     // Terminal trips with the same key must not be replayed — allow a fresh booking.
     await db.collection('trips').doc(first.body.tripId).update({ status: 'CANCELLED' });
+    const afterCancelPayload = {
+      ...payload,
+      fareQuoteId: await mintHttpFareQuote(app, passenger, pickupLocation, destination),
+    };
     const afterCancel = await request(app)
       .post('/api/v1/trips')
       .set('Authorization', `Bearer mock-token-${passenger}`)
-      .send(payload);
+      .send(afterCancelPayload);
     expect([200, 201]).toContain(afterCancel.status);
     expect(afterCancel.body.isExisting).toBe(false);
     expect(afterCancel.body.tripId).not.toBe(first.body.tripId);
@@ -318,7 +300,10 @@ describe('Trip API happy/unhappy paths with mock tokens', () => {
     const other = await request(app)
       .post('/api/v1/trips')
       .set('Authorization', 'Bearer mock-token-other-passenger')
-      .send(payload);
+      .send({
+        ...payload,
+        fareQuoteId: await mintHttpFareQuote(app, 'other-passenger', pickupLocation, destination),
+      });
     expect([200, 201]).toContain(other.status);
     expect(other.body.tripId).not.toBe(first.body.tripId);
     expect(other.body.tripId).not.toBe(afterCancel.body.tripId);
@@ -329,15 +314,16 @@ describe('Trip API happy/unhappy paths with mock tokens', () => {
   });
 
   test('trip edit enforces owner-only and applies immediately before assignment', async () => {
-    if (!firestoreReady) return;
+    const pickupLocation = { address: 'Rosebank Mall', latitude: -26.146, longitude: 28.043 };
+    const destination = { address: 'Sandton City', latitude: -26.1076, longitude: 28.0567 };
     const create = await request(app)
       .post('/api/v1/trips')
       .set('Authorization', `Bearer mock-token-${passenger}`)
       .send({
-        pickupLocation: { address: 'Rosebank Mall', latitude: -26.146, longitude: 28.043 },
-        destination: { address: 'Sandton City', latitude: -26.1076, longitude: 28.0567 },
-        fareEstimate: 120,
-        routeIsEstimated: true,
+        pickupLocation,
+        destination,
+        fareQuoteId: await mintHttpFareQuote(app, passenger, pickupLocation, destination),
+        routeIsEstimated: false,
         idempotencyKey: `edit-preassign-${Date.now()}`
       });
     expect([200, 201]).toContain(create.status);
@@ -376,15 +362,16 @@ describe('Trip API happy/unhappy paths with mock tokens', () => {
   });
 
   test('trip edit requires assigned driver approval for material changes and resolves idempotently', async () => {
-    if (!firestoreReady) return;
+    const pickupLocation = { address: 'Sandton', latitude: -26.1076, longitude: 28.0567 };
+    const destination = { address: 'Fourways', latitude: -26.0178, longitude: 28.0058 };
     const create = await request(app)
       .post('/api/v1/trips')
       .set('Authorization', `Bearer mock-token-${passenger}`)
       .send({
-        pickupLocation: { address: 'Sandton', latitude: -26.1076, longitude: 28.0567 },
-        destination: { address: 'Fourways', latitude: -26.0178, longitude: 28.0058 },
-        fareEstimate: 210,
-        routeIsEstimated: true,
+        pickupLocation,
+        destination,
+        fareQuoteId: await mintHttpFareQuote(app, passenger, pickupLocation, destination),
+        routeIsEstimated: false,
         idempotencyKey: `edit-assigned-${Date.now()}`
       });
     expect([200, 201]).toContain(create.status);
@@ -440,15 +427,16 @@ describe('Trip API happy/unhappy paths with mock tokens', () => {
   });
 
   test('trip edit blocks conflicting pending edits and disallowed accepted-stage fields', async () => {
-    if (!firestoreReady) return;
+    const pickupLocation = { address: 'Bryanston', latitude: -26.055, longitude: 28.028 };
+    const destination = { address: 'Sandton', latitude: -26.1076, longitude: 28.0567 };
     const create = await request(app)
       .post('/api/v1/trips')
       .set('Authorization', `Bearer mock-token-${passenger}`)
       .send({
-        pickupLocation: { address: 'Bryanston', latitude: -26.055, longitude: 28.028 },
-        destination: { address: 'Sandton', latitude: -26.1076, longitude: 28.0567 },
-        fareEstimate: 130,
-        routeIsEstimated: true,
+        pickupLocation,
+        destination,
+        fareQuoteId: await mintHttpFareQuote(app, passenger, pickupLocation, destination),
+        routeIsEstimated: false,
         idempotencyKey: `edit-conflict-${Date.now()}`
       });
     expect([200, 201]).toContain(create.status);

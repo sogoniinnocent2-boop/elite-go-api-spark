@@ -6,6 +6,7 @@
 
 import { db } from '../config/firebase';
 import { FieldValue } from 'firebase-admin/firestore';
+import { recordGpsIntegrityEvent } from './fraudSignalService';
 
 const ACTIVE = new Set(['ACCEPTED', 'ARRIVED', 'IN_PROGRESS']);
 const MAX_ACCURACY_M = 75;
@@ -198,7 +199,26 @@ export function assertNotOutdatedSample(
   }
 }
 
+/**
+ * Publishes a location update. Behaviour is unchanged; a rejection that looks like spoofing is also
+ * recorded (best effort) as an Elite Shield signal. Recording never alters the response.
+ */
 export async function publishDriverTripLocation(
+  driverUid: string,
+  tripId: string,
+  ping: DriverLocationPing
+) {
+  try {
+    return await publishDriverTripLocationInner(driverUid, tripId, ping);
+  } catch (error) {
+    if (error instanceof DriverTripLocationError) {
+      void recordGpsIntegrityEvent({ driverUid, tripId, code: error.code });
+    }
+    throw error;
+  }
+}
+
+async function publishDriverTripLocationInner(
   driverUid: string,
   tripId: string,
   ping: DriverLocationPing

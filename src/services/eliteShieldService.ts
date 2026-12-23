@@ -15,6 +15,7 @@ import { db } from '../config/firebase';
 import { logAdminAction } from '../audit/auditLogger';
 import { IDENTITY_COLLECTION, maskedIdentityView } from './identityService';
 import { todayJohannesburg } from '../validation/identity';
+import { collectAll, countOf } from './firestoreScan';
 
 export const SHIELD_FINDINGS = 'elite_shield_findings';
 export const SHIELD_DOCUMENTS = 'elite_shield_documents';
@@ -310,7 +311,7 @@ export async function getSubjectTrustPassport(uid: string) {
   let taxiOperatingStatus = '';
 
   // Taxi vehicles owned or assigned — compliance history stays linked by vehicle id.
-  const vehicleSnaps = await db.collection('taxi_vehicles').where('ownerUid', '==', uid).limit(20).get();
+  const vehicleSnaps = { docs: await collectAll(db.collection('taxi_vehicles').where('ownerUid', '==', uid), { label: 'shield-owner-vehicles', ceiling: 20000 }) };
   const vehicles = vehicleSnaps.docs.map((d) => ({ id: d.id, ...d.data() }));
   const certified = vehicles.find(
     (v: any) => v.freshCertified === true && String(v.operatingStatus).toUpperCase() === 'FRESH_CERTIFIED'
@@ -331,7 +332,6 @@ export async function getSubjectTrustPassport(uid: string) {
     .collection(SHIELD_FINDINGS)
     .where('subjectUid', '==', uid)
     .where('resolutionStatus', 'in', ['OPEN', 'REVIEW_REQUIRED'])
-    .limit(30)
     .get()
     .catch(() => null);
 
@@ -340,7 +340,7 @@ export async function getSubjectTrustPassport(uid: string) {
   if (openFindings) {
     findings = openFindings.docs.map((d) => d.data());
   } else {
-    const all = await db.collection(SHIELD_FINDINGS).where('subjectUid', '==', uid).limit(50).get();
+    const all = { docs: await collectAll(db.collection(SHIELD_FINDINGS).where('subjectUid', '==', uid), { label: 'shield-findings-of-subject', ceiling: 20_000 }) };
     findings = all.docs
       .map((d) => d.data())
       .filter((f) => ['OPEN', 'REVIEW_REQUIRED'].includes(String(f.resolutionStatus || f.status)));
@@ -374,15 +374,16 @@ export async function getSubjectTrustPassport(uid: string) {
 
 /** Scan existing records and upsert explainable risk findings. */
 export async function runShieldRiskScan(params: { adminUid: string; limit?: number }) {
-  const limit = Math.min(Math.max(params.limit ?? 200, 1), 500);
+  // params.limit is accepted for API compatibility only: risk scans now read every record (see collectAll below).
   const today = todayJohannesburg();
   const now = Date.now();
   const created: ShieldFinding[] = [];
 
   // Duplicate identity fingerprints from identity_private (API-only collection).
-  const idSnap = await db.collection(IDENTITY_COLLECTION).limit(limit).get();
+  // Duplicate detection must see EVERY record: a duplicate pair split across a page boundary would be missed.
+  const idDocs = await collectAll(db.collection(IDENTITY_COLLECTION), { label: 'shield:identity' });
   const byFp = new Map<string, string[]>();
-  for (const doc of idSnap.docs) {
+  for (const doc of idDocs) {
     const d = doc.data() || {};
     const number = String(d.number || '');
     const documentType = String(d.documentType || '');
@@ -411,8 +412,8 @@ export async function runShieldRiskScan(params: { adminUid: string; limit?: numb
     created.push(finding);
   }
 
-  const drivers = await db.collection('users').where('role', '==', 'DRIVER').limit(limit).get();
-  for (const doc of drivers.docs) {
+  const driverDocs = await collectAll(db.collection('users').where('role', '==', 'DRIVER'), { label: 'shield:drivers' });
+  for (const doc of driverDocs) {
     const user = { uid: doc.id, ...doc.data() } as Record<string, any>;
     const licenceInfo = user.licenceInfo ?? {};
     const vehicle = user.vehicleInfo ?? {};
@@ -514,7 +515,7 @@ export async function runShieldRiskScan(params: { adminUid: string; limit?: numb
 
   // Duplicate / conflicting vehicle registrations (elite drivers)
   const regMap = new Map<string, string[]>();
-  for (const doc of drivers.docs) {
+  for (const doc of driverDocs) {
     const reg = String(doc.data()?.vehicleInfo?.registrationNumber || '')
       .toUpperCase()
       .replace(/\s+/g, '');
@@ -544,9 +545,9 @@ export async function runShieldRiskScan(params: { adminUid: string; limit?: numb
   }
 
   // Taxi vehicles awaiting Fresh Certification
-  const taxiVeh = await db.collection('taxi_vehicles').limit(limit).get().catch(() => null);
-  if (taxiVeh) {
-    for (const doc of taxiVeh.docs) {
+  const taxiVeh = await collectAll(db.collection('taxi_vehicles'), { label: 'shield:taxiVehicles' });
+  {
+    for (const doc of taxiVeh) {
       const v = doc.data() || {};
       const status = String(v.operatingStatus || '');
       if (status === 'FRESH_CERTIFIED' && v.freshCertified === true) continue;
@@ -571,10 +572,10 @@ export async function runShieldRiskScan(params: { adminUid: string; limit?: numb
   }
 
   // Operating discs nearing expiry / expired
-  const discs = await db.collection('operatingDiscs').limit(limit).get().catch(() => null);
-  if (discs) {
+  const discDocs = await collectAll(db.collection('operatingDiscs'), { label: 'shield:discs' });
+  {
     const in60 = now + 60 * 24 * 60 * 60 * 1000;
-    for (const doc of discs.docs) {
+    for (const doc of discDocs) {
       const d = doc.data() || {};
       const expiresAt = Number(d.expiresAt || 0);
       if (!expiresAt) continue;
@@ -656,10 +657,11 @@ export async function getShieldOverview() {
     criticalSnap,
     auditSnap,
   ] = await Promise.all([
-    db.collection('elite_scans').where('reviewStatus', '==', 'AWAITING_MANUAL_REVIEW').limit(100).get(),
-    db.collection('users').where('identityVerificationStatus', '==', 'PENDING_REVIEW').limit(100).get(),
-    db.collection(SHIELD_FINDINGS).where('resolutionStatus', '==', 'OPEN').limit(200).get().catch(() => null),
-    db.collection(SHIELD_FINDINGS).where('severity', '==', 'CRITICAL').limit(100).get().catch(() => null),
+    // Queue sizes are exact server-side counts / full reads (was: capped at 100 / 200, so a long queue looked short).
+    countOf(db.collection('elite_scans').where('reviewStatus', '==', 'AWAITING_MANUAL_REVIEW')).then((n) => ({ size: n })),
+    countOf(db.collection('users').where('identityVerificationStatus', '==', 'PENDING_REVIEW')).then((n) => ({ size: n })),
+    countOf(db.collection(SHIELD_FINDINGS).where('resolutionStatus', '==', 'OPEN')).then((n) => ({ size: n })).catch(() => null),
+    collectAll(db.collection(SHIELD_FINDINGS).where('severity', '==', 'CRITICAL'), { label: 'shield-critical-findings', ceiling: 50_000 }).then((docs) => ({ docs })).catch(() => null),
     db.collection('admin_audit_logs').orderBy('timestamp', 'desc').limit(25).get().catch(() => null),
   ]);
 
@@ -674,7 +676,10 @@ export async function getShieldOverview() {
 
   // Expiry centre from registry
   const today = todayJohannesburg();
-  const docsSnap = await db.collection(SHIELD_DOCUMENTS).limit(200).get().catch(() => null);
+  // Every registered document is checked for expiry (was: the first 200, so later documents never counted as expiring).
+  const docsSnap = await collectAll(db.collection(SHIELD_DOCUMENTS), { label: 'shield-documents-expiry', ceiling: 100_000 })
+    .then((docs) => ({ docs }))
+    .catch(() => null);
   let expiringDocs = 0;
   let expiredDocs = 0;
   if (docsSnap) {
@@ -747,15 +752,16 @@ export async function listShieldFindings(filters: {
   else if (filters.severity) query = query.where('severity', '==', filters.severity);
   else if (filters.category) query = query.where('category', '==', filters.category);
 
-  const snap = await query.limit(limit).get();
-  let items = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-  if (filters.category && filters.status) {
-    items = items.filter((i: any) => i.category === filters.category);
-  }
-  if (filters.severity && filters.status) {
-    items = items.filter((i: any) => i.severity === filters.severity);
-  }
-  return { items, count: items.length };
+  // Only one filter is pushed to Firestore (no composite indexes); the rest are applied here. The pushed query is read in
+  // FULL before the remaining filters run (was: one arbitrary page first, so a combined filter could hide matching findings).
+  const docs = await collectAll(query, { label: 'shield-findings-list', ceiling: 50_000 });
+  let items = docs.map((d) => ({ id: d.id, ...d.data() }));
+  if (filters.category) items = items.filter((i: any) => i.category === filters.category);
+  if (filters.severity) items = items.filter((i: any) => i.severity === filters.severity);
+  if (filters.status) items = items.filter((i: any) => (i.resolutionStatus || i.status) === filters.status);
+  const total = items.length;
+  items = items.slice(0, limit);
+  return { items, count: items.length, total, truncated: total > items.length };
 }
 
 export async function decideShieldFinding(params: {
@@ -787,6 +793,16 @@ export async function decideShieldFinding(params: {
       decidedAt: Date.now(),
       updatedAt: Date.now(),
       previousStatus: prev.status || null,
+      actionHistory: [
+        ...(Array.isArray(prev.actionHistory) ? prev.actionHistory : []),
+        {
+          action: params.decision,
+          actor: params.adminUid,
+          at: Date.now(),
+          note: why.slice(0, 500),
+          from: prev.status || null,
+        },
+      ].slice(-100),
     },
     { merge: true }
   );
@@ -803,8 +819,8 @@ export async function listDocumentRegistry(filters: { ownerUid?: string; categor
   let query: FirebaseFirestore.Query = db.collection(SHIELD_DOCUMENTS);
   if (filters.ownerUid) query = query.where('ownerUid', '==', filters.ownerUid);
   else if (filters.category) query = query.where('category', '==', filters.category);
-  const snap = await query.limit(limit).get();
-  return { items: snap.docs.map((d) => ({ id: d.id, ...d.data() })), count: snap.size };
+  const [snap, total] = await Promise.all([query.limit(limit).get(), countOf(query)]);
+  return { items: snap.docs.map((d) => ({ id: d.id, ...d.data() })), count: snap.size, total, truncated: total > snap.size };
 }
 
 export async function createShieldAppeal(params: {

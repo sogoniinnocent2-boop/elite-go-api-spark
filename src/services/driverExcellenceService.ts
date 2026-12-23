@@ -8,7 +8,17 @@
 
 import crypto from 'crypto';
 import { FieldValue } from 'firebase-admin/firestore';
+import type { Query, QueryDocumentSnapshot } from 'firebase-admin/firestore';
 import { db } from '../config/firebase';
+import { collectAll, countOf, scanAll } from './firestoreScan';
+import {
+  completePaged,
+  parsePageRequest,
+  readPage,
+  toPaged,
+  type PageRequest,
+  type Paged,
+} from './adminPagination';
 import { haversineKm, getDriverPreferences, inferTripCategory } from './driverPortalService';
 import { getWorkSessionSummary } from './driverExperienceService';
 import { sendNotificationToUser } from './notificationService';
@@ -227,10 +237,20 @@ export async function driverReplyFounderMessage(driverUid: string, messageId: st
   return getFounderMessageForDriver(driverUid, messageId);
 }
 
-export async function adminListFounderMessages(opts: { status?: string; q?: string }) {
-  const snap = await db.collection('founderMessages').limit(150).get();
-  let rows = snap.docs.map((d) => d.data());
-  if (opts.status) rows = rows.filter((r) => r.status === opts.status);
+export async function adminListFounderMessages(opts: { status?: string; q?: string; page?: PageRequest }): Promise<Paged<any>> {
+  let base: Query = db.collection('founderMessages');
+  if (opts.status) base = base.where('status', '==', opts.status);
+  let docs: QueryDocumentSnapshot[];
+  let paged: { hasMore: boolean; nextCursor: string | null; limit: number } | null = null;
+  if (opts.q) {
+    // A text search must look at EVERY message (a page-by-page search would miss matches on later pages).
+    docs = await collectAll(base, { label: 'founder-messages-search', ceiling: 50_000 });
+  } else {
+    const page = await readPage(base, opts.page ?? parsePageRequest({}, { limit: 150 }));
+    docs = page.docs;
+    paged = page;
+  }
+  let rows = docs.map((d) => d.data());
   if (opts.q) {
     const q = opts.q.toLowerCase();
     rows = rows.filter(
@@ -240,7 +260,7 @@ export async function adminListFounderMessages(opts: { status?: string; q?: stri
         String(r.driverUid || '').toLowerCase().includes(q)
     );
   }
-  return rows
+  const mapped = rows
     .map((x) => ({
       messageId: x.messageId,
       referenceNumber: x.referenceNumber,
@@ -255,6 +275,7 @@ export async function adminListFounderMessages(opts: { status?: string; q?: stri
       resolvedAt: x.resolvedAt,
     }))
     .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+  return paged ? toPaged(paged, mapped) : completePaged(mapped);
 }
 
 export async function adminGetFounderMessage(adminUid: string, messageId: string) {
@@ -361,23 +382,41 @@ export async function adminEscalateFounderMessage(adminUid: string, messageId: s
 }
 
 export async function founderInboxMetrics() {
-  const snap = await db.collection('founderMessages').limit(200).get();
-  const rows = snap.docs.map((d) => d.data());
-  const replied = rows.filter((r) => r.firstRepliedAt && r.createdAt);
-  const resolved = rows.filter((r) => r.resolvedAt && r.createdAt);
-  const avg = (vals: number[]) => (vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null);
-  return {
-    total: rows.length,
-    byStatus: {
-      RECEIVED: rows.filter((r) => r.status === 'RECEIVED').length,
-      OPEN: rows.filter((r) => r.status === 'OPEN').length,
-      IN_PROGRESS: rows.filter((r) => r.status === 'IN_PROGRESS').length,
-      AWAITING_DRIVER: rows.filter((r) => r.status === 'AWAITING_DRIVER').length,
-      RESOLVED: rows.filter((r) => r.status === 'RESOLVED').length,
+  // Whole collection, streamed in pages (never a capped sample): exact status counts via server-side aggregation and exact
+  // averages via a running sum, so the metrics stay correct beyond any page limit.
+  const col = db.collection('founderMessages');
+  const STATUSES = ['RECEIVED', 'OPEN', 'IN_PROGRESS', 'AWAITING_DRIVER', 'RESOLVED'] as const;
+  const [total, ...statusCounts] = await Promise.all([
+    countOf(col),
+    ...STATUSES.map((s) => countOf(col.where('status', '==', s))),
+  ]);
+  let firstReplySum = 0;
+  let firstReplyN = 0;
+  let resolutionSum = 0;
+  let resolutionN = 0;
+  await scanAll(
+    col,
+    (d) => {
+      const r = d.data();
+      if (r.firstRepliedAt && r.createdAt) {
+        firstReplySum += r.firstRepliedAt - r.createdAt;
+        firstReplyN += 1;
+      }
+      if (r.resolvedAt && r.createdAt) {
+        resolutionSum += r.resolvedAt - r.createdAt;
+        resolutionN += 1;
+      }
     },
-    avgFirstReplyMs: avg(replied.map((r) => r.firstRepliedAt - r.createdAt)),
-    avgResolutionMs: avg(resolved.map((r) => r.resolvedAt - r.createdAt)),
-    note: 'Metrics from founderMessages collection only. Not fabricated.',
+    { label: 'founder-inbox-metrics', ceiling: 100_000 }
+  );
+  const byStatus: Record<string, number> = {};
+  STATUSES.forEach((s, i) => (byStatus[s] = statusCounts[i]));
+  return {
+    total,
+    byStatus,
+    avgFirstReplyMs: firstReplyN ? firstReplySum / firstReplyN : null,
+    avgResolutionMs: resolutionN ? resolutionSum / resolutionN : null,
+    note: 'Metrics from the complete founderMessages collection. Not fabricated.',
   };
 }
 
@@ -502,7 +541,8 @@ export async function evaluateAutoAcceptOffer(
     .limit(1)
     .get()
     .catch(async () => {
-      const all = await db.collection('trips').where('driverUid', '==', driverUid).limit(20).get();
+      const allDocs = await collectAll(db.collection('trips').where('driverUid', '==', driverUid), { label: 'auto-accept-active-fallback', ceiling: 50_000 });
+      const all = { docs: allDocs };
       const hit = all.docs.find((d) =>
         ['ACCEPTED', 'ARRIVED', 'IN_PROGRESS'].includes(d.data().status)
       );
@@ -535,17 +575,23 @@ export async function reserveNextTrip(driverUid: string, tripId: string) {
   const user = (await db.collection('users').doc(driverUid).get()).data() ?? {};
   if (user.verificationStatus !== 'APPROVED') throw new Error('Driver must be approved.');
 
+  // The driver's ACTIVE trip is found by status (was: any 30 trips of all time, so a driver with a long history could be
+  // told they have no current trip, or be allowed to reserve/promote while one was still running).
   const activeSnap = await db
     .collection('trips')
     .where('driverUid', '==', driverUid)
-    .limit(30)
+    .where('status', 'in', ['ACCEPTED', 'ARRIVED', 'IN_PROGRESS'])
     .get();
   const active = activeSnap.docs
     .map((d) => ({ id: d.id, ...d.data() }))
     .find((t: any) => ['ACCEPTED', 'ARRIVED', 'IN_PROGRESS'].includes(t.status));
   if (!active) throw new Error('Reserve only while finishing a current trip.');
 
-  const existingRes = activeSnap.docs
+  const reservedSnap = await collectAll(db.collection('trips').where('reservedByUid', '==', driverUid), {
+    label: 'driver-reservations',
+    ceiling: 5000,
+  });
+  const existingRes = reservedSnap
     .map((d) => ({ id: d.id, ...d.data() }))
     .find(
       (t: any) =>
@@ -610,7 +656,7 @@ export async function releaseReservation(driverUid: string, tripId: string) {
 }
 
 export async function getActiveReservation(driverUid: string) {
-  const snap = await db.collection('trips').where('reservedByUid', '==', driverUid).limit(10).get();
+  const snap = { docs: await collectAll(db.collection('trips').where('reservedByUid', '==', driverUid), { label: 'driver-active-reservation', ceiling: 5000 }) };
   const now = Date.now();
   for (const doc of snap.docs) {
     const t = doc.data();
@@ -638,7 +684,7 @@ export async function promoteReservationIfReady(driverUid: string) {
   const res = await getActiveReservation(driverUid);
   if (!res) return { promoted: false, reason: 'NO_RESERVATION' };
 
-  const activeSnap = await db.collection('trips').where('driverUid', '==', driverUid).limit(30).get();
+  const activeSnap = await db.collection('trips').where('driverUid', '==', driverUid).where('status', 'in', ['ACCEPTED', 'ARRIVED', 'IN_PROGRESS']).get();
   const stillActive = activeSnap.docs.some((d) =>
     ['ACCEPTED', 'ARRIVED', 'IN_PROGRESS'].includes(d.data().status)
   );
@@ -852,6 +898,7 @@ export async function listVerificationStudio(driverUid: string) {
           storagePath: studio.storagePath ?? null,
           uploadedAt: studio.uploadedAt ?? null,
           reviewStatus: studio.reviewStatus ?? null,
+          expiryAt: studio.expiryAt ?? null,
           source: 'VERIFICATION_STUDIO',
         };
       }
@@ -890,7 +937,10 @@ export async function confirmVerificationSlot(
     const [existsPrimary] = await primary.file(path).exists();
     if (!existsPrimary) {
       // Android SDK bucket is *.firebasestorage.app; older pilot seeds used *.appspot.com.
-      const projectId = process.env.FIREBASE_PROJECT_ID || 'szengo-3c533';
+      const projectId = process.env.FIREBASE_PROJECT_ID;
+      if (!projectId) {
+        throw new Error('FIREBASE_PROJECT_ID is required to resolve the Storage bucket. Refusing to guess a project.');
+      }
       const altName = primary.name.endsWith('.appspot.com')
         ? `${projectId}.firebasestorage.app`
         : `${projectId}.appspot.com`;
@@ -903,6 +953,8 @@ export async function confirmVerificationSlot(
   } catch (e: any) {
     if (String(e.message).includes('does not exist')) throw e;
   }
+  const { inspectStoredUpload } = await import('../documents/storedUploadInspection');
+  const inspection = await inspectStoredUpload(driverUid, slot, path);
   const doc = {
     slot,
     storagePath: path,
@@ -911,6 +963,7 @@ export async function confirmVerificationSlot(
     uploadedAt: Date.now(),
     consentAt: Date.now(),
     autoApprove: false,
+    inspection,
   };
   await db.collection('users').doc(driverUid).collection('verificationStudio').doc(slot).set(doc);
   await audit('VERIFICATION_SLOT_CONFIRMED', driverUid, { slot, path });
@@ -949,9 +1002,10 @@ export async function listDriverDisputes(driverUid: string) {
   return snap.docs.map((d) => d.data()).sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
 }
 
-export async function adminListDisputes() {
-  const snap = await db.collection('driverDisputes').limit(100).get();
-  return snap.docs.map((d) => d.data());
+export async function adminListDisputes(page?: PageRequest): Promise<Paged<any>> {
+  const p = await readPage(db.collection('driverDisputes'), page ?? parsePageRequest({}, { limit: 100 }));
+  const rows = p.docs.map((d) => d.data()).sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+  return toPaged(p, rows);
 }
 
 // ─── 14. Safe stopping guidance ───────────────────────────────────────────────
@@ -978,14 +1032,12 @@ export async function adminListAutoAcceptAudit(limitN = 100) {
   return snap.docs.map((d) => d.data());
 }
 
-export async function adminListReservations() {
-  const snap = await db
-    .collection('trips')
-    .where('reservationStatus', '==', 'RESERVED')
-    .limit(50)
-    .get()
-    .catch(async () => ({ docs: [] as Array<{ id: string; data: () => any }> }));
-  return snap.docs.map((d) => {
+export async function adminListReservations(page?: PageRequest): Promise<Paged<any>> {
+  const p = await readPage(
+    db.collection('trips').where('reservationStatus', '==', 'RESERVED'),
+    page ?? parsePageRequest({}, { limit: 100 })
+  );
+  const rows = p.docs.map((d) => {
     const t = d.data();
     return {
       tripId: d.id,
@@ -995,4 +1047,5 @@ export async function adminListReservations() {
       reservationStatus: t.reservationStatus,
     };
   });
+  return toPaged(p, rows);
 }

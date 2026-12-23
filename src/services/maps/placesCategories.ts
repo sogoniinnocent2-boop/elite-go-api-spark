@@ -82,13 +82,19 @@ export interface MallEntranceOption {
   driverInstruction: string;
   latitude: number;
   longitude: number;
+  /** Catalogue rows are listed options only until independently verified. */
+  verified: boolean;
+  provenance: 'CURATED_CATALOGUE_UNVERIFIED';
 }
 
 /**
  * Curated South African multi-gate shopping mall pickup/drop-off points so riders and drivers
- * select exact gates instead of drifting to the centre of a large mall footprint.
+ * can choose a listed gate instead of drifting to the centre of a large mall footprint.
+ * These coordinates are NOT independently verified. Clients must require pin confirmation.
  */
-export const SA_MALL_ENTRANCES: MallEntranceOption[] = [
+type MallEntranceRecord = Omit<MallEntranceOption, 'verified' | 'provenance'>;
+
+const SA_MALL_ENTRANCE_RECORDS: MallEntranceRecord[] = [
   {
     id: 'rustenburg-mall-main',
     mallName: 'Rustenburg Mall',
@@ -211,13 +217,22 @@ export const SA_MALL_ENTRANCES: MallEntranceOption[] = [
   },
 ];
 
+function withUnverifiedProvenance(row: MallEntranceRecord): MallEntranceOption {
+  return {
+    ...row,
+    verified: false,
+    provenance: 'CURATED_CATALOGUE_UNVERIFIED',
+  };
+}
+
+export const SA_MALL_ENTRANCES: MallEntranceOption[] = SA_MALL_ENTRANCE_RECORDS.map(withUnverifiedProvenance);
+
 export function findMallEntrances(query: string): MallEntranceOption[] {
   const q = String(query || '').trim().toLowerCase();
-  if (!q) return [];
+  if (q.length < 3) return [];
   return SA_MALL_ENTRANCES.filter(
     (m) =>
       m.mallName.toLowerCase().includes(q) ||
-      m.city.toLowerCase().includes(q) ||
       m.gateName.toLowerCase().includes(q)
   );
 }

@@ -9,6 +9,7 @@
 
 import { FieldValue } from 'firebase-admin/firestore';
 import { db } from '../config/firebase';
+import { collectAll } from './firestoreScan';
 import { sendNotificationToUser } from './notificationService';
 
 export const PICKUP_REMINDER_DELIVERIES = 'pickupReminderDeliveries';
@@ -39,8 +40,24 @@ export function johannesburgParts(ms: number): { date: string; time: string } {
   };
 }
 
-export function deliveryDocId(tripId: string, audience: PickupReminderAudience, offsetKey: string): string {
-  return `${tripId}_${audience}_${offsetKey}`;
+/**
+ * Delivery identity includes schedule fingerprint so a reschedule can re-fire offsets.
+ * Driver audience also includes uid so reassignment does not suppress reminders for the new Driver.
+ */
+export function deliveryDocId(
+  tripId: string,
+  audience: PickupReminderAudience,
+  offsetKey: string,
+  scheduledPickupAtMs?: number,
+  uid?: string
+): string {
+  const schedulePart =
+    scheduledPickupAtMs != null && Number.isFinite(scheduledPickupAtMs)
+      ? `_${Math.floor(scheduledPickupAtMs)}`
+      : '';
+  const uidPart =
+    audience === 'DRIVER' && uid ? `_${String(uid).slice(0, 48)}` : '';
+  return `${tripId}_${audience}_${offsetKey}${schedulePart}${uidPart}`;
 }
 
 /** Pure planner — which offsets are due now for a scheduled pickup (per audience). */
@@ -68,32 +85,73 @@ async function claimDelivery(params: {
   audience: PickupReminderAudience;
   offsetKey: string;
   uid: string;
+  scheduledPickupAtMs: number;
 }): Promise<boolean> {
-  const id = deliveryDocId(params.tripId, params.audience, params.offsetKey);
+  const id = deliveryDocId(
+    params.tripId,
+    params.audience,
+    params.offsetKey,
+    params.scheduledPickupAtMs,
+    params.uid
+  );
   const ref = db.collection(PICKUP_REMINDER_DELIVERIES).doc(id);
   return db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
-    if (snap.exists) return false;
+    if (snap.exists) {
+      const prev = snap.data() || {};
+      if (String(prev.status || '').toUpperCase() === 'CANCELLED') {
+        // Allow re-claim after cancel/reschedule invalidation of this exact schedule key.
+      } else {
+        return false;
+      }
+    }
     tx.set(ref, {
       deliveryId: id,
       tripId: params.tripId,
       audience: params.audience,
       offsetKey: params.offsetKey,
       uid: params.uid,
+      scheduledPickupAtMs: params.scheduledPickupAtMs,
+      status: 'CLAIMED',
       claimedAt: Date.now(),
+      cancelledAt: null,
       createdAt: FieldValue.serverTimestamp(),
     });
     return true;
   });
 }
 
-function audienceSentKeys(
-  docs: Array<{ offsetKey?: string; audience?: string }>,
-  audience: PickupReminderAudience
+type DeliveryRow = {
+  offsetKey?: string;
+  audience?: string;
+  uid?: string;
+  scheduledPickupAtMs?: number;
+  status?: string;
+};
+
+/** Count only non-cancelled deliveries for the current schedule (+ driver uid when DRIVER). */
+export function audienceSentKeys(
+  docs: DeliveryRow[],
+  audience: PickupReminderAudience,
+  opts: { scheduledPickupAtMs: number; uid?: string }
 ): Set<string> {
   return new Set(
     docs
       .filter((d) => String(d.audience || '').toUpperCase() === audience)
+      .filter((d) => String(d.status || '').toUpperCase() !== 'CANCELLED')
+      .filter((d) => {
+        const sched = Number(d.scheduledPickupAtMs);
+        // Legacy rows without schedule fingerprint still suppress for this schedule only if missing.
+        if (Number.isFinite(sched) && sched > 0) {
+          return Math.floor(sched) === Math.floor(opts.scheduledPickupAtMs);
+        }
+        return true;
+      })
+      .filter((d) => {
+        if (audience !== 'DRIVER' || !opts.uid) return true;
+        const rowUid = String(d.uid || '');
+        return !rowUid || rowUid === opts.uid;
+      })
       .map((d) => String(d.offsetKey || ''))
       .filter(Boolean)
   );
@@ -111,6 +169,20 @@ export async function cancelPickupRemindersForTrip(tripId: string): Promise<numb
   return n;
 }
 
+/** Explicit invalidation when pickup time changes (reschedule). */
+export async function invalidatePickupRemindersForReschedule(
+  tripId: string,
+  previousScheduledPickupAtMs?: number | null
+): Promise<number> {
+  const n = await cancelPickupRemindersForTrip(tripId);
+  console.info('[PickupReminder] invalidated_for_reschedule', {
+    tripId,
+    previousScheduledPickupAtMs: previousScheduledPickupAtMs ?? null,
+    cancelledDeliveries: n,
+  });
+  return n;
+}
+
 export async function runPickupReminderTick(opts?: {
   nowMs?: number;
   limit?: number;
@@ -118,16 +190,21 @@ export async function runPickupReminderTick(opts?: {
   const nowMs = opts?.nowMs ?? Date.now();
   const limit = opts?.limit ?? 80;
   const horizon = nowMs + 25 * 60 * 60 * 1000;
-  let snap;
-  try {
-    snap = await db
-      .collection('trips')
-      .where('bookingType', 'in', ['SCHEDULED', 'SCHEDULE', 'ADVANCE'])
-      .limit(limit)
-      .get();
-  } catch {
-    snap = await db.collection('trips').where('status', 'in', ['REQUESTED', 'ACCEPTED', 'SCHEDULED']).limit(limit).get();
-  }
+  // Every OPEN scheduled trip (was: an arbitrary `limit` of all scheduled trips ever created, including finished ones,
+  // so reminders for later trips were never even looked at once enough old trips existed). `limit` now only bounds
+  // how many reminders-worth of trips are processed per tick after the pickup-time filter below.
+  const openDocs = await collectAll(db.collection('trips').where('status', 'in', ['REQUESTED', 'ACCEPTED', 'SCHEDULED']), {
+    label: 'pickup-reminder-open-trips',
+    ceiling: 50000,
+  });
+  const scheduledTypes = new Set(['SCHEDULED', 'SCHEDULE', 'ADVANCE']);
+  const dueSoon = openDocs.filter((d) => {
+    const t = d.data();
+    if (!scheduledTypes.has(String(t.bookingType || '').toUpperCase())) return false;
+    const at = Number(t.scheduledPickupAtMs || t.scheduledFor || t.scheduledAt || t.pickupTimeMs || t.scheduledPickupAt || 0);
+    return Number.isFinite(at) && at > 0 && at <= horizon;
+  });
+  const snap = { docs: dueSoon.slice(0, Math.max(limit, 1)) };
 
   let scanned = 0;
   let sent = 0;
@@ -143,7 +220,12 @@ export async function runPickupReminderTick(opts?: {
       continue;
     }
     const scheduledPickupAtMs = Number(
-      trip.scheduledPickupAtMs || trip.scheduledAt || trip.pickupTimeMs || trip.scheduledPickupAt || 0
+      trip.scheduledPickupAtMs ||
+        trip.scheduledFor ||
+        trip.scheduledAt ||
+        trip.pickupTimeMs ||
+        trip.scheduledPickupAt ||
+        0
     );
     if (!Number.isFinite(scheduledPickupAtMs) || scheduledPickupAtMs <= 0 || scheduledPickupAtMs > horizon) {
       skipped += 1;
@@ -156,7 +238,7 @@ export async function runPickupReminderTick(opts?: {
       .limit(40)
       .get()
       .catch(() => null);
-    const deliveryRows = (already?.docs || []).map((d) => d.data() as { offsetKey?: string; audience?: string });
+    const deliveryRows = (already?.docs || []).map((d) => d.data() as DeliveryRow);
 
     const when = johannesburgParts(scheduledPickupAtMs);
     const pickupLabel = String(trip.pickupAddress || trip.pickup?.address || 'your pickup point');
@@ -168,12 +250,15 @@ export async function runPickupReminderTick(opts?: {
     const duePassenger = planDuePickupReminders({
       scheduledPickupAtMs,
       nowMs,
-      alreadySentKeys: audienceSentKeys(deliveryRows, 'PASSENGER'),
+      alreadySentKeys: audienceSentKeys(deliveryRows, 'PASSENGER', { scheduledPickupAtMs }),
     });
     const dueDriver = planDuePickupReminders({
       scheduledPickupAtMs,
       nowMs,
-      alreadySentKeys: audienceSentKeys(deliveryRows, 'DRIVER'),
+      alreadySentKeys: audienceSentKeys(deliveryRows, 'DRIVER', {
+        scheduledPickupAtMs,
+        uid: driverUid || undefined,
+      }),
     });
 
     if (duePassenger.length === 0 && dueDriver.length === 0) {
@@ -188,6 +273,7 @@ export async function runPickupReminderTick(opts?: {
         audience: 'PASSENGER',
         offsetKey: offset.key,
         uid: passengerUid,
+        scheduledPickupAtMs,
       });
       if (!claimed) continue;
       await sendNotificationToUser(
@@ -201,12 +287,13 @@ export async function runPickupReminderTick(opts?: {
             tripId,
             offsetKey: offset.key,
             audience: 'PASSENGER',
+            scheduledPickupAtMs: String(scheduledPickupAtMs),
           },
         },
         {
           tripId,
           eventType: 'SCHEDULED_RIDE_REMINDER',
-          idempotencyKey: `pickup-reminder-${tripId}-PASSENGER-${offset.key}`,
+          idempotencyKey: `pickup-reminder-${tripId}-PASSENGER-${offset.key}-${Math.floor(scheduledPickupAtMs)}`,
           subjectId: offset.key,
         }
       ).catch(() => undefined);
@@ -220,6 +307,7 @@ export async function runPickupReminderTick(opts?: {
         audience: 'DRIVER',
         offsetKey: offset.key,
         uid: driverUid,
+        scheduledPickupAtMs,
       });
       if (!claimed) continue;
       await sendNotificationToUser(
@@ -233,12 +321,13 @@ export async function runPickupReminderTick(opts?: {
             tripId,
             offsetKey: offset.key,
             audience: 'DRIVER',
+            scheduledPickupAtMs: String(scheduledPickupAtMs),
           },
         },
         {
           tripId,
           eventType: 'SCHEDULED_RIDE_REMINDER',
-          idempotencyKey: `pickup-reminder-${tripId}-DRIVER-${offset.key}`,
+          idempotencyKey: `pickup-reminder-${tripId}-DRIVER-${offset.key}-${Math.floor(scheduledPickupAtMs)}-${driverUid}`,
           subjectId: offset.key,
         }
       ).catch(() => undefined);

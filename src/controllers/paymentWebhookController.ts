@@ -9,7 +9,11 @@ import {
   verifyPaymentWebhookSignature,
 } from '../platform/paymentProviderReadiness';
 import { LIVE_CHARGING_ENABLED } from '../platform/liveGates';
-import { verifyPaystackSignature, resolvePaystackMode } from '../platform/paystackProvider';
+import {
+  resolvePaystackMode,
+  verifyPaystackTransaction,
+  verifyPaystackWebhookRequest,
+} from '../platform/paystackProvider';
 import { applyPaystackVerification } from '../services/paystackTransactions';
 import { creditEliteTopUpForReference } from '../services/elitePay/elitePayService';
 
@@ -88,18 +92,19 @@ export const handlePayshapPaymentWebhook = handleWebhook('PAYSHAP');
 
 /**
  * POST /api/v1/payments/webhooks/paystack
- * Paystack sends x-paystack-signature (HMAC SHA512).
+ * Prefer `Paystack-Signature` (whsec_) when present; else legacy `x-paystack-signature` (sk_).
+ * Success is never recorded from the event alone — charge.success is re-verified via Paystack GET /transaction/verify.
  */
 export async function handlePaystackPaymentWebhook(req: Request, res: Response): Promise<void> {
   const raw = rawBody(req);
-  const signature = req.headers['x-paystack-signature'] as string | undefined;
-  const verified = verifyPaystackSignature(raw, signature);
+  const verified = verifyPaystackWebhookRequest(raw, req.headers as Record<string, string | string[] | undefined>);
 
   if (!verified.ok) {
     res.status(401).json({
       accepted: false,
       provider: 'PAYSTACK',
       reason: verified.reason,
+      scheme: verified.scheme,
       note: 'Webhook rejected. Unsigned or invalid Paystack events are never applied.',
     });
     return;
@@ -118,8 +123,6 @@ export async function handlePaystackPaymentWebhook(req: Request, res: Response):
   const reference = String(data.reference || '').trim();
   const eventId = String(payload.id || `${event}:${reference}:${data.id || ''}`).slice(0, 128);
   const providerStatus = String(data.status || '').toLowerCase();
-  const amountCents = Number(data.amount || 0);
-  const paid = event === 'charge.success' || providerStatus === 'success';
 
   if (!reference) {
     res.status(400).json({ accepted: false, reason: 'MISSING_REFERENCE' });
@@ -129,21 +132,57 @@ export async function handlePaystackPaymentWebhook(req: Request, res: Response):
   const mode = resolvePaystackMode();
   const effectiveMode = mode === 'LIVE' ? 'LIVE' : 'TEST';
 
-  // Apply test/live verification record; collectedLive remains false unless LIVE + gate.
+  // Authoritative provider verify for any success-claiming event. Pending/failed/abandoned use signed payload.
+  let amountCents = Number(data.amount || 0);
+  let paid = false;
+  let gatewayResponse = data.gateway_response ? String(data.gateway_response) : event;
+  let currency: string | null = data.currency ? String(data.currency) : null;
+  let authoritativeStatus = providerStatus || event;
+
+  const claimsSuccess = event === 'charge.success' || providerStatus === 'success';
+  if (claimsSuccess) {
+    try {
+      const remote = await verifyPaystackTransaction(reference);
+      paid = remote.paid === true;
+      amountCents = remote.amountCents;
+      currency = remote.currency || currency;
+      gatewayResponse = remote.gatewayResponse || gatewayResponse;
+      authoritativeStatus = remote.status;
+      if (!paid) {
+        // Signed webhook claimed success but verify API disagrees — never mark SUCCESS.
+        paid = false;
+        authoritativeStatus = remote.status || 'failed';
+      }
+    } catch (err: any) {
+      res.status(502).json({
+        accepted: false,
+        provider: 'PAYSTACK',
+        reference,
+        reason: 'PROVIDER_VERIFY_FAILED',
+        detail: String(err?.code || err?.message || 'verify failed').slice(0, 200),
+        note: 'Webhook signature OK but Paystack verify failed — not marking paid. Paystack may retry.',
+      });
+      return;
+    }
+  } else if (providerStatus === 'abandoned' || event === 'charge.abandoned') {
+    paid = false;
+    authoritativeStatus = 'abandoned';
+  } else {
+    paid = false;
+  }
+
   const applied = await applyPaystackVerification({
     reference,
-    providerStatus: providerStatus || event,
+    providerStatus: authoritativeStatus,
     amountCents,
     paid,
-    gatewayResponse: data.gateway_response ? String(data.gateway_response) : event,
+    gatewayResponse,
     source: 'WEBHOOK',
     eventId,
     mode: effectiveMode,
-    currency: data.currency ? String(data.currency) : null,
+    currency,
   });
 
-  // Elite Pay top-up: credit the wallet from the verified record. Idempotent, so every delivery is safe
-  // to repeat. A credit failure returns 500 so Paystack retries the event.
   let eliteTopUp: Record<string, unknown> = { credited: false };
   try {
     eliteTopUp = await creditEliteTopUpForReference(reference);
@@ -152,7 +191,6 @@ export async function handlePaystackPaymentWebhook(req: Request, res: Response):
     res.status(500).json({ accepted: false, provider: 'PAYSTACK', reference, reason: 'TOPUP_CREDIT_RETRY' });
     return;
   }
-  // Decided from the stored record, not the event name: a "charge.success" with the wrong amount is FAILED.
   if (!eliteTopUp.credited) {
     try {
       const { notifyEliteTopUpFailedIfApplicable } = await import('../services/elitePay/elitePayNotifications');
@@ -168,16 +206,18 @@ export async function handlePaystackPaymentWebhook(req: Request, res: Response):
     provider: 'PAYSTACK',
     event,
     reference,
+    scheme: verified.scheme,
     applied: applied.applied,
     replayed: applied.replayed,
     ledgerStatus: applied.status,
+    paid,
     liveChargingEnabled: LIVE_CHARGING_ENABLED,
     collectedLive: false,
     reason: applied.reason || verified.reason,
     note:
       effectiveMode === 'TEST' || !LIVE_CHARGING_ENABLED
-        ? 'Paystack event recorded. TEST/sandbox success is not live settlement.'
-        : 'Paystack live event recorded under LIVE gate.',
+        ? 'Paystack event recorded after signature + provider verify when success-claimed. TEST/sandbox is not live settlement.'
+        : 'Paystack live event recorded under LIVE gate after provider verify.',
   });
 }
 

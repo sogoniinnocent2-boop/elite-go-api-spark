@@ -37,7 +37,7 @@ describe('Email templates: variables and safety', () => {
       expect(validateTemplateSource(template.subject).ok).toBe(true);
       expect(validateTemplateSource(template.body).ok).toBe(true);
     }
-    expect(TEMPLATE_VARIABLES).toContain('I.M Sogoni');
+    expect(TEMPLATE_VARIABLES).toContain('Mr I.M. Sogoni');
   });
 });
 
@@ -57,32 +57,33 @@ describe('Email templates: rendering', () => {
     expect((caught as TemplateRenderError).unresolved).toEqual(['Driver Name', 'Expiry Date']);
   });
 
-  it('renders the founder signature exactly as approved and never a full legal name', () => {
+  it('renders the M30 company signature and never a full legal name', () => {
     const template = DOCUMENT_EMAIL_TEMPLATES.URGENT;
     const rendered = renderEmail(template, SAMPLE_VALUES);
-    expect(rendered.textBody).toContain('I.M Sogoni');
-    expect(rendered.textBody).toContain('Founder');
+    expect(rendered.textBody).toContain('Elite Go');
     expect(rendered.textBody).toContain('The Elite Crew (Pty) Ltd');
-    expect(rendered.textBody).toContain('Your Journey, Our Priority.');
+    expect(rendered.textBody).toContain('Official Elite Go communication.');
     expect(rendered.textBody).not.toContain('Mthuthuzeli');
     expect(rendered.textBody).not.toContain('[');
   });
 
-  it('keeps the approved signature block once, in order', () => {
+  it('keeps the approved M30 company signature block once, in order', () => {
     const rendered = renderEmail(DOCUMENT_EMAIL_TEMPLATES.EARLY, SAMPLE_VALUES);
     const lines = rendered.textBody.split('\n');
-    const signatureStart = lines.indexOf('I.M Sogoni');
-    expect(signatureStart).toBeGreaterThan(-1);
-    const block = lines.slice(signatureStart).filter((line) => line.trim() !== '').slice(0, 6);
+    const signatureStart = lines.indexOf('Elite Go');
+    // Prefer the signature product line after Kind regards, not the subject/header mention.
+    const regards = lines.indexOf('Kind regards,');
+    expect(regards).toBeGreaterThan(-1);
+    const block = lines.slice(regards).filter((line) => line.trim() !== '').slice(0, 5);
     expect(block).toEqual([
-      'I.M Sogoni',
-      'Founder',
-      'The Elite Crew (Pty) Ltd',
+      'Kind regards,',
       'Elite Go',
-      'Elite Go (TEC)',
-      'Your Journey, Our Priority.',
+      'The Elite Crew (Pty) Ltd',
+      'The Elite Crew',
+      'Official Elite Go communication.',
     ]);
-    expect(rendered.textBody.match(/Elite Go \(TEC\)/g)?.length).toBe(1);
+    expect(signatureStart).toBeGreaterThan(-1);
+    expect(rendered.textBody).toContain('Support: support@elitego.co.za');
   });
 
   it('escapes HTML in the html body', () => {

@@ -136,8 +136,9 @@ async function loadDriverFacts(uid: string, nowMs: number): Promise<{ facts: Pic
     };
   }
 
-  const discs = await loadDriverDiscs(uid);
-  const eligibility = evaluateEliteDriverEligibility(user, discs, nowMs);
+  const { resolveMinVehicleYear } = await import('./vehiclePolicy');
+  const [discs, minVehicleYear] = await Promise.all([loadDriverDiscs(uid), resolveMinVehicleYear()]);
+  const eligibility = evaluateEliteDriverEligibility(user, discs, nowMs, undefined, minVehicleYear);
   const documentsEligible = !eligibility.reasons.some((r) =>
     (RESTRICTING_ELIGIBILITY_CODES as readonly string[]).includes(r.code)
   );

@@ -7,6 +7,8 @@ import { TaxiDb } from './db';
 import { TaxiError } from './domain';
 import {
   COL,
+  derivedBillingStatus,
+  audit as writeAudit,
   explainOnlineEligibility,
   publicOperator,
   reviewOperator,
@@ -29,6 +31,12 @@ function publicVehicle(v: Record<string, any>) {
     make: v.make || null,
     model: v.model || null,
     year: v.year || null,
+    capacity: v.capacity ?? null,
+    vehicleClass: v.vehicleClass || null,
+    taxiCategoryApproved: v.taxiCategoryApproved === true,
+    manualReviewRequired: v.manualReviewRequired === true,
+    manualReviewReason: v.manualReviewReason || null,
+    eligibility: v.eligibility || null,
     operatingStatus: v.operatingStatus || null,
     freshCertified: v.freshCertified === true,
     criticalDefectOpen: v.criticalDefectOpen === true,
@@ -143,7 +151,7 @@ export async function adminGetFleet(db: TaxiDb, ownerUid: string) {
     .map((r) => r.data)
     .filter((a) => a.ownerUid === uid || a.fleetId === (fleet.fleetId || uid))
     .map(publicAssignment);
-  const linkedDrivers = (await db.list(COL.operators))
+  const linkedDrivers = (await db.list(COL.operators, { field: 'sponsoredByFleetId', value: uid }))
     .map((r) => r.data)
     .filter((o) => o.sponsoredByFleetId === uid && o.accountKind !== 'FLEET_OWNER')
     .map((o) => ({
@@ -251,7 +259,7 @@ export async function adminGetTaxiDriver(db: TaxiDb, operatorId: string) {
   if (operator.accountKind === 'FLEET_OWNER') {
     throw new TaxiError(400, 'FLEET_OWNER_NOT_DRIVER', 'Use the fleet desk for Fleet Owners. They are not Taxi Drivers.');
   }
-  const assignments = (await db.list(COL.assignments))
+  const assignments = (await db.list(COL.assignments, { field: 'driverUid', value: id }))
     .map((r) => r.data)
     .filter((a) => a.driverUid === id)
     .map(publicAssignment);
@@ -260,6 +268,21 @@ export async function adminGetTaxiDriver(db: TaxiDb, operatorId: string) {
     operator: publicOperator(operator),
     accountKind: operator.accountKind,
     sponsoredByFleetId: operator.sponsoredByFleetId || null,
+    // Presence only: raw storage paths are never sent to the browser.
+    documentFiles: Object.fromEntries(
+      ['identity', 'drivingLicence', 'prdp', 'operatingLicence', 'association'].map((k) => [
+        k,
+        typeof operator.documentStoragePaths?.[k] === 'string' && operator.documentStoragePaths[k].trim() !== '',
+      ])
+    ),
+    consentSummary: {
+      isTermsAccepted: operator.isTermsAccepted === true,
+      isPrivacyAcknowledged: operator.isPrivacyAcknowledged === true,
+      termsVersion: operator.termsVersion || null,
+      privacyVersion: operator.privacyVersion || null,
+      acceptedAt: operator.acceptedAt || null,
+      consentRecordCount: Array.isArray(operator.consentRecordIds) ? operator.consentRecordIds.length : 0,
+    },
     assignments,
     eligibility,
     notice: 'Fleet sponsorship or invitation acceptance does not equal Fresh Certified vehicle assignment.',
@@ -298,7 +321,7 @@ export async function adminGetVehicle(db: TaxiDb, vehicleId: string) {
   const id = clip(vehicleId, 128);
   const vehicle = await db.get(COL.vehicles, id);
   if (!vehicle) throw new TaxiError(404, 'VEHICLE_NOT_FOUND', 'Vehicle not found.');
-  const inspections = (await db.list(COL.inspections))
+  const inspections = (await db.list(COL.inspections, { field: 'vehicleId', value: id }))
     .map((r) => r.data)
     .filter((i) => i.vehicleId === id)
     .sort((a, b) => Number(b.inspectedAt || 0) - Number(a.inspectedAt || 0))
@@ -309,11 +332,11 @@ export async function adminGetVehicle(db: TaxiDb, vehicleId: string) {
     .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
     .slice(0, 20)
     .map(publicScan);
-  const assignments = (await db.list(COL.assignments))
+  const assignments = (await db.list(COL.assignments, { field: 'vehicleId', value: id }))
     .map((r) => r.data)
     .filter((a) => a.vehicleId === id)
     .map(publicAssignment);
-  const maintenance = (await db.list(COL.maintenance))
+  const maintenance = (await db.list(COL.maintenance, { field: 'vehicleId', value: id }))
     .map((r) => r.data)
     .filter((m) => m.vehicleId === id)
     .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
@@ -322,6 +345,13 @@ export async function adminGetVehicle(db: TaxiDb, vehicleId: string) {
   return {
     vehicle: publicVehicle(vehicle),
     documents: vehicle.documents || {},
+    // Which documents have an uploaded file the Admin can open. Presence only: storage paths are never sent to the browser.
+    documentFiles: Object.fromEntries(
+      ['licenceDisc', 'roadworthy', 'ownership', 'operatingAuthority'].map((k) => [
+        k,
+        typeof vehicle.documentStoragePaths?.[k] === 'string' && vehicle.documentStoragePaths[k].trim() !== '',
+      ])
+    ),
     inspections,
     inspectionScans: scans,
     assignments,
@@ -383,14 +413,17 @@ export async function adminListInspections(db: TaxiDb, query: Record<string, str
 
 export async function adminListSubscriptions(db: TaxiDb, query: Record<string, string | undefined>) {
   const ownerUid = clip(query.ownerUid, 128);
+  const kind = clip(query.kind, 32).toUpperCase();
   const rows = (await db.list(COL.subscriptions))
     .map((r) => r.data)
     .filter((s) => (ownerUid ? String(s.ownerUid || s.uid || '') === ownerUid : true))
+    .filter((s) => (kind ? String(s.kind || '') === kind : true))
     .map((s) => ({
       subscriptionId: s.subscriptionId || s.id,
       ownerUid: s.ownerUid || s.uid || null,
       kind: s.kind || null,
-      status: s.status || null,
+      // Derived, never the stored value: a stored ACTIVE / paid flag cannot mean collected funds.
+      status: derivedBillingStatus(s),
       coverage: s.coverage || null,
       paymentReference: s.paymentReference ? 'REDACTED_PRESENT' : null,
       dueAt: s.dueAt || null,
@@ -408,8 +441,9 @@ export async function adminFilterAudit(db: TaxiDb, query: Record<string, string 
     .map((r) => r.data)
     .filter((row) => {
       if (actorUid && String(row.actorUid || '') !== actorUid) return false;
+      // engine.audit() stores the context under details (older rows used payload).
       if (fleetId) {
-        const payload = row.payload || {};
+        const payload = row.details || row.payload || {};
         if (
           String(row.fleetId || '') !== fleetId &&
           String(payload.fleetId || '') !== fleetId &&
@@ -419,7 +453,7 @@ export async function adminFilterAudit(db: TaxiDb, query: Record<string, string 
         }
       }
       if (vehicleId) {
-        const payload = row.payload || {};
+        const payload = row.details || row.payload || {};
         if (String(payload.vehicleId || row.vehicleId || '') !== vehicleId) return false;
       }
       return true;
@@ -440,6 +474,16 @@ export async function adminReviewVehicleDocuments(
   if (!vehicle) throw new TaxiError(404, 'VEHICLE_NOT_FOUND', 'Vehicle not found.');
   const incoming = body.documents && typeof body.documents === 'object' ? body.documents : {};
   const allowed = ['licenceDisc', 'roadworthy', 'ownership', 'operatingAuthority', 'associationPermit'];
+  // Safeguards: no self-review of your own vehicle, no unknown document names, a reason whenever something is rejected.
+  if (vehicle.ownerUid && String(vehicle.ownerUid) === actorUid) {
+    throw new TaxiError(403, 'SELF_REVIEW_FORBIDDEN', 'You cannot review documents for your own vehicle.');
+  }
+  const unknown = Object.keys(incoming).filter((k) => !allowed.includes(k));
+  if (unknown.length) throw new TaxiError(400, 'UNKNOWN_DOCUMENT', `Unknown document "${unknown[0].slice(0, 40)}".`);
+  const rejecting = Object.values(incoming).some((v) => String(v).toUpperCase() === 'REJECTED');
+  if (rejecting && clip(body.reason, 400).length < 5) {
+    throw new TaxiError(400, 'REASON_REQUIRED', 'A reason is required to reject a vehicle document.');
+  }
   const next = { ...(vehicle.documents || {}) };
   for (const key of allowed) {
     if (incoming[key] == null) continue;
@@ -454,6 +498,7 @@ export async function adminReviewVehicleDocuments(
   vehicle.documentsReviewedBy = actorUid;
   vehicle.documentsReviewReason = clip(body.reason, 400) || null;
   await db.set(COL.vehicles, vehicleId, vehicle);
+  await writeAudit(db, actorUid, 'VEHICLE_DOCUMENTS_REVIEWED', { vehicleId, documents: next, reasonGiven: !!vehicle.documentsReviewReason });
   // Document verification alone never grants Fresh Certified.
   return {
     vehicle: publicVehicle(vehicle),
@@ -478,10 +523,16 @@ export async function adminReinstateOperator(
   if (reason.length < 3) throw new TaxiError(400, 'REASON_REQUIRED', 'A reinstate reason is required.');
   // Re-enter document review. Never jump to ACTIVE/APPROVED from reinstate alone.
   // For fleet owners this also syncs via reviewOperator's document path.
-  return reviewOperator(db, actorUid, operatorId, {
-    reason: `REINSTATED_FROM_SUSPENSION: ${reason}`,
-    documents: operator.documents || {},
-  });
+  return reviewOperator(
+    db,
+    actorUid,
+    operatorId,
+    {
+      reason: `REINSTATED_FROM_SUSPENSION: ${reason}`,
+      documents: operator.documents || {},
+    },
+    { fromReinstatement: true }
+  );
 }
 
 export async function adminFleetOpsReport(db: TaxiDb) {

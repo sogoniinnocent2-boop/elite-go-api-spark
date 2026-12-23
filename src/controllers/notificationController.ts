@@ -21,7 +21,7 @@ export async function registerToken(req: AuthenticatedRequest, res: Response): P
   const uid = req.uid!;
   const { token, platform, replacedToken } = req.body as {
     token: string;
-    platform: 'ANDROID' | 'IOS' | 'WEB';
+    platform: 'ANDROID' | 'IOS' | 'WEB' | 'UNKNOWN';
     replacedToken?: string;
   };
 
@@ -143,11 +143,17 @@ export async function markInboxRead(req: AuthenticatedRequest, res: Response): P
     const uid = req.uid!;
     const col = db.collection('user_notifications').doc(uid).collection('items');
     if (req.body?.all === true) {
-      const snap = await col.where('read', '==', false).limit(100).get();
-      const batch = db.batch();
-      snap.docs.forEach((d) => batch.update(d.ref, { read: true }));
-      if (!snap.empty) await batch.commit();
-      res.status(200).json({ success: true, marked: snap.size });
+      let marked = 0;
+      for (;;) {
+        const snap = await col.where('read', '==', false).limit(400).get();
+        if (snap.empty) break;
+        const batch = db.batch();
+        snap.docs.forEach((d) => batch.update(d.ref, { read: true }));
+        await batch.commit();
+        marked += snap.size;
+        if (snap.size < 400) break;
+      }
+      res.status(200).json({ success: true, marked });
       return;
     }
     const ids: string[] = Array.isArray(req.body?.ids) ? req.body.ids.slice(0, 50) : [];
@@ -171,11 +177,17 @@ export async function clearInbox(req: AuthenticatedRequest, res: Response): Prom
     const uid = req.uid!;
     const col = db.collection('user_notifications').doc(uid).collection('items');
     if (req.body?.clearRead === true) {
-      const snap = await col.where('read', '==', true).limit(100).get();
-      const batch = db.batch();
-      snap.docs.forEach((d) => batch.delete(d.ref));
-      if (!snap.empty) await batch.commit();
-      res.status(200).json({ success: true, cleared: snap.size });
+      let cleared = 0;
+      for (;;) {
+        const snap = await col.where('read', '==', true).limit(400).get();
+        if (snap.empty) break;
+        const batch = db.batch();
+        snap.docs.forEach((d) => batch.delete(d.ref));
+        await batch.commit();
+        cleared += snap.size;
+        if (snap.size < 400) break;
+      }
+      res.status(200).json({ success: true, cleared });
       return;
     }
     const ids: string[] = Array.isArray(req.body?.ids) ? req.body.ids.slice(0, 50) : [];

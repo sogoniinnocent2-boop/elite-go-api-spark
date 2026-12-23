@@ -7,6 +7,7 @@ import {
   getDocumentExpiry,
   getPickupHours,
   getQuietHours,
+  postDocumentRenewal,
   postRenewalSubmitted,
   putPickupHours,
   putQuietHours,
@@ -20,6 +21,7 @@ router.get('/quiet-hours', authenticate, requireDriver(), getQuietHours);
 router.put('/quiet-hours', authenticate, requireDriver(), putQuietHours);
 router.get('/document-expiry', authenticate, requireDriver(), getDocumentExpiry);
 router.post('/document-expiry/renewal-submitted', authenticate, requireDriver(), postRenewalSubmitted);
+router.post('/document-expiry/:kind/renewal', authenticate, requireDriver(), postDocumentRenewal);
 router.post('/document-expiry/:kind/renewal-submitted', authenticate, requireDriver(), postRenewalSubmitted);
 
 export default router;

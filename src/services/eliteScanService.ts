@@ -1,8 +1,19 @@
 import { db } from '../config/firebase';
 import { FieldValue } from 'firebase-admin/firestore';
+import { collectAll } from './firestoreScan';
 import { logAdminAction } from '../audit/auditLogger';
 import { sendNotificationToUser } from './notificationService';
 import { upsertDocumentRegistryEntry } from './eliteShieldService';
+import { adminConfirmedCurrentVehicle } from './vehicleEligibilityReviewService';
+import { assertVehicleMatrixAllowsRole, resolveMinTaxiVehicleYear, resolveMinVehicleYear } from './vehiclePolicy';
+import {
+  assertCanApproveWithCriticalFailures,
+  normalizeCriticalFailures,
+  normalizeSafetyChecklist,
+  resolveInspectionOutcome,
+  type CriticalFailureCode,
+  type SafetyChecklistCategory,
+} from './eliteScanSafety';
 
 export interface EliteScanConfig {
   initialFreeScanAllowance: number;
@@ -47,10 +58,22 @@ export async function getEliteScanConfig(): Promise<EliteScanConfig> {
   };
 }
 
-export async function listEliteScans(status?: string, limit = 50) {
-  const snap = status
-    ? await db.collection('elite_scans').where('reviewStatus', '==', status).limit(limit).get()
-    : await db.collection('elite_scans').orderBy('createdAt', 'desc').limit(limit).get();
+export async function listEliteScans(status?: string, limit = 50, driverUid?: string) {
+  let q: FirebaseFirestore.Query = db.collection('elite_scans');
+  // A queue with no filter silently hides items beyond the page size; staff can narrow to one driver.
+  if (driverUid) q = q.where('driverUid', '==', driverUid);
+  if (status || driverUid) {
+    // A status queue or one driver's scans is read in full, then ordered (oldest first for a queue) and cut.
+    const all = await collectAll(status ? q.where('reviewStatus', '==', status) : q, { label: 'elite-scan-list', ceiling: 20000 });
+    const created = (d: FirebaseFirestore.QueryDocumentSnapshot) => {
+      const c: any = d.data().createdAt;
+      const n = typeof c === 'number' ? c : Number(c?.toMillis?.() ?? (typeof c?._seconds === 'number' ? c._seconds * 1000 : 0));
+      return Number.isFinite(n) ? n : 0;
+    };
+    all.sort((a, b) => (status ? created(a) - created(b) : created(b) - created(a)));
+    return all.slice(0, limit).map((doc) => ({ id: doc.id, ...doc.data() }));
+  }
+  const snap = await q.orderBy('createdAt', 'desc').limit(limit).get();
   return snap.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
 }
 
@@ -61,6 +84,46 @@ export async function getEliteScan(scanId: string) {
 }
 
 export type EliteScanDecision = 'APPROVED' | 'REJECTED' | 'CORRECTIONS_REQUESTED';
+
+/** Alias groups: the eligibility evaluator reads these keys with its own precedence, so a group is all-or-nothing. */
+const VEHICLE_FACT_GROUPS: Record<string, string[]> = {
+  make: ['make'],
+  model: ['model', 'makeModel'],
+  year: ['year', 'vehicleYear', 'modelYear'],
+  seats: ['seatCapacity', 'vehicleSeatCapacity', 'passengerCapacity', 'capacity', 'seats'],
+  class: ['vehicleClass', 'vehicleType', 'bodyType'],
+};
+
+const isPresent = (v: unknown) => v !== undefined && v !== null && String(v).trim() !== '';
+const normFact = (v: unknown) => String(v).trim().toLowerCase();
+
+/**
+ * Combines the server-held profile vehicle with the (driver-written) scan claim. For every fact group
+ * (make, model, year, seats, class) the profile wins outright when it holds ANY value for that group;
+ * the scan can only supply a group the profile lacks. Contradictions are returned so the Admin sees them.
+ */
+export function mergeVehicleFactsProfileAuthoritative(
+  profile: Record<string, unknown>,
+  scanClaim: Record<string, unknown>
+): { vehicleInfo: Record<string, unknown>; conflicts: Array<{ field: string; profile: string; scan: string }> } {
+  const merged: Record<string, unknown> = { ...scanClaim };
+  for (const [k, v] of Object.entries(profile)) {
+    if (isPresent(v) || !(k in merged)) merged[k] = v;
+  }
+  const conflicts: Array<{ field: string; profile: string; scan: string }> = [];
+  for (const [group, keys] of Object.entries(VEHICLE_FACT_GROUPS)) {
+    const profileKey = keys.find((k) => isPresent(profile[k]));
+    const scanKey = keys.find((k) => isPresent(scanClaim[k]));
+    if (profileKey) {
+      // Profile owns the group: remove every scan-only alias so none can win the evaluator's key precedence.
+      for (const k of keys) if (!isPresent(profile[k])) delete merged[k];
+      if (scanKey && normFact(profile[profileKey]) !== normFact(scanClaim[scanKey])) {
+        conflicts.push({ field: group, profile: String(profile[profileKey]), scan: String(scanClaim[scanKey]) });
+      }
+    }
+  }
+  return { vehicleInfo: merged, conflicts };
+}
 
 /**
  * Admin decision for Elite Scan. Does not invent AI scores.
@@ -76,6 +139,12 @@ export async function decideEliteScan(params: {
   reason: string;
   correctionInstructions?: string;
   detectedIssues?: string[];
+  safetyChecklist?: SafetyChecklistCategory[] | null;
+  criticalFailures?: CriticalFailureCode[] | null;
+  authorisedReinspectionId?: string | null;
+  reinspectionAuditReason?: string | null;
+  /** Admin attests they manually verified a vehicle the rules engine flagged MANUAL_REVIEW. */
+  confirmManualReview?: boolean;
 }) {
   const config = await getEliteScanConfig();
   const scanRef = db.collection('elite_scans').doc(params.scanId);
@@ -113,20 +182,116 @@ export async function decideEliteScan(params: {
     throw Object.assign(new Error('A decision reason is required.'), { status: 400 });
   }
 
+  const criticalFailures = normalizeCriticalFailures(
+    params.criticalFailures ?? scan.criticalFailures ?? []
+  );
+  assertCanApproveWithCriticalFailures({
+    decision: params.decision,
+    criticalFailures,
+    authorisedReinspectionId: params.authorisedReinspectionId,
+    reinspectionAuditReason: params.reinspectionAuditReason,
+  });
+
+  const approvedWithReinspection =
+    params.decision === 'APPROVED' &&
+    criticalFailures.length > 0 &&
+    String(params.authorisedReinspectionId || '').trim().length > 0;
+
+  if (approvedWithReinspection) {
+    const reinspectionId = String(params.authorisedReinspectionId).trim();
+    const reinspectionSnap = await db.collection('elite_scans').doc(reinspectionId).get();
+    if (!reinspectionSnap.exists) {
+      throw Object.assign(new Error('Authorised reinspection scan was not found.'), { status: 400 });
+    }
+    const reinspection = reinspectionSnap.data() || {};
+    if (String(reinspection.driverUid || '') !== driverUid) {
+      throw Object.assign(new Error('Reinspection scan belongs to a different driver.'), { status: 400 });
+    }
+    const reinspectionStatus = String(reinspection.reviewStatus || '').toUpperCase();
+    if (reinspectionStatus !== 'APPROVED') {
+      throw Object.assign(
+        new Error('Authorised reinspection scan must be APPROVED before overriding critical failures.'),
+        { status: 400 }
+      );
+    }
+  }
+
+  const safetyChecklist = normalizeSafetyChecklist(params.safetyChecklist ?? scan.safetyChecklist);
+  const inspectionOutcome = resolveInspectionOutcome({
+    decision: params.decision,
+    criticalFailures,
+    approvedWithAuthorisedReinspection: approvedWithReinspection,
+  });
+
+  const userRef = db.collection('users').doc(driverUid);
+  const userSnap = await userRef.get();
+  const userData = userSnap.data() || {};
+  // The profile is the server-held record (Firestore rules validate it; the eligibility API re-evaluates it).
+  // The scan document is written by the DRIVER, so anything vehicle-related in it is a claim, never a fact:
+  // it may only fill gaps and can never override or contradict the profile.
+  const profileVehicle: Record<string, unknown> = {
+    ...((userData.vehicleInfo as Record<string, unknown>) || {}),
+    ...(userData.vehicleSeatCapacity != null ? { seatCapacity: userData.vehicleSeatCapacity } : {}),
+  };
+  const scanClaim: Record<string, unknown> = {
+    ...(scan.vehicleInfo && typeof scan.vehicleInfo === 'object' ? (scan.vehicleInfo as Record<string, unknown>) : {}),
+    ...(scan.seatCapacity != null ? { seatCapacity: scan.seatCapacity } : {}),
+    ...(scan.vehicleClass != null ? { vehicleClass: scan.vehicleClass } : {}),
+    ...(scan.vehicleYear != null ? { year: scan.vehicleYear } : {}),
+  };
+  const { vehicleInfo, conflicts: scanVehicleConflicts } = mergeVehicleFactsProfileAuthoritative(profileVehicle, scanClaim);
+
+  let matrixMeta: ReturnType<typeof assertVehicleMatrixAllowsRole> | null = null;
+  if (params.decision === 'APPROVED') {
+    const [minVehicleYear, minTaxiVehicleYear] = await Promise.all([
+      resolveMinVehicleYear(),
+      resolveMinTaxiVehicleYear(),
+    ]);
+    // OCR success or a high score is never approval: REJECTED can't be overridden, and an uncertain
+    // vehicle (MANUAL_REVIEW) needs the Admin to explicitly confirm they reviewed it.
+    matrixMeta = assertVehicleMatrixAllowsRole({
+      role: userData.role || scan.role || 'DRIVER',
+      vehicleInfo,
+      minVehicleYear,
+      minTaxiVehicleYear,
+      // Either this decision's explicit attestation, or a prior Admin eligibility review of EXACTLY this vehicle
+      // (the confirmation is void as soon as make/model/year/seats/class change).
+      allowManualReview: params.confirmManualReview === true || adminConfirmedCurrentVehicle({ ...userData, vehicleInfo }),
+    });
+  }
+
   const previousStatus = String(scan.reviewStatus || '');
   const now = FieldValue.serverTimestamp();
   const updates: Record<string, unknown> = {
     reviewStatus: params.decision === 'CORRECTIONS_REQUESTED' ? 'CORRECTIONS_REQUESTED' : params.decision,
+    inspectionOutcome,
     adminNotes: params.reason.trim(),
     correctionInstructions: params.correctionInstructions?.trim() || '',
     detectedIssues: params.detectedIssues || [],
+    safetyChecklist,
+    criticalFailures,
     decidedBy: params.adminUid,
     previousStatus,
     updatedAt: now,
     decidedAt: now,
   };
+  if (approvedWithReinspection) {
+    updates.authorisedReinspectionId = String(params.authorisedReinspectionId).trim();
+    updates.reinspectionAuditReason = String(params.reinspectionAuditReason || '').trim();
+  }
   if (exterior != null) updates.exteriorScore = exterior;
   if (interior != null) updates.interiorScore = interior;
+  // Facts the driver wrote into the scan that contradict the profile are kept for the Admin / audit, never trusted.
+  updates.vehicleScanConflicts = scanVehicleConflicts;
+  if (matrixMeta) {
+    updates.vehicleClass = matrixMeta.vehicleClass;
+    updates.vehicleAudience = matrixMeta.audience;
+    updates.vehicleMatrixChecked = true;
+    updates.vehicleMatrixOutcome = matrixMeta.outcome;
+    updates.vehicleMatrixManualReviewConfirmed =
+      matrixMeta.outcome === 'MANUAL_REVIEW' && params.confirmManualReview === true;
+    updates.vehicleMatrixManualReviewReasons = matrixMeta.manualReviewReasons.map((r) => r.code);
+  }
 
   await scanRef.update(updates);
 
@@ -136,15 +301,27 @@ export async function decideEliteScan(params: {
   };
   if (params.decision === 'APPROVED') {
     userUpdates['vehicleInfo.vehicleApprovalStatus'] = 'APPROVED';
+    if (matrixMeta) {
+      userUpdates['vehicleInfo.vehicleClass'] = matrixMeta.vehicleClass;
+    }
     userUpdates['eliteScanLedger.lastApprovedScanId'] = params.scanId;
     const renewAt = new Date();
     renewAt.setMonth(renewAt.getMonth() + config.renewalPeriodMonths);
     userUpdates['eliteScanLedger.renewalDueAtMs'] = renewAt.getTime();
+    userUpdates['eliteScanLedger.lastApprovedAtMs'] = Date.now();
+    userUpdates['vehicleInfo.eliteScanExpiresAt'] = renewAt.getTime();
   } else if (params.decision === 'REJECTED') {
     userUpdates['vehicleInfo.vehicleApprovalStatus'] = 'REJECTED';
   }
 
-  await db.collection('users').doc(driverUid).update(userUpdates);
+  userUpdates.lastEliteScanCriticalFailures = criticalFailures;
+  await userRef.update(userUpdates);
+  try {
+    const { upsertVehicleComplianceFromUser } = await import('./vehicleComplianceService');
+    await upsertVehicleComplianceFromUser(driverUid);
+  } catch {
+    /* index sync must not roll back scan decision */
+  }
 
   try {
     await upsertDocumentRegistryEntry({
@@ -164,6 +341,11 @@ export async function decideEliteScan(params: {
     reason: params.reason.trim(),
     exteriorScore: exterior ?? null,
     interiorScore: interior ?? null,
+    inspectionOutcome,
+    criticalFailures,
+    scanVehicleConflicts,
+    authorisedReinspectionId: approvedWithReinspection ? String(params.authorisedReinspectionId).trim() : null,
+    reinspectionAuditReason: approvedWithReinspection ? String(params.reinspectionAuditReason || '').trim() : null,
   });
 
   // In-app + FCM (emulator skips FCM honestly)
@@ -274,12 +456,14 @@ export async function migrateLegacyDriversForEliteScan(params: {
 }) {
   const dryRun = params.dryRun !== false;
   const limit = Math.min(Math.max(params.limit ?? 500, 1), 1000);
-  const snap = await db.collection('users').where('role', '==', 'DRIVER').limit(limit).get();
+  // Every driver is considered; `limit` caps how many are TAGGED per run (already-tagged/modern rows no longer use up the budget).
+  const snap = { docs: await collectAll(db.collection('users').where('role', '==', 'DRIVER'), { label: 'elite-scan-legacy-migration', ceiling: 50_000 }) };
 
   const matched: string[] = [];
   const skipped: Array<{ uid: string; reason: string }> = [];
 
   for (const docSnap of snap.docs) {
+    if (matched.length >= limit) break;
     const d = docSnap.data() || {};
     const elite = String(d.vehicleInfo?.eliteScanStatus || '').trim();
     const legacy = String(d.complianceLegacyStatus || '').trim();

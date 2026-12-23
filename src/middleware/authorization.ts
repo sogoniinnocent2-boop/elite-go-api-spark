@@ -4,7 +4,9 @@ import { db } from '../config/firebase';
 
 export function isRoleAllowed(role: string | undefined | null, allowedRoles: string[]): boolean {
   if (!role || typeof role !== 'string') return false;
-  return allowedRoles.includes(role) || role === 'SUPER_ADMIN';
+  if (role === 'SUPER_ADMIN' || allowedRoles.includes(role)) return true;
+  // Founder oversight covers every staff gate, but not the ones reserved for SUPER_ADMIN alone.
+  return role === 'FOUNDER' && allowedRoles.some((allowed) => allowed !== 'SUPER_ADMIN');
 }
 
 export function requireRole(allowedRoles: string[]) {
@@ -43,6 +45,19 @@ export function requireRole(allowedRoles: string[]) {
 
       next();
     } catch (error: any) {
+      if (
+        String(error?.code ?? '') === '8' ||
+        /RESOURCE_EXHAUSTED|Quota exceeded/i.test(String(error?.message || error || ''))
+      ) {
+        console.error('[authorization] Firestore quota exhausted during role lookup');
+        res.setHeader('Retry-After', '300');
+        res.status(503).json({
+          error: 'Administrator access could not be checked: Firestore quota exceeded. Please retry later.',
+          code: 'FIRESTORE_QUOTA_EXCEEDED',
+          retryAfterSeconds: 300,
+        });
+        return;
+      }
       console.error('[authorization] Internal error:', error?.message || error);
       res.status(500).json({ error: 'Internal authorization error.', code: 'AUTHORIZATION_INTERNAL' });
     }

@@ -22,6 +22,7 @@
  */
 import { FieldValue } from 'firebase-admin/firestore';
 import { db } from '../../config/firebase';
+import { collectAll } from '../firestoreScan';
 import { TOKEN_VALUE_CENTS, MAX_TOKENS_PER_PURCHASE } from '../pricing/tokenEconomics';
 import { initializePaystackTransaction, newPaystackReference } from '../../platform/paystackProvider';
 import { createPaystackIntent } from '../paystackTransactions';
@@ -157,7 +158,7 @@ const ORPHAN_HOLD_GRACE_MS = 15 * 60 * 1000;
  * Bounded (20 per read) and best-effort; every release is idempotent.
  */
 async function releaseStaleHoldsFor(uid: string): Promise<void> {
-  const snap = await db.collection(HOLDS).where('uid', '==', uid).where('status', '==', 'HELD').limit(20).get();
+  const snap = { docs: await collectAll(db.collection(HOLDS).where('uid', '==', uid).where('status', '==', 'HELD'), { label: 'stale-holds-of-user', ceiling: 5_000 }) };
   const now = Date.now();
   for (const doc of snap.docs) {
     const trip = await db.collection('trips').doc(doc.id).get();
@@ -605,9 +606,21 @@ export async function startEliteTopUp(input: {
     return { replayed: true, reference: prior.docs[0].id, authorizationUrl: d.authorizationUrl, accessCode: d.accessCode, status: d.status, ...quote, mode: d.mode };
   }
 
-  // Daily control: count token purchases started or completed in the last 24 hours.
+  // Daily control: recent top-ups only (bounded) — not full Paystack history.
   const cutoff = Date.now() - 24 * 60 * 60 * 1000;
-  const recent = await db.collection(PAYSTACK_TX).where('uid', '==', input.uid).where('purpose', '==', ELITE_PAY_TOPUP_PURPOSE).get();
+  const recent = await db
+    .collection(PAYSTACK_TX)
+    .where('uid', '==', input.uid)
+    .where('purpose', '==', ELITE_PAY_TOPUP_PURPOSE)
+    .orderBy('createdAtMs', 'desc')
+    .limit(50)
+    .get()
+    .catch(async () => ({
+      docs: await collectAll(
+        db.collection(PAYSTACK_TX).where('uid', '==', input.uid).where('purpose', '==', ELITE_PAY_TOPUP_PURPOSE),
+        { label: 'elitepay-topups-of-uid', ceiling: 20000 }
+      ),
+    }));
   let rolling = 0;
   for (const doc of recent.docs) {
     const d = doc.data();
@@ -657,8 +670,9 @@ export async function startEliteTopUp(input: {
 
 /** Ledger rows for one passenger, newest first. Sorted in memory to avoid a composite index. */
 export async function listEliteLedger(uid: string, limit = 50): Promise<Array<{ id: string } & Record<string, any>>> {
-  const snap = await db.collection(LEDGER).where('uid', '==', uid).limit(300).get();
-  return snap.docs
+  // Every row of this wallet, newest first, then cut (was: any 300 rows, sorted afterwards, so the newest could be missing).
+  const allDocs = await collectAll(db.collection(LEDGER).where('uid', '==', uid), { label: 'elitepay-ledger-of-uid', ceiling: 50000 });
+  return allDocs
     .map((d): { id: string } & Record<string, any> => ({ id: d.id, ...(d.data() as Record<string, any>) }))
     .sort((a, b) => Number(b.createdAtMs ?? 0) - Number(a.createdAtMs ?? 0))
     .slice(0, Math.max(1, Math.min(200, limit)));

@@ -1,5 +1,8 @@
+import * as admin from 'firebase-admin';
 import { db as firestore } from '../config/firebase';
-import { TaxiDb, TaxiTx } from './db';
+import { TAXI_LIST_CEILING, TaxiDb, TaxiTx, taxiWhereList } from './db';
+
+const PAGE_SIZE = 500;
 
 /** Admin SDK access. Security rules deny client reads and writes on taxi collections. */
 export function createFirestoreTaxiDb(): TaxiDb {
@@ -11,9 +14,23 @@ export function createFirestoreTaxiDb(): TaxiDb {
     async set(col, id, data) {
       await firestore.collection(col).doc(id).set(data);
     },
-    async list(col) {
-      const snap = await firestore.collection(col).limit(300).get();
-      return snap.docs.map((d) => ({ id: d.id, data: d.data() as Record<string, any> }));
+    async list(col, where) {
+      const conditions = taxiWhereList(where);
+      // A condition on undefined can never match a stored value (Firestore rejects it), so the answer is empty.
+      if (conditions.some((c) => c.value === undefined)) return [];
+      let base: FirebaseFirestore.Query = firestore.collection(col);
+      for (const c of conditions) base = base.where(c.field, '==', c.value as any);
+      const rows: Array<{ id: string; data: Record<string, any> }> = [];
+      let cursor: FirebaseFirestore.QueryDocumentSnapshot | undefined;
+      for (;;) {
+        let page = base.orderBy(admin.firestore.FieldPath.documentId()).limit(PAGE_SIZE);
+        if (cursor) page = page.startAfter(cursor);
+        const snap = await page.get();
+        for (const d of snap.docs) rows.push({ id: d.id, data: d.data() as Record<string, any> });
+        if (rows.length > TAXI_LIST_CEILING) throw new Error(`TAXI_LIST_CEILING_EXCEEDED:${col}`);
+        if (snap.docs.length < PAGE_SIZE) return rows;
+        cursor = snap.docs[snap.docs.length - 1];
+      }
     },
     async transact(fn) {
       return firestore.runTransaction(async (transaction) => {

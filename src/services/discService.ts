@@ -16,6 +16,7 @@
  */
 
 import PDFDocument from 'pdfkit';
+import { BRAND_COLOURS, pdfLogoPath } from '../documents/brandConfig';
 import QRCode from 'qrcode';
 import { db } from '../config/firebase';
 import { FieldValue } from 'firebase-admin/firestore';
@@ -37,6 +38,30 @@ export function assertCanIssueActiveDisc(hasActiveDisc: boolean, isReplacement: 
   if (hasActiveDisc && !isReplacement) {
     throw new Error('An active operating disc already exists. Renew or replace it instead of issuing another.');
   }
+}
+
+/** Complete disc records are printable/API-complete. Eligibility stubs may only have status+expiry. */
+export function isCompleteOperatingDisc(disc: Partial<OperatingDisc> | Record<string, unknown> | null | undefined): boolean {
+  if (!disc) return false;
+  const status = String((disc as any).status || '').toUpperCase();
+  const discNumber = String((disc as any).discNumber || '').trim();
+  const expiresAt = Number((disc as any).expiresAt || 0);
+  return status === 'ACTIVE' && discNumber.length > 0 && Number.isFinite(expiresAt) && expiresAt > Date.now();
+}
+
+/**
+ * Public / printable driver label — initials only.
+ * Never store or print a full personal name on Operating Disc artefacts.
+ */
+export function publicDriverDisplayName(raw: string | null | undefined): string {
+  const parts = String(raw || '')
+    .trim()
+    .split(/\s+/)
+    .map((p) => p.replace(/[^A-Za-zÀ-ÿ]/g, ''))
+    .filter((p) => p.length > 0);
+  if (parts.length === 0) return 'Driver';
+  if (parts.length === 1) return `${parts[0][0]!.toUpperCase()}.`;
+  return parts.map((p) => `${p[0]!.toUpperCase()}.`).join('');
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -117,11 +142,24 @@ export async function issueDisc(params: {
     .collection('operatingDiscs')
     .where('driverUid', '==', driverUid)
     .where('status', '==', 'ACTIVE')
-    .limit(1)
     .get();
 
-  const isFirstIssue = existingSnap.empty && !isReplacement;
-  assertCanIssueActiveDisc(!existingSnap.empty, isReplacement);
+  // Eligibility restore stubs (status+expiry only) must not permanently block first issue.
+  const completeActive = existingSnap.docs.filter((d) => isCompleteOperatingDisc(d.data()));
+  const incompleteActive = existingSnap.docs.filter((d) => !isCompleteOperatingDisc(d.data()));
+
+  for (const stub of incompleteActive) {
+    await stub.ref.update({
+      status: 'REPLACED',
+      revokedReason: 'INCOMPLETE_STUB_UPGRADED',
+      updatedAt: Date.now(),
+    });
+  }
+
+  const hasCompleteActive = completeActive.length > 0;
+  // Incomplete stubs were upgraded above and never counted as a real first issue.
+  const isFirstIssue = !hasCompleteActive && !isReplacement;
+  assertCanIssueActiveDisc(hasCompleteActive, isReplacement);
 
   const feeCents = discIssueFeeCents(isFirstIssue);
 
@@ -137,9 +175,9 @@ export async function issueDisc(params: {
     }
   }
 
-  // Mark any existing active disc as REPLACED
-  if (isReplacement && !existingSnap.empty) {
-    await existingSnap.docs[0].ref.update({ status: 'REPLACED' });
+  // Mark any existing complete active disc as REPLACED when this is an explicit replacement
+  if (isReplacement && completeActive.length > 0) {
+    await completeActive[0].ref.update({ status: 'REPLACED', updatedAt: Date.now() });
   }
 
   const discNumber = await generateDiscNumber();
@@ -154,14 +192,14 @@ export async function issueDisc(params: {
     errorCorrectionLevel: 'H',
     type: 'image/png',
     width: 256,
-    color: { dark: '#0A0E0C', light: '#FFFFFF' },
+    color: { dark: BRAND_COLOURS.ink, light: '#FFFFFF' },
   });
 
   const disc: OperatingDisc = {
     discId,
     discNumber,
     driverUid,
-    driverName,
+    driverName: publicDriverDisplayName(driverName),
     vehicleRegNumber: vehicleRegNumber.toUpperCase().replace(/\s/g, ''),
     vehicleMake,
     vehicleModel,
@@ -353,8 +391,8 @@ export async function verifyDisc(discNumber: string): Promise<DiscVerificationRe
     isValid,
     discNumber: disc.discNumber,
     status: disc.status,
-    // Driver name shown — not precise location or banking details
-    driverName: disc.driverName,
+    // Initials only — never expose a full personal name on public verify.
+    driverName: publicDriverDisplayName(disc.driverName),
     vehicleRegNumber: disc.vehicleRegNumber,
     vehicleMake: disc.vehicleMake,
     vehicleModel: disc.vehicleModel,
@@ -378,29 +416,40 @@ export async function getActiveDisc(driverUid: string): Promise<OperatingDisc | 
 }
 
 export async function getDriverDiscs(driverUid: string): Promise<OperatingDisc[]> {
+  // Do not orderBy('createdAt') — pilot/eligibility stubs and older seeds may omit createdAt
+  // and would be invisible to the Android Operating Disc screen while still blocking issue.
   const snap = await db
     .collection('operatingDiscs')
     .where('driverUid', '==', driverUid)
-    .orderBy('createdAt', 'desc')
-    .limit(20)
+    .limit(40)
     .get();
-  return snap.docs.map((d) => d.data() as OperatingDisc);
+  const discs = snap.docs.map((d) => {
+    const data = { ...(d.data() as OperatingDisc) };
+    if (!data.discId) data.discId = d.id;
+    return data;
+  });
+  discs.sort((a, b) => {
+    const tb = Number((b as any).issuedAt || (b as any).createdAt || 0);
+    const ta = Number((a as any).issuedAt || (a as any).createdAt || 0);
+    return tb - ta;
+  });
+  return discs.slice(0, 20);
 }
 
 // ─── PDF generation ───────────────────────────────────────────────────────────
 
 export async function generateDiscPDF(disc: OperatingDisc): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    // A5 landscape: 595 x 420 pt
-    const doc = new PDFDocument({ size: [595, 420], layout: 'landscape', margins: { top: 30, left: 30, right: 30, bottom: 30 } });
+    // A5 landscape: 595 x 420 pt. (Do NOT also pass layout:'landscape' - pdfkit would swap an explicit [595, 420] to 420 x 595 and clip the page.)
+    const doc = new PDFDocument({ size: [595, 420], margins: { top: 30, left: 30, right: 30, bottom: 30 }, info: { Title: 'Elite Go Operating Disc ' + disc.discNumber, Author: 'The Elite Crew (Pty) Ltd', Creator: 'Elite Go' }, lang: 'en-ZA' });
     const chunks: Buffer[] = [];
     doc.on('data', (c: Buffer) => chunks.push(c));
     doc.on('end', () => resolve(Buffer.concat(chunks)));
     doc.on('error', reject);
 
-    const EG_GREEN = '#00E676';
-    const EG_BLACK = '#0A0E0C';
-    const EG_DARK = '#141C17';
+    const EG_GREEN = BRAND_COLOURS.primaryGreen;
+    const EG_BLACK = BRAND_COLOURS.ink;
+    const EG_DARK = '#16221B';
 
     // Background
     doc.rect(0, 0, 595, 420).fill(EG_BLACK);
@@ -408,7 +457,11 @@ export async function generateDiscPDF(disc: OperatingDisc): Promise<Buffer> {
     // Left accent strip
     doc.rect(0, 0, 8, 420).fill(EG_GREEN);
 
-    // Brand
+    // Brand (approved emblem, square, never stretched)
+    const discLogo = pdfLogoPath();
+    if (discLogo) {
+      try { doc.image(discLogo, 520, 18, { width: 56, height: 56 }); } catch { /* wordmark only */ }
+    }
     doc.fillColor(EG_GREEN).fontSize(26).font('Helvetica-Bold')
        .text('ELITE GO', 22, 30, { width: 200 });
     doc.fillColor('#9DB0A5').fontSize(8).font('Helvetica')
@@ -459,10 +512,10 @@ export async function generateDiscPDF(disc: OperatingDisc): Promise<Buffer> {
     doc.fillColor('#9DB0A5').fontSize(7).font('Helvetica')
        .text('Scan to verify disc', 340, 250, { width: 180, align: 'center' });
     doc.fillColor('#687C70').fontSize(6).font('Helvetica')
-       .text('TEC.EG · Authorised Platform Identifier', 340, 264, { width: 180, align: 'center' });
+       .text('Elite Go platform identifier. Not a government document.', 340, 264, { width: 180, align: 'center' });
 
     // Disclaimer
-    doc.fillColor('#2A3C31').fontSize(6).font('Helvetica')
+    doc.fillColor('#B7C7BD').fontSize(7).font('Helvetica')
        .text(
          'This is an Elite Go platform identification disc. It is not a government-issued operating licence ' +
          'and does not substitute for any regulatory permit required by law.',

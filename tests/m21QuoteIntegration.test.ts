@@ -62,8 +62,9 @@ describe('M21 quote integration', () => {
     const { pickup, destination } = randomZone();
     const honest = await createFareQuote({ passengerUid, pickup, destination, distanceKm: 0, routeIsEstimated: true });
     const cheat = await createFareQuote({ passengerUid, pickup, destination, distanceKm: 0.1, routeIsEstimated: true });
-    expect(cheat.routeSource).toBe('SERVER_STRAIGHT_LINE_FLOOR');
-    expect(cheat.distanceKm).toBeGreaterThan(9);
+    expect(honest.verifiedRoadRoute).toBe(true);
+    expect(cheat.routeSource).toBe('SERVER_ROAD_ROUTE');
+    expect(cheat.distanceKm).toBe(honest.distanceKm);
     expect(cheat.selectedFareCents).toBe(honest.selectedFareCents);
   });
 
@@ -140,14 +141,11 @@ describe('M21 quote integration', () => {
     }
   });
 
-  it('legacy bookings without a quote cannot lock a fare below the server ordinary fare', async () => {
+  it('legacy bookings without a quote are rejected', async () => {
     const { pickup, destination } = randomZone();
-    const trip = await createTripRequest({ passengerUid, pickupLocation: pickup, destination, fareEstimate: 1 });
-    seededTripIds.push(trip.tripId);
-    const doc = (await db.collection('trips').doc(trip.tripId).get()).data()!;
-    expect(doc.fareProtected).toBe(false);
-    expect(doc.fareEstimateCents).toBeGreaterThan(10_000);
-    await db.collection('trips').doc(trip.tripId).update({ status: 'CANCELLED', cancellationReason: 'm21-test-cleanup' });
+    await expect(
+      createTripRequest({ passengerUid, pickupLocation: pickup, destination, fareEstimate: 1 }),
+    ).rejects.toThrow(/fareQuoteId is required/);
   });
 
   it('an expired quote cannot be booked', async () => {

@@ -21,13 +21,15 @@ describe('Identity Shield selfie challenges (pure)', () => {
     }
   );
 
-  test('pending challenge within due window does not hard-block yet',
+  test('pending challenge within due window hard-blocks new work (M18)',
     () => {
       const reason = identityChallengeBlocksOnline(
         { status: 'PENDING', dueAt: now + 10 * 60_000 },
         now
       );
-      expect(reason).toBeNull();
+      expect(reason).not.toBeNull();
+      expect(reason?.code).toBe('IDENTITY_CHALLENGE_PENDING');
+      expect(reason?.message).toMatch(/pending/i);
     }
   );
 

@@ -7,6 +7,7 @@ import {
   verifyPickupPinTrusted,
 } from '../src/services/tripLifecycle';
 import { seedCompliantEliteDriver } from './fixtures/eliteDriver';
+import { requireFirestoreEmulator } from './helpers/requireEmulator';
 
 describe('pickupPinMatches (pure)', () => {
   test('secure PIN is authoritative', () => {
@@ -25,21 +26,12 @@ describe('pickupPinMatches (pure)', () => {
 });
 
 describe('pickup PIN verification (emulator)', () => {
-  let ready = false;
   const run = `pin${Date.now().toString(36)}`;
   const PICKUP = { address: 'Sandton City', latitude: -26.1076, longitude: 28.0567 };
   const DEST = { address: 'OR Tambo', latitude: -26.1367, longitude: 28.2411 };
 
   beforeAll(async () => {
-    try {
-      await Promise.race([
-        db.collection('_health').doc('pickupPinSecurity').set({ at: Date.now() }, { merge: true }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('firestore-timeout')), 4000)),
-      ]);
-      ready = true;
-    } catch {
-      console.warn('[pickupPinSecurity.test] Firestore emulator unavailable; emulator cases skipped.');
-    }
+    await requireFirestoreEmulator('pickupPinSecurity.test.ts');
   });
 
   async function seedTrip(tag: string, status: 'REQUESTED' | 'ACCEPTED', legacy: Record<string, unknown> = {}) {
@@ -70,7 +62,6 @@ describe('pickup PIN verification (emulator)', () => {
   }
 
   test('wrong PINs are counted and lock the trip after the maximum', async () => {
-    if (!ready) return;
     const { tripId, driver, pin } = await seedTrip('lock', 'ACCEPTED');
     for (let i = 1; i <= MAX_PIN_ATTEMPTS; i++) {
       await expect(verifyPickupPinTrusted(tripId, driver, '0000')).rejects.toThrow(
@@ -86,7 +77,6 @@ describe('pickup PIN verification (emulator)', () => {
   });
 
   test('correct PIN starts the trip and scrubs legacy PIN material', async () => {
-    if (!ready) return;
     const { tripId, driver, pin } = await seedTrip('legacy', 'ACCEPTED', {
       pickupPinHash: hashPickupPin('4826'),
       pickupPin: '4826',
@@ -100,7 +90,6 @@ describe('pickup PIN verification (emulator)', () => {
   });
 
   test('accepting a legacy trip removes the PIN hash before the driver can read it', async () => {
-    if (!ready) return;
     const { tripId, driver } = await seedTrip('accept', 'REQUESTED', { pickupPinHash: hashPickupPin('4826') });
     await acceptTripRequest(tripId, driver);
     const data = (await db.collection('trips').doc(tripId).get()).data()!;

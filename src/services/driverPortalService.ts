@@ -7,7 +7,9 @@
 
 import crypto from 'crypto';
 import { FieldValue } from 'firebase-admin/firestore';
+import type { Query } from 'firebase-admin/firestore';
 import { db } from '../config/firebase';
+import { parsePageRequest, readPage, toPaged, type PageRequest, type Paged } from './adminPagination';
 import { dispatchRadiusKm } from './dispatchRadius';
 import { getDriverBalance, getDriverTransactions } from './ledgerService';
 import { isExcludedFromBusinessReporting } from './ledgerReporting';
@@ -244,12 +246,27 @@ export async function updateDriverHeartbeatLocation(
   if (matchLat === null && matchLng === null) {
     payload.matchingLocation = FieldValue.delete();
   } else if (typeof matchLat === 'number' && typeof matchLng === 'number' && isValidLatLng(matchLat, matchLng)) {
+    // M18 — synthetic matching pins are EMULATOR_PILOT / explicit allowlist only.
+    // Never let a production client fabricate a Sandton hub as the matching location.
+    const { resolveEliteEnv, usingEmulatorHosts } = await import('../platform/eliteEnvironment');
+    const eliteEnv = resolveEliteEnv();
+    const pilotPinAllowed =
+      eliteEnv === 'EMULATOR_PILOT' ||
+      usingEmulatorHosts() ||
+      String(process.env.ALLOW_PILOT_MATCHING_PIN || '').toLowerCase() === 'true';
+    if (!pilotPinAllowed) {
+      throw Object.assign(
+        new Error('Matching pin coordinates are not permitted outside authorised pilot environments.'),
+        { status: 403, code: 'MATCHING_PIN_FORBIDDEN' }
+      );
+    }
     payload.matchingLocation = {
       latitude: matchLat,
       longitude: matchLng,
       updatedAt: now,
       clientUpdatedAt,
       receivedAt: now,
+      source: 'PILOT_MATCHING_PIN',
     };
   }
 
@@ -259,7 +276,14 @@ export async function updateDriverHeartbeatLocation(
   void maybeNotifyApproaching(driverUid, lat, lng).catch(() => {});
 }
 
+/** Avoid querying ACCEPTED trips on every GPS heartbeat (Spark read amplification). */
+const approachingCheckAt = new Map<string, number>();
+const APPROACHING_CHECK_MS = 45_000;
+
 async function maybeNotifyApproaching(driverUid: string, lat: number, lng: number): Promise<void> {
+  const last = approachingCheckAt.get(driverUid) ?? 0;
+  if (Date.now() - last < APPROACHING_CHECK_MS) return;
+  approachingCheckAt.set(driverUid, Date.now());
   const snap = await db
     .collection('trips')
     .where('driverUid', '==', driverUid)
@@ -450,17 +474,24 @@ export async function getMatchedOffers(driverUid: string): Promise<{
   }
   const loc = { latitude: gps.latitude, longitude: gps.longitude };
 
-  const rejected = await db.collection('users').doc(driverUid).collection('rejectedTrips').get();
-  const rejectedIds = new Set(rejected.docs.map((d) => d.id));
   const now = Date.now();
-  // Newest requests first (index: status ASC, createdAt DESC). An unordered limit returned an arbitrary
-  // 100 of the open requests, so a fresh nearby request could be missing once more than 100 were open.
+  // Newest requests first (index: status ASC, createdAt DESC). Fall back without orderBy when the
+  // composite index is still building / missing on Spark staging — sort in memory so offers work.
   const requestedSnap = await db
     .collection('trips')
     .where('status', '==', 'REQUESTED')
     .orderBy('createdAt', 'desc')
     .limit(150)
-    .get();
+    .get()
+    .catch(async (err: unknown) => {
+      const msg = String((err as { message?: string })?.message || err);
+      if (!/requires an index|FAILED_PRECONDITION/i.test(msg)) throw err;
+      const snap = await db.collection('trips').where('status', '==', 'REQUESTED').limit(200).get();
+      const docs = [...snap.docs].sort(
+        (a, b) => Number(b.data().createdAt || 0) - Number(a.data().createdAt || 0)
+      );
+      return { docs: docs.slice(0, 150), empty: docs.length === 0 } as FirebaseFirestore.QuerySnapshot;
+    });
   // Soonest upcoming scheduled rides first (index: status ASC, scheduledFor ASC).
   const scheduledSnap = await db
     .collection('trips')
@@ -468,8 +499,33 @@ export async function getMatchedOffers(driverUid: string): Promise<{
     .where('scheduledFor', '>=', now - 60 * 60 * 1000)
     .orderBy('scheduledFor', 'asc')
     .limit(50)
-    .get();
+    .get()
+    .catch(async (err: unknown) => {
+      const msg = String((err as { message?: string })?.message || err);
+      if (!/requires an index|FAILED_PRECONDITION/i.test(msg)) throw err;
+      const snap = await db.collection('trips').where('status', '==', 'SCHEDULED').limit(100).get();
+      const docs = snap.docs
+        .filter((d) => Number(d.data().scheduledFor || 0) >= now - 60 * 60 * 1000)
+        .sort((a, b) => Number(a.data().scheduledFor || 0) - Number(b.data().scheduledFor || 0));
+      return { docs: docs.slice(0, 50), empty: docs.length === 0 } as FirebaseFirestore.QuerySnapshot;
+    });
   const candidateDocs = [...requestedSnap.docs, ...scheduledSnap.docs];
+
+  // Rejection lookup: getAll only for candidate trip IDs under THIS driverUid —
+  // never full rejectedTrips history, never another driver's private subcollection.
+  const {
+    candidateTripIdsForRejectionLookup,
+    rejectedIdSetFromSnapshots,
+  } = await import('./rejectedTripsBounds');
+  const rejectionLookupIds = candidateTripIdsForRejectionLookup(candidateDocs.map((d) => d.id));
+  let rejectedIds = new Set<string>();
+  if (rejectionLookupIds.length > 0) {
+    const rejRefs = rejectionLookupIds.map((id) =>
+      db.collection('users').doc(driverUid).collection('rejectedTrips').doc(id)
+    );
+    const rejSnaps = await db.getAll(...rejRefs);
+    rejectedIds = rejectedIdSetFromSnapshots(rejSnaps);
+  }
 
   const offers: MatchedOffer[] = [];
   for (const doc of candidateDocs) {
@@ -915,25 +971,60 @@ export async function upsertReferralRewardRule(adminUid: string, rule: {
 // ─── Campaigns ────────────────────────────────────────────────────────────────
 
 export async function listActiveCampaigns(driverUid: string) {
-  const now = Date.now();
-  const snap = await db.collection('driverCampaigns').where('isActive', '==', true).limit(50).get();
-  const progressSnap = await db.collection('users').doc(driverUid).collection('campaignProgress').get();
-  const progressById = new Map(progressSnap.docs.map((d) => [d.id, d.data()]));
+  const {
+    DRIVER_CAMPAIGNS_ACTIVE_LIMIT,
+    filterActiveCampaignWindow,
+    campaignIdsForProgressFetch,
+    mergeCampaignProgress,
+  } = await import('./driverCampaignProgress');
 
-  return snap.docs
-    .map((d) => d.data())
-    .filter((c) => (c.startsAt ?? 0) <= now && (c.endsAt == null || c.endsAt >= now))
-    .map((c) => {
-      const progress = progressById.get(c.campaignId) ?? { completedCount: 0, status: 'ELIGIBLE' };
-      return {
-        ...c,
-        progress: {
-          completedCount: progress.completedCount ?? 0,
-          status: progress.status ?? 'ELIGIBLE',
-          note: 'Progress is based on verified completed trips only. Rewards require backend eligibility checks.',
-        },
-      };
-    });
+  const now = Date.now();
+  // Bound active campaign catalogue reads (indexed isActive query + hard limit).
+  const snap = await db
+    .collection('driverCampaigns')
+    .where('isActive', '==', true)
+    .limit(DRIVER_CAMPAIGNS_ACTIVE_LIMIT)
+    .get();
+
+  const windowed = filterActiveCampaignWindow(
+    snap.docs.map((d) => {
+      const data = d.data() || {};
+      return { ...data, campaignId: data.campaignId || d.id };
+    }),
+    now
+  );
+
+  // User-scoped progress: fetch ONLY docs for the active campaign IDs (getAll),
+  // never the entire campaignProgress subcollection.
+  const ids = campaignIdsForProgressFetch(windowed);
+  const progressById = new Map<string, Record<string, unknown>>();
+  if (ids.length > 0) {
+    const refs = ids.map((id) =>
+      db.collection('users').doc(driverUid).collection('campaignProgress').doc(id)
+    );
+    const progressSnaps = await db.getAll(...refs);
+    for (const p of progressSnaps) {
+      if (p.exists) progressById.set(p.id, (p.data() || {}) as Record<string, unknown>);
+    }
+  }
+
+  const merged = mergeCampaignProgress(windowed, progressById);
+  return {
+    campaigns: merged.map((c) => ({
+      ...c,
+      progress: {
+        completedCount: c.progress.completedCount,
+        status: c.progress.status,
+        note: c.progress.note,
+        // STORED vs DEFAULT_ELIGIBLE — never invent reward payouts.
+        source: c.progress.source,
+      },
+    })),
+    catalogueLimit: DRIVER_CAMPAIGNS_ACTIVE_LIMIT,
+    catalogueTruncated: snap.size >= DRIVER_CAMPAIGNS_ACTIVE_LIMIT,
+    progressDocsRead: progressById.size,
+    progressDocsRequested: ids.length,
+  };
 }
 
 export async function createCampaign(adminUid: string, body: {
@@ -1074,16 +1165,27 @@ export async function setDriverGoals(
 // ─── Announcements ────────────────────────────────────────────────────────────
 
 export async function listAnnouncements(driverUid: string) {
+  const { ANNOUNCEMENTS_LIST_LIMIT, announcementIdsForReadLookup, readIdSetFromSnapshots } =
+    await import('./announcementReadBounds');
   // Single-field order only. A where+orderBy pair needs a composite index that
   // production does not have, and that made the driver announcements screen fail.
   const snap = await db
     .collection('driverAnnouncements')
     .orderBy('createdAt', 'desc')
-    .limit(40)
+    .limit(ANNOUNCEMENTS_LIST_LIMIT)
     .get();
-  const reads = await db.collection('users').doc(driverUid).collection('announcementReads').get();
-  const readIds = new Set(reads.docs.map((d) => d.id));
-  return snap.docs.filter((d) => d.data().isActive !== false).map((d) => {
+  const activeDocs = snap.docs.filter((d) => d.data().isActive !== false);
+  // Bound announcementReads to listed announcement IDs (getAll). Missing ⇒ unread.
+  const lookupIds = announcementIdsForReadLookup(activeDocs.map((d) => ({ id: d.id })));
+  let readIds = new Set<string>();
+  if (lookupIds.length > 0) {
+    const refs = lookupIds.map((id) =>
+      db.collection('users').doc(driverUid).collection('announcementReads').doc(id)
+    );
+    const readSnaps = await db.getAll(...refs);
+    readIds = readIdSetFromSnapshots(readSnaps);
+  }
+  return activeDocs.map((d) => {
     const a = d.data();
     return {
       ...a,
@@ -1199,7 +1301,8 @@ export async function createDriverSupportCase(driverUid: string, input: {
     (created as any).priority = priority;
   }
 
-  return created;
+  const { publicSupportCase } = await import('./publicSupportCase');
+  return publicSupportCase(created);
 }
 
 export async function listDriverSupportCases(driverUid: string) {
@@ -1213,7 +1316,8 @@ export async function listDriverSupportCases(driverUid: string) {
       const all = await db.collection('support_cases').where('driverUid', '==', driverUid).limit(40).get();
       return { docs: all.docs };
     });
-  return snap.docs.map((d) => d.data());
+  const { publicSupportCase } = await import('./publicSupportCase');
+  return snap.docs.map((d) => publicSupportCase({ id: d.id, caseId: d.data().caseId || d.id, ...d.data() }));
 }
 
 export async function getDriverSupportCase(driverUid: string, caseId: string) {
@@ -1221,7 +1325,8 @@ export async function getDriverSupportCase(driverUid: string, caseId: string) {
   if (!snap.exists || snap.data()?.driverUid !== driverUid) {
     throw Object.assign(new Error('Support case not found.'), { status: 404 });
   }
-  return snap.data();
+  const { publicSupportCase } = await import('./publicSupportCase');
+  return publicSupportCase({ id: snap.id, caseId: snap.data()?.caseId || snap.id, ...snap.data() });
 }
 
 export async function driverReplySupportCase(driverUid: string, caseId: string, bodyText: string) {
@@ -1248,7 +1353,9 @@ export async function driverReplySupportCase(driverUid: string, caseId: string, 
     status: 'OPEN',
     updatedAt: now,
   });
-  return (await ref.get()).data();
+  const updated = (await ref.get()).data() || {};
+  const { publicSupportCase } = await import('./publicSupportCase');
+  return publicSupportCase({ id: caseId, caseId: updated.caseId || caseId, ...updated });
 }
 
 export async function reopenSupportCase(driverUid: string, caseId: string, note?: string) {
@@ -1274,14 +1381,17 @@ export async function reopenSupportCase(driverUid: string, caseId: string, note?
     }),
     updatedAt: now,
   });
-  return (await ref.get()).data();
+  const updated = (await ref.get()).data() || {};
+  const { publicSupportCase } = await import('./publicSupportCase');
+  return publicSupportCase({ id: caseId, caseId: updated.caseId || caseId, ...updated });
 }
 
-export async function adminListSupportCases(status?: string) {
-  const snap = await db.collection('support_cases').limit(100).get();
-  let rows = snap.docs.map((d) => d.data());
-  if (status) rows = rows.filter((r) => r.status === status);
-  return rows.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+export async function adminListSupportCases(status?: string, page?: PageRequest): Promise<Paged<any>> {
+  let base: Query = db.collection('support_cases');
+  if (status) base = base.where('status', '==', status);
+  const p = await readPage(base, page ?? parsePageRequest({}, { limit: 100 }));
+  const rows = p.docs.map((d) => d.data()).sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+  return toPaged(p, rows);
 }
 
 export async function adminPatchSupportCase(
@@ -1370,6 +1480,8 @@ export interface PublicPassengerTripCard {
   accessibilityRequirements: string | null;
   restrictedAfterCompletion: boolean;
   communicationPolicy: string;
+  bookedForOther?: boolean;
+  bookedByDisplayName?: string | null;
 }
 
 /**
@@ -1404,8 +1516,11 @@ export async function getPublicPassengerCardForTrip(
     ? String(pax.fullName || pax.displayName || pax.firstName || '').trim()
     : '';
   const firstName = rawFullName ? rawFullName.split(/\s+/)[0] : '';
+  const bookedForOther = trip.bookedForOther === true;
+  const travellerName =
+    bookedForOther && typeof trip.travellerName === 'string' ? trip.travellerName.trim() : '';
   const displayName = active
-    ? rawFullName || 'Passenger'
+    ? travellerName || rawFullName || 'Passenger'
     : firstName
       ? `${firstName} (ended)`
       : 'Passenger';
@@ -1499,9 +1614,9 @@ export async function getPublicPassengerCardForTrip(
     bookingReference: typeof trip.bookingReference === 'string' ? trip.bookingReference : null,
     status,
     displayName,
-    photoUrl,
-    hasPhoto: !!photoUrl,
-    verified,
+    photoUrl: bookedForOther ? null : photoUrl,
+    hasPhoto: bookedForOther ? false : !!photoUrl,
+    verified: bookedForOther ? false : verified,
     ratingAverage,
     ratingCount,
     completedTripsCount,
@@ -1515,7 +1630,17 @@ export async function getPublicPassengerCardForTrip(
     accessibilityRequirements: accessibility,
     restrictedAfterCompletion: !active,
     communicationPolicy: active
-      ? 'Use Elite Go in-app chat or masked calling only. Private contact numbers are never exposed.'
+      ? bookedForOther
+        ? 'This trip was booked by the account holder for another traveller. Use Elite Go in-app chat or masked calling only. Private contact numbers are never exposed.'
+        : 'Use Elite Go in-app chat or masked calling only. Private contact numbers are never exposed.'
       : 'Trip ended — passenger personal details are restricted.',
+    bookedForOther,
+    bookedByDisplayName: bookedForOther
+      ? active
+        ? rawFullName || 'Account holder'
+        : firstName
+          ? `${firstName} (ended)`
+          : 'Account holder'
+      : null,
   };
 }

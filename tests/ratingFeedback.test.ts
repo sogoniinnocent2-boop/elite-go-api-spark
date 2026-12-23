@@ -16,6 +16,7 @@ import {
   RATING_FEEDBACK_CATALOGUE,
   resolveFeedbackCategory,
 } from '../src/services/ratingFeedbackCatalogue';
+import { requireFirestoreEmulator } from './helpers/requireEmulator';
 
 const passenger = 'rating-fb-passenger';
 const otherPassenger = 'rating-fb-other-passenger';
@@ -99,30 +100,25 @@ describe('Rating feedback catalogue', () => {
 });
 
 describe('Rating submission API', () => {
-  let emulator = true;
-
   beforeAll(async () => {
-    try {
-      await db.collection('users').doc(passenger).set({
-        role: 'PASSENGER',
-        fullName: 'Rating Passenger',
+    await requireFirestoreEmulator('ratingFeedback.test.ts');
+    await db.collection('users').doc(passenger).set({
+      role: 'PASSENGER',
+      fullName: 'Rating Passenger',
+      accountStatus: 'ACTIVE',
+    });
+    await db.collection('users').doc(otherPassenger).set({
+      role: 'PASSENGER',
+      fullName: 'Other Rating Passenger',
+      accountStatus: 'ACTIVE',
+    });
+    for (const uid of [driver, otherDriver]) {
+      await db.collection('users').doc(uid).set({
+        role: 'DRIVER',
+        fullName: 'Rating Driver',
+        verificationStatus: 'APPROVED',
         accountStatus: 'ACTIVE',
       });
-      await db.collection('users').doc(otherPassenger).set({
-        role: 'PASSENGER',
-        fullName: 'Other Rating Passenger',
-        accountStatus: 'ACTIVE',
-      });
-      for (const uid of [driver, otherDriver]) {
-        await db.collection('users').doc(uid).set({
-          role: 'DRIVER',
-          fullName: 'Rating Driver',
-          verificationStatus: 'APPROVED',
-          accountStatus: 'ACTIVE',
-        });
-      }
-    } catch {
-      emulator = false;
     }
   });
 
@@ -142,7 +138,6 @@ describe('Rating submission API', () => {
   }
 
   test('passenger rating: validation, tone split, compliments mirror, no safety incident, duplicate 409', async () => {
-    if (!emulator) return;
     const tripId = await seedCompletedTrip('pax');
     const auth = `Bearer mock-token-${passenger}`;
 
@@ -211,7 +206,6 @@ describe('Rating submission API', () => {
   });
 
   test('passenger rating: improvements-only low rating never mirrors into driver compliments', async () => {
-    if (!emulator) return;
     const tripId = await seedCompletedTrip('pax-low');
     const res = await request(app)
       .post('/api/v1/passenger/ratings')
@@ -223,7 +217,6 @@ describe('Rating submission API', () => {
   });
 
   test('passenger rating: optional other feedback is validated and stored privately', async () => {
-    if (!emulator) return;
     const tripId = await seedCompletedTrip('pax-other');
     const auth = `Bearer mock-token-${passenger}`;
     const tooLong = await request(app)
@@ -244,7 +237,6 @@ describe('Rating submission API', () => {
   });
 
   test('driver rating: assignment, categories, window, duplicate', async () => {
-    if (!emulator) return;
     const tripId = await seedCompletedTrip('drv');
     const auth = `Bearer mock-token-${driver}`;
 

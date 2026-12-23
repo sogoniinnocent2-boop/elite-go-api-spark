@@ -5,7 +5,9 @@
 import crypto from 'crypto';
 import { FieldValue } from 'firebase-admin/firestore';
 import { db } from '../config/firebase';
+import { collectAll, scanAll } from './firestoreScan';
 import { assertActivePassenger } from '../middleware/roles';
+import { resolveQuoteRoute } from './pricing/pricingRuntime';
 import { assessCourierBatch, toCourierStop } from './courierBatch';
 import {
   assertCourierEvidencePath,
@@ -190,18 +192,6 @@ function generatePin(): string {
 function bookingRef(line: ServiceLine): string {
   const prefix = line === 'ELITE_COURIER' ? 'EC' : 'ES';
   return `${prefix}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-}
-
-function haversineKm(a: { latitude: number; longitude: number }, b: { latitude: number; longitude: number }): number {
-  const R = 6371;
-  const toRad = (d: number) => (d * Math.PI) / 180;
-  const dLat = toRad(b.latitude - a.latitude);
-  const dLon = toRad(b.longitude - a.longitude);
-  const lat1 = toRad(a.latitude);
-  const lat2 = toRad(b.latitude);
-  const h =
-    Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
-  return R * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
 }
 
 export function estimateEliteSendFare(opts: {
@@ -482,10 +472,19 @@ export async function createEliteSend(input: CreateEliteSendInput) {
     }
   }
 
-  const distanceKm =
-    Math.round(
-      haversineKm(input.collection, input.delivery) * 100
-    ) / 100;
+  const route = await resolveQuoteRoute({
+    uid: input.passengerUid,
+    pickup: input.collection,
+    destination: input.delivery,
+    stops: [],
+  });
+  if (!route.verifiedRoadRoute || route.distanceMeters <= 0) {
+    throw Object.assign(
+      new Error('UNAVAILABLE: A verified road route is required before Elite Send can be priced. Straight-line distance cannot set the fare.'),
+      { status: 503, code: 'ROUTING_UNAVAILABLE' }
+    );
+  }
+  const distanceKm = Math.round((route.distanceMeters / 1000) * 100) / 100;
   if (distanceKm < 0.2) {
     throw Object.assign(new Error('INVALID_ARGUMENT: Collection and delivery are too close.'), {
       status: 400,
@@ -506,6 +505,9 @@ export async function createEliteSend(input: CreateEliteSendInput) {
     distanceKm,
     surcharges: fare.surcharges,
     totalZar: fare.fareZar,
+    verifiedRoadRoute: true,
+    routeIsEstimated: false,
+    routeSource: route.source,
   };
   const isCourier = serviceLine === 'ELITE_COURIER';
   const lockedRate = resolveCourierCommissionRatePercent();
@@ -949,8 +951,26 @@ async function assertApprovedOnlineDriver(uid: string, requireEligibility = true
 }
 
 async function listActiveDeliveryDocs(driverUid: string) {
-  const snap = await db.collection('elite_send_deliveries').where('driverUid', '==', driverUid).get();
-  return snap.docs.filter((d) => ACTIVE_DELIVERY_STATUSES.includes(d.data().status as EliteSendStatus));
+  const {
+    ELITE_SEND_ACTIVE_DOCS_MAX,
+    ELITE_SEND_ACTIVE_STATUSES,
+  } = await import('./firestoreReadBounds');
+  // Status-filtered + limited — never the driver's full Elite Send history.
+  try {
+    const snap = await db
+      .collection('elite_send_deliveries')
+      .where('driverUid', '==', driverUid)
+      .where('status', 'in', [...ELITE_SEND_ACTIVE_STATUSES])
+      .limit(ELITE_SEND_ACTIVE_DOCS_MAX)
+      .get();
+    return snap.docs;
+  } catch {
+    // Index-missing fallback: the driver's FULL list, filtered by status (was: any 120 parcels, which could hide an active one).
+    const snap = { docs: await collectAll(db.collection('elite_send_deliveries').where('driverUid', '==', driverUid), { label: 'elite-send-active-fallback', ceiling: 50_000 }) };
+    return snap.docs
+      .filter((d) => ACTIVE_DELIVERY_STATUSES.includes(d.data().status as EliteSendStatus))
+      .slice(0, ELITE_SEND_ACTIVE_DOCS_MAX);
+  }
 }
 
 export async function listDriverActiveEliteSend(driverUid: string) {
@@ -959,23 +979,36 @@ export async function listDriverActiveEliteSend(driverUid: string) {
   return {
     deliveries: docs.map((d) => publicDelivery(d.id, d.data())),
     note: 'Each parcel keeps its own status, PIN and payment record.',
+    page: { limit: docs.length, scope: 'ACTIVE_ONLY' as const },
   };
 }
 
 async function driverHasActivePassengerTrip(driverUid: string): Promise<boolean> {
-  const snap = await db.collection('trips').where('driverUid', '==', driverUid).get();
-  return snap.docs.some((d) =>
-    ['ACCEPTED', 'ARRIVED', 'IN_PROGRESS'].includes(String(d.data().status || ''))
-  );
+  const {
+    DRIVER_ACTIVE_PASSENGER_TRIP_STATUSES,
+    DRIVER_ACTIVE_PASSENGER_TRIP_QUERY_LIMIT,
+    hasActivePassengerTripStatus,
+  } = await import('./firestoreReadBounds');
+  // Live statuses only — never full trip history for a boolean gate.
+  try {
+    const snap = await db
+      .collection('trips')
+      .where('driverUid', '==', driverUid)
+      .where('status', 'in', [...DRIVER_ACTIVE_PASSENGER_TRIP_STATUSES])
+      .limit(DRIVER_ACTIVE_PASSENGER_TRIP_QUERY_LIMIT)
+      .get();
+    return !snap.empty;
+  } catch {
+    // Index-missing fallback: every trip of the driver (was: any 50, which could miss the live one).
+    const snap = { docs: await collectAll(db.collection('trips').where('driverUid', '==', driverUid), { label: 'elite-send-active-trip-fallback', ceiling: 50_000 }) };
+    return hasActivePassengerTripStatus(snap.docs.map((d) => d.data().status));
+  }
 }
 
 export async function listEliteSendOffers(driverUid: string) {
   await assertApprovedOnlineDriver(driverUid);
-  const snap = await db
-    .collection('elite_send_deliveries')
-    .where('status', '==', 'SEARCHING_FOR_DRIVER')
-    .limit(40)
-    .get();
+  // Every parcel still searching for a courier is considered (was: an arbitrary 40 platform-wide).
+  const snap = { docs: await collectAll(db.collection('elite_send_deliveries').where('status', '==', 'SEARCHING_FOR_DRIVER'), { label: 'elite-send-offers', ceiling: 10_000 }) };
   const now = Date.now();
   const active = await listActiveDeliveryDocs(driverUid);
   const activeStops = active.map((d) => toCourierStop(d.data()));
@@ -1866,11 +1899,7 @@ export async function adminListEliteSend(filters: {
 }
 
 export async function adminEliteSendOverview(opts?: { serviceLine?: ServiceLine | 'ALL' }) {
-  const snap = await db.collection('elite_send_deliveries').limit(200).get();
   const lineFilter = opts?.serviceLine && opts.serviceLine !== 'ALL' ? opts.serviceLine : null;
-  const docs = lineFilter
-    ? snap.docs.filter((d) => resolveServiceLine(d.data().serviceLine) === lineFilter)
-    : snap.docs;
   const counts: Record<string, number> = {
     active: 0,
     completed: 0,
@@ -1878,18 +1907,28 @@ export async function adminEliteSendOverview(opts?: { serviceLine?: ServiceLine 
     searching: 0,
     cancelled: 0,
   };
-  for (const d of docs) {
-    const s = String(d.data().status);
-    if (s === 'DELIVERED') counts.completed++;
-    else if (s === 'DELIVERY_FAILED') counts.failed++;
-    else if (s === 'SEARCHING_FOR_DRIVER' || s === 'REQUESTED') counts.searching++;
-    else if (s === 'CANCELLED') counts.cancelled++;
-    else if (ACTIVE_DELIVERY_STATUSES.includes(s as EliteSendStatus)) counts.active++;
-  }
+  // Every delivery, streamed in pages (the old overview counted only the first 200 documents).
+  let included = 0;
+  await scanAll(
+    db.collection('elite_send_deliveries'),
+    (d) => {
+      const data = d.data();
+      if (lineFilter && resolveServiceLine(data.serviceLine) !== lineFilter) return;
+      included += 1;
+      const s = String(data.status);
+      if (s === 'DELIVERED') counts.completed++;
+      else if (s === 'DELIVERY_FAILED') counts.failed++;
+      else if (s === 'SEARCHING_FOR_DRIVER' || s === 'REQUESTED') counts.searching++;
+      else if (s === 'CANCELLED') counts.cancelled++;
+      else if (ACTIVE_DELIVERY_STATUSES.includes(s as EliteSendStatus)) counts.active++;
+    },
+    { label: 'elite-send-overview', ceiling: 200_000 }
+  );
   return {
     counts,
-    sampleSize: docs.length,
+    sampleSize: included,
+    complete: true,
     serviceLine: lineFilter || 'ALL',
-    note: 'Counts from latest sample — not fabricated. Filter serviceLine to separate Courier from Elite Send.',
+    note: 'Counts over every delivery record. Filter serviceLine to separate Courier from Elite Send.',
   };
 }

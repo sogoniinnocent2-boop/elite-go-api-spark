@@ -23,6 +23,7 @@ export type EmailDeliveryStatus =
   | 'DELIVERED' // webhook confirmed mailbox delivery
   | 'BOUNCED'   // webhook/provider reported hard bounce or complaint
   | 'FAILED'
+  | 'SUPPRESSED' // deliberately not sent (e.g. marketing without consent). Never reported as delivered.
   | 'UNKNOWN';
 
 export interface EmailAttachment {
@@ -39,6 +40,9 @@ export interface EmailMessage {
   attachments?: EmailAttachment[];
   idempotencyKey: string;
   metadata?: Record<string, string>;
+  /** Defaults to TRANSACTIONAL (always sent). MARKETING needs recipientUid and recorded consent. */
+  category?: 'SECURITY' | 'TRANSACTIONAL' | 'COMPLIANCE' | 'MARKETING';
+  recipientUid?: string;
 }
 
 export interface EmailSendResult {
@@ -508,6 +512,20 @@ export async function sendEmailWithRetry(
   const attemptCount = existing.exists ? (existing.data() as EmailDeliveryLog).attemptCount + 1 : 1;
   const createdAt = existing.exists ? (existing.data() as EmailDeliveryLog).createdAt : now;
 
+  // Marketing is the ONLY category the user can switch off. Security, transactional and compliance mail always goes.
+  if (message.category === 'MARKETING') {
+    const prefs = message.recipientUid ? await db.collection('email_preferences').doc(message.recipientUid).get() : null;
+    if (!prefs || !prefs.exists || prefs.get('marketingOptIn') !== true) {
+      const skipped: EmailDeliveryLog = {
+        logId, idempotencyKey: message.idempotencyKey, to: maskEmail(message.to), toMasked: maskEmail(message.to), subject: message.subject,
+        status: 'SUPPRESSED', provider: provider.name, providerMessageId: null, evidence: 'MARKETING_NOT_CONSENTED', errorMessage: null,
+        attemptCount, createdAt, updatedAt: now, metadata: { ...(message.metadata ?? {}), category: 'MARKETING' },
+      };
+      await logRef.set(skipped);
+      return skipped;
+    }
+  }
+
   // Validate recipient address before invoking external providers.
   if (!isValidEmailAddress(message.to)) {
     const invalidLog: EmailDeliveryLog = {
@@ -568,6 +586,10 @@ export async function sendEmailWithRetry(
         subject: message.subject,
         textBody: message.textBody,
         htmlBody: message.htmlBody ?? null,
+        category: message.category ?? null,
+        recipientUid: message.recipientUid ?? null,
+        // Attachment bytes are never stored. A retry cannot recreate them, so it is not sent without them (see processEmailOutboxTick).
+        attachmentNames: (message.attachments ?? []).map((a) => a.filename),
         metadata: message.metadata ?? {},
         status: 'RETRY_PENDING',
         attemptCount,
@@ -635,6 +657,13 @@ export async function processEmailOutboxTick(
       summary.failed += 1;
       continue;
     }
+    if (Array.isArray(d.attachmentNames) && d.attachmentNames.length > 0) {
+      // Never send a statement or guide without its attachment. Mark it failed so the owner workflow can regenerate and resend.
+      await doc.ref.set({ status: 'FAILED', lastError: 'ATTACHMENT_NOT_RECOVERABLE', updatedAt: nowMs }, { merge: true });
+      await db.collection('emailDeliveryLogs').doc(doc.id).set({ status: 'FAILED', evidence: 'ATTACHMENT_NOT_RECOVERABLE', errorMessage: 'The attachment could not be recreated for a retry. Resend from the original workflow.', updatedAt: nowMs }, { merge: true });
+      summary.failed += 1;
+      continue;
+    }
     summary.retried += 1;
     const log = await sendEmailWithRetry(
       {
@@ -642,6 +671,8 @@ export async function processEmailOutboxTick(
         subject: d.subject,
         textBody: String(d.textBody ?? ''),
         htmlBody: typeof d.htmlBody === 'string' ? d.htmlBody : undefined,
+        category: typeof d.category === 'string' ? (d.category as EmailMessage['category']) : undefined,
+        recipientUid: typeof d.recipientUid === 'string' ? d.recipientUid : undefined,
         idempotencyKey: d.idempotencyKey,
         metadata: (d.metadata ?? {}) as Record<string, string>,
       },

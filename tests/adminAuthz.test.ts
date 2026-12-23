@@ -22,6 +22,14 @@ describe('admin authorisation gates', () => {
     expect(isRoleAllowed('SUPER_ADMIN', ['SAFETY_OFFICER'])).toBe(true);
   });
 
+  it('lets FOUNDER through staff gates but not SUPER_ADMIN-only ones, and does not widen FOUNDER_DELEGATE', () => {
+    expect(isRoleAllowed('FOUNDER', [...TAXI_ADMIN_REVIEW_ROLES])).toBe(true);
+    expect(isRoleAllowed('FOUNDER', [...TAXI_ADMIN_CASH_ROLES])).toBe(true);
+    expect(isRoleAllowed('FOUNDER', ['SUPER_ADMIN'])).toBe(false);
+    expect(isRoleAllowed('FOUNDER', ['SUPER_ADMIN', 'FOUNDER'])).toBe(true);
+    expect(isRoleAllowed('FOUNDER_DELEGATE', [...TAXI_ADMIN_CASH_ROLES])).toBe(false);
+  });
+
   it('rejects a missing or inactive-shaped role string', () => {
     expect(isRoleAllowed(undefined, [...TAXI_ADMIN_REVIEW_ROLES])).toBe(false);
     expect(isRoleAllowed('', [...TAXI_ADMIN_CASH_ROLES])).toBe(false);

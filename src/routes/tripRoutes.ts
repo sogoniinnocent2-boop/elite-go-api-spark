@@ -5,6 +5,8 @@ import {
   getPassengerTripShares,
   resolveTripShare,
   verifyPickupPin,
+  verifyPickupQr,
+  issuePickupQrCredential,
   createTrip,
   acceptTrip,
   declineTrip,
@@ -16,6 +18,7 @@ import {
   getTripWaiting,
   tipTrip,
   confirmTip,
+  confirmCashFare,
   changePickup,
   editTrip,
   resolveTripEdit,
@@ -43,6 +46,7 @@ import {
 import {
   generateTripShareSchema,
   verifyPinSchema,
+  verifyQrSchema,
   createTripSchema,
   cancelTripSchema,
   tipTripSchema,
@@ -79,6 +83,8 @@ router.post(
   validateBody(createTripSchema),
   createTrip
 );
+// The passenger's share list must be registered before `/:tripId`, or "share" is read as a trip id (Mission 8 defect).
+router.get('/share', authenticate, getPassengerTripShares);
 router.get('/:tripId/waiting', authenticate, getTripWaiting);
 router.get('/:tripId/receipt', authenticate, tripReceipt);
 // Register after /waiting and /receipt so those paths are not captured by :tripId.
@@ -98,6 +104,7 @@ router.post(
   sensitiveOperationLimiter,
   confirmTip
 );
+router.post('/:tripId/cash/confirm', authenticate, requireDriver(), sensitiveOperationLimiter, confirmCashFare);
 router.post(
   '/:tripId/pickup',
   authenticate,
@@ -174,9 +181,11 @@ router.post('/:tripId/expire', authenticate, expireTrip);
 
 router.post('/share', authenticate, sensitiveOperationLimiter, validateBody(generateTripShareSchema), generateTripShareToken);
 router.delete('/share/:shareId', authenticate, revokeTripShareToken);
-router.get('/share', authenticate, getPassengerTripShares);
 router.get('/share/resolve/:token', publicResolverLimiter, resolveTripShare);
 router.get('/share/resolve', publicResolverLimiter, resolveTripShare);
 router.post('/verify-pin', authenticate, sensitiveOperationLimiter, validateBody(verifyPinSchema), verifyPickupPin);
+// QR pickup verification: second method, same boarding result as the PIN.
+router.post('/verify-qr', authenticate, sensitiveOperationLimiter, validateBody(verifyQrSchema), verifyPickupQr);
+router.post('/:tripId/pickup-qr', authenticate, requirePassenger(), sensitiveOperationLimiter, issuePickupQrCredential);
 
 export default router;

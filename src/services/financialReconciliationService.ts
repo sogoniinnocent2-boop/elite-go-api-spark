@@ -8,6 +8,7 @@
 
 import { db } from '../config/firebase';
 import { recordTripCompletion, PaymentMethod } from './ledgerService';
+import { collectAll, countOf, scanAll } from './firestoreScan';
 
 export type FinancialEventStatus = 'PENDING' | 'LEDGER_WRITTEN' | 'FAILED';
 
@@ -162,11 +163,17 @@ export async function retryPendingFinancialEvents(limitN = 50): Promise<{
   written: number;
   failed: number;
 }> {
-  const snap = await db
-    .collection('tripFinancialEvents')
-    .where('status', 'in', ['PENDING', 'FAILED'])
-    .limit(limitN)
-    .get();
+  // Retryable events first. (Was: any limitN rows, so events that had exhausted their attempts could fill the whole page
+  // and starve genuinely retryable PENDING events forever.)
+  const everyOpen = await collectAll(db.collection('tripFinancialEvents').where('status', 'in', ['PENDING', 'FAILED']), {
+    label: 'open-financial-events',
+    ceiling: 50000,
+  });
+  const exhausted = (d: FirebaseFirestore.QueryDocumentSnapshot) => {
+    const e = d.data() as TripFinancialEvent;
+    return e.status === 'FAILED' && e.attempts >= MAX_ATTEMPTS ? 1 : 0;
+  };
+  const snap = { docs: everyOpen.sort((a, b) => exhausted(a) - exhausted(b)).slice(0, limitN) };
 
   let written = 0;
   let failed = 0;
@@ -180,7 +187,7 @@ export async function retryPendingFinancialEvents(limitN = 50): Promise<{
     if (result.status === 'LEDGER_WRITTEN') written++;
     else if (result.status === 'FAILED') failed++;
   }
-  return { processed: snap.size, written, failed };
+  return { processed: snap.docs.length, written, failed };
 }
 
 export interface ReconciliationReport {
@@ -188,10 +195,16 @@ export interface ReconciliationReport {
   completedTripsWithoutLedger: Array<{ tripId: string; driverUid: string; completedAt: number }>;
   pendingFinancialEvents: TripFinancialEvent[];
   failedFinancialEvents: TripFinancialEvent[];
+  /** Exact totals (the two lists above are display samples of at most 100 each). */
+  pendingFinancialEventsTotal: number;
+  failedFinancialEventsTotal: number;
   pendingElectronicSettlements: Array<{ tripId: string; driverUid: string; pendingHintCents: number }>;
   cashCommissionOutstandingCents: number;
   withdrawalsPending: number;
   withdrawalsFailed: number;
+  /** True when PENDING withdrawals hit the sample cap — not a lifetime census. */
+  withdrawalsPendingSampleTruncated?: boolean;
+  sampleNote?: string;
   duplicateLedgerHints: Array<{ tripId: string; type: string; count: number }>;
   statementMismatchHints: Array<{ statementId: string; statementNumber: string; reason: string }>;
 }
@@ -199,17 +212,12 @@ export interface ReconciliationReport {
 export async function buildReconciliationReport(): Promise<ReconciliationReport> {
   const thirtyDaysAgo = Date.now() - 30 * 24 * 60 * 60 * 1000;
 
-  const tripsSnap = await db
-    .collection('trips')
-    .where('status', '==', 'COMPLETED')
-    .where('completedAt', '>=', thirtyDaysAgo)
-    .limit(300)
-    .get();
-
   const completedTripsWithoutLedger: ReconciliationReport['completedTripsWithoutLedger'] = [];
   const pendingElectronicSettlements: ReconciliationReport['pendingElectronicSettlements'] = [];
 
-  for (const doc of tripsSnap.docs) {
+  // EVERY completed trip of the window is checked (cursor-paginated), not just the first page of results.
+  // The per-trip ledger lookups are independent reads, so they run in small concurrent batches.
+  const checkTrip = async (doc: FirebaseFirestore.QueryDocumentSnapshot) => {
     const t = doc.data();
     const tripId = doc.id;
     const paymentMethod = (t.paymentMethod as PaymentMethod) ?? 'CASH';
@@ -230,30 +238,56 @@ export async function buildReconciliationReport(): Promise<ReconciliationReport>
         pendingHintCents: typeof net === 'number' ? net : 0,
       });
     }
-  }
-
+  };
+  let batch: FirebaseFirestore.QueryDocumentSnapshot[] = [];
+  await scanAll(
+    db.collection('trips').where('status', '==', 'COMPLETED').where('completedAt', '>=', thirtyDaysAgo),
+    async (doc) => {
+      batch.push(doc);
+      if (batch.length >= 25) {
+        const run = batch;
+        batch = [];
+        await Promise.all(run.map(checkTrip));
+      }
+    },
+    { label: 'reconciliation:completedTrips' }
+  );
+  await Promise.all(batch.map(checkTrip));
+  // The report lists the oldest 100 of each (a sample for triage) but the COUNTS are exact.
   const pendingEv = await db.collection('tripFinancialEvents').where('status', '==', 'PENDING').limit(100).get();
   const failedEv = await db.collection('tripFinancialEvents').where('status', '==', 'FAILED').limit(100).get();
+  const pendingFinancialEventsTotal = await countOf(db.collection('tripFinancialEvents').where('status', '==', 'PENDING'));
+  const failedFinancialEventsTotal = await countOf(db.collection('tripFinancialEvents').where('status', '==', 'FAILED'));
 
-  const wallets = await db.collection('driverWallets').limit(200).get();
+  // Outstanding cash commission across ALL wallets (streamed; only the one field is downloaded).
   let cashCommissionOutstandingCents = 0;
-  wallets.docs.forEach((d) => {
-    cashCommissionOutstandingCents += d.data().cashCommissionOwedCents ?? 0;
-  });
+  await scanAll(
+    db.collection('driverWallets').select('cashCommissionOwedCents'),
+    (d) => {
+      cashCommissionOutstandingCents += d.data().cashCommissionOwedCents ?? 0;
+    },
+    { label: 'reconciliation:wallets' }
+  );
 
-  const wdPending = await db.collection('withdrawals').where('status', '==', 'PENDING').get();
-  const wdFailed = await db.collection('withdrawals').where('status', '==', 'FAILED').limit(100).get();
+  // Exact counts by server-side aggregation (no sampling, no cap).
+  const withdrawalsPendingCount = await countOf(db.collection('withdrawals').where('status', '==', 'PENDING'));
+  const withdrawalsFailedCount = await countOf(db.collection('withdrawals').where('status', '==', 'FAILED'));
 
-  // Duplicate ledger hints: same tripId+type appearing more than once (should be rare due to idempotency)
+  // Duplicate ledger hints: same tripId+type appearing more than once (should be rare due to idempotency).
+  // Covers every ledger row written in the reconciliation window, not only the latest page.
   const duplicateLedgerHints: ReconciliationReport['duplicateLedgerHints'] = [];
-  const txSnap = await db.collection('driverTransactions').orderBy('createdAt', 'desc').limit(400).get();
   const counts = new Map<string, number>();
-  txSnap.docs.forEach((d) => {
-    const data = d.data();
-    if (!data.tripId) return;
-    const key = `${data.tripId}::${data.type}`;
-    counts.set(key, (counts.get(key) ?? 0) + 1);
-  });
+  await scanAll(
+    db.collection('driverTransactions').where('createdAt', '>=', thirtyDaysAgo).select('tripId', 'type', 'createdAt'), // the cursor needs the range field
+
+    (d) => {
+      const data = d.data();
+      if (!data.tripId) return;
+      const key = `${data.tripId}::${data.type}`;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    },
+    { label: 'reconciliation:ledgerWindow' }
+  );
   counts.forEach((count, key) => {
     if (count > 1) {
       const [tripId, type] = key.split('::');
@@ -267,17 +301,19 @@ export async function buildReconciliationReport(): Promise<ReconciliationReport>
   for (const s of stmts.docs) {
     const stmt = s.data();
     if (stmt.supersededBy) continue;
-    const txs = await db
-      .collection('driverTransactions')
-      .where('driverUid', '==', stmt.driverUid)
-      .where('createdAt', '>=', stmt.periodStart)
-      .where('createdAt', '<=', stmt.periodEnd)
-      .limit(200)
-      .get();
     let gross = 0;
-    txs.docs.forEach((d) => {
-      if (d.data().type === 'TRIP_EARNING') gross += d.data().amountCents ?? 0;
-    });
+    // All of the statement period's ledger rows (a busy driver can exceed any fixed page).
+    await scanAll(
+      db
+        .collection('driverTransactions')
+        .where('driverUid', '==', stmt.driverUid)
+        .where('createdAt', '>=', stmt.periodStart)
+        .where('createdAt', '<=', stmt.periodEnd),
+      (d) => {
+        if (d.data().type === 'TRIP_EARNING') gross += d.data().amountCents ?? 0;
+      },
+      { label: 'reconciliation:statementPeriod' }
+    );
     if (gross !== (stmt.grossEarningsCents ?? 0)) {
       statementMismatchHints.push({
         statementId: stmt.statementId,
@@ -292,11 +328,16 @@ export async function buildReconciliationReport(): Promise<ReconciliationReport>
     completedTripsWithoutLedger,
     pendingFinancialEvents: pendingEv.docs.map((d) => d.data() as TripFinancialEvent),
     failedFinancialEvents: failedEv.docs.map((d) => d.data() as TripFinancialEvent),
+    pendingFinancialEventsTotal,
+    failedFinancialEventsTotal,
     pendingElectronicSettlements,
     cashCommissionOutstandingCents,
-    withdrawalsPending: wdPending.size,
-    withdrawalsFailed: wdFailed.size,
+    withdrawalsPending: withdrawalsPendingCount,
+    withdrawalsFailed: withdrawalsFailedCount,
+    withdrawalsPendingSampleTruncated: false,
     duplicateLedgerHints,
     statementMismatchHints,
+    sampleNote:
+      'Counts and totals are exact. The pending/failed financial-event lists are display samples (first 100 of each).',
   };
 }

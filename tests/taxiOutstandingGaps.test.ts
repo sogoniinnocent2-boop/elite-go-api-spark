@@ -1,11 +1,12 @@
 import { createMemoryDb } from '../src/taxi/db';
 import { COL } from '../src/taxi/engine';
 import * as passenger from '../src/taxi/passengerServices';
+import { employerConsentBody, guardianConsentBody } from './helpers/schoolConsent';
 import { taxiNotify, taxiNotificationProviders } from '../src/taxi/notify';
 
 describe('work employee invitations', () => {
   async function seedEmployer(db = createMemoryDb(), ownerUid = 'owner-1') {
-    const employer = await passenger.saveEmployer(db, ownerUid, { businessName: 'MineCo' });
+    const employer = await passenger.saveEmployer(db, ownerUid, { businessName: 'MineCo', ...employerConsentBody });
     return { db, ownerUid, employer };
   }
 
@@ -73,7 +74,7 @@ describe('work employee invitations', () => {
       passenger.claimWorkEmployeeInvitation(db, 'emp-4', { token: invite3.inviteCode })
     ).rejects.toMatchObject({ code: 'INVITE_EXPIRED' });
 
-    const otherOwner = await passenger.saveEmployer(db, 'owner-2', { businessName: 'OtherCo' });
+    const otherOwner = await passenger.saveEmployer(db, 'owner-2', { businessName: 'OtherCo', ...employerConsentBody });
     const foreign = await passenger.inviteWorkEmployee(db, 'owner-2', {
       employerId: otherOwner.employerId,
       name: 'X',
@@ -270,6 +271,7 @@ describe('school holiday calendar + manifest exclusion', () => {
       grade: '3',
       pickupArea: 'Unit 1',
       dropoffArea: 'Boitekong Primary',
+      ...guardianConsentBody,
     });
     const request = await passenger.createSchoolRequest(db, 'parent-1', {
       learnerId: learner.learnerId,
@@ -293,10 +295,11 @@ describe('school holiday calendar + manifest exclusion', () => {
     await expect(
       passenger.recordSchoolAttendance(db, 'driver-1', proposed.contractId, {
         event: 'PICKUP',
-        code: confirmed.pickupCode,
+        code: '000000',
         date: holiday,
       })
     ).rejects.toMatchObject({ code: 'HOLIDAY' });
+    expect(confirmed.pinMode).toBe('DAILY_ROTATING');
 
     const calendars = await passenger.relevantSchoolCalendars(db, 'parent-1');
     expect(calendars.calendars.length).toBeGreaterThanOrEqual(1);

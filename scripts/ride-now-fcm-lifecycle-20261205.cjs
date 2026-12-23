@@ -1,10 +1,12 @@
 /** Ride Now FCM lifecycle — see run via node from elite-go-api */
+const { assertEmulatorOnlyProbe, requireWebApiKeyFromEnv } = require('./_emulatorOnlyGuard.cjs');
+assertEmulatorOnlyProbe({ api: process.env.API });
 const admin = require('firebase-admin');
 const fs = require('fs');
 const path = require('path');
 
-const API = process.env.API || 'https://maximum-expressions-modification-hazards.trycloudflare.com/api/v1';
-const KEY = process.env.FIREBASE_WEB_API_KEY || 'AIzaSyA-KBZHRGWF4uNQBexKk6nK9e4g1aOvpjs';
+const API = process.env.API || 'http://127.0.0.1:3001/api/v1';
+const KEY = requireWebApiKeyFromEnv();
 const PASSENGER_EMAIL = 'theelitecrew911@gmail.com.test';
 const PASSENGER_PASS = 'Innocent@12';
 const DRIVER_EMAIL = 'sogoniinnocent2@gmail.com';

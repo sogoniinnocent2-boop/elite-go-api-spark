@@ -15,6 +15,7 @@ import {
 import { getMatchedOffers } from '../src/services/driverPortalService';
 import { acceptTripRequest, cancelTripTrusted } from '../src/services/tripLifecycle';
 import { seedCompliantEliteDriver } from './fixtures/eliteDriver';
+import { mintHttpFareQuote } from './helpers/mintHttpFareQuote';
 
 const PREFIX = `p01-${Date.now()}`;
 const passenger = `${PREFIX}-passenger`;
@@ -42,14 +43,16 @@ async function seedOnlineDriver(uid: string, overrides: Record<string, unknown> 
 }
 
 async function createRequestedTrip(uid = passenger): Promise<{ tripId: string; expiresAt: number }> {
+  const pickupLocation = { address: 'P01 Pickup', latitude: -26.1076, longitude: 28.0567 };
+  const destination = { address: 'P01 Dest', latitude: -26.12, longitude: 28.07 };
   const res = await request(app)
     .post('/api/v1/trips')
     .set('Authorization', `Bearer mock-token-${uid}`)
     .send({
-      pickupLocation: { address: 'P01 Pickup', latitude: -26.1076, longitude: 28.0567 },
-      destination: { address: 'P01 Dest', latitude: -26.12, longitude: 28.07 },
-      fareEstimate: 120,
-      routeIsEstimated: true,
+      pickupLocation,
+      destination,
+      fareQuoteId: await mintHttpFareQuote(app, uid, pickupLocation, destination),
+      routeIsEstimated: false,
       rideCategory: 'standard',
       idempotencyKey: `${PREFIX}-trip-${Math.random().toString(16).slice(2)}`,
     });

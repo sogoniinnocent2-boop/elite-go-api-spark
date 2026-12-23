@@ -14,6 +14,7 @@ import {
 import {
   COL,
   billingFor,
+  assertDepartureOperable,
   explainOnlineEligibility,
   listOperatorVehicles,
   listPendingFleetInvitations,
@@ -21,6 +22,15 @@ import {
   publicOperator,
 } from './engine';
 import { deliverWorkInvite } from './deliveryProviders';
+import {
+  recordSchoolConsent,
+  recordWorkConsent,
+  requireEmployerConsentEvidence,
+  requireGuardianConsentEvidence,
+  schoolTransportTodayIsoDate,
+  verifyAndConsumeSchoolDailyPin,
+  workConsentIsActive,
+} from './schoolSafeguarding';
 
 function id(prefix: string): string {
   return `${prefix}_${randomBytes(8).toString('hex')}`;
@@ -204,8 +214,13 @@ export async function createLocalRequest(db: TaxiDb, uid: string, body: Record<s
 }
 
 export async function acceptLocalRequest(db: TaxiDb, operatorUid: string, bookingId: string) {
+
   await expireStaleLocalRequests(db);
-  const result = await db.transact(async (tx) => {
+  {
+    const pre = await db.get(COL.bookings, bookingId);
+    const preDeparture = pre && pre.serviceType === 'LOCAL' && pre.operatorUid === operatorUid ? await db.get(COL.departures, pre.departureId) : null;
+    if (preDeparture) await assertDepartureOperable(db, preDeparture);
+  }  const result = await db.transact(async (tx) => {
     const booking = await tx.get(COL.bookings, bookingId);
     if (!booking || booking.serviceType !== 'LOCAL') throw new TaxiError(404, 'REQUEST_NOT_FOUND', 'Local request not found.');
     if (booking.operatorUid !== operatorUid) throw new TaxiError(403, 'NOT_YOUR_REQUEST', 'Another driver owns this request.');
@@ -272,7 +287,7 @@ export async function driverInbox(db: TaxiDb, operatorUid: string) {
   await expireStaleLocalRequests(db);
   const bookings = (await db.list(COL.bookings)).map((row) => row.data);
   const myDepartureIds = new Set(
-    (await db.list(COL.departures))
+    (await db.list(COL.departures, { field: 'operatorUid', value: operatorUid }))
       .map((row) => row.data)
       .filter((row) => row.operatorUid === operatorUid)
       .map((row) => row.departureId)
@@ -346,11 +361,12 @@ function weekdayCode(isoDate: string): string {
 }
 
 function todayIsoDate(): string {
-  return new Date().toISOString().slice(0, 10);
+  return schoolTransportTodayIsoDate();
 }
 
 export async function saveLearner(db: TaxiDb, parentUid: string, body: Record<string, any>) {
   if (!body.firstName || !body.schoolName) throw new TaxiError(400, 'MISSING_FIELD', 'Learner first name and school are required.');
+  const evidence = requireGuardianConsentEvidence(parentUid, body);
   const learnerId = id('lrn');
   const learner = {
     learnerId,
@@ -360,18 +376,24 @@ export async function saveLearner(db: TaxiDb, parentUid: string, body: Record<st
     grade: String(body.grade || '').slice(0, 40),
     pickupArea: String(body.pickupArea || '').slice(0, 160),
     dropoffArea: String(body.dropoffArea || '').slice(0, 160),
+    guardianConsent: true,
+    guardianConsentAt: evidence.consentedAt,
+    guardianFullName: evidence.guardianFullName,
+    guardianRelationship: evidence.guardianRelationship,
+    consentVersion: evidence.consentVersion,
     createdAt: now(),
   };
   await db.set(COL.learners, learnerId, learner);
-  return learner;
+  const consent = await recordSchoolConsent(db, parentUid, learnerId, evidence);
+  return { ...learner, consentId: consent.consentId, consentNote: 'A checkbox alone is not legal proof of guardianship. Public learner launch remains closed.' };
 }
 
 export async function myLearners(db: TaxiDb, parentUid: string) {
-  return (await db.list(COL.learners)).map((row) => row.data).filter((row) => row.parentUid === parentUid);
+  return (await db.list(COL.learners, { field: 'parentUid', value: parentUid })).map((row) => row.data).filter((row) => row.parentUid === parentUid);
 }
 
 export async function mySchoolRequests(db: TaxiDb, parentUid: string) {
-  return (await db.list(COL.schoolRequests))
+  return (await db.list(COL.schoolRequests, { field: 'parentUid', value: parentUid }))
     .map((row) => row.data)
     .filter((row) => row.parentUid === parentUid)
     .map((row) => ({
@@ -485,12 +507,21 @@ export async function confirmSchoolContract(db: TaxiDb, parentUid: string, contr
   const contract = await db.get(COL.schoolContracts, contractId);
   if (!contract || contract.parentUid !== parentUid) throw new TaxiError(403, 'NOT_YOUR_CONTRACT', 'You cannot confirm this contract.');
   if (contract.status !== 'PROPOSED') throw new TaxiError(409, 'NOT_PROPOSED', 'This contract is not waiting for your confirmation.');
-  const code = randomBytes(3).toString('hex').toUpperCase();
   contract.status = 'ACTIVE';
   contract.paymentStatus = 'DUE';
-  contract.pickupCodeHash = hash(code);
   contract.confirmedAt = now();
+  contract.pinMode = 'DAILY_ROTATING';
   await db.set(COL.schoolContracts, contractId, contract);
+  const consents = (await db.list(COL.consentRecords, { field: 'learnerId', value: contract.learnerId }))
+    .map((row) => row.data)
+    .filter((row) => row.learnerId === contract.learnerId && row.kind === 'SCHOOL' && row.revoked !== true);
+  for (const consent of consents) {
+    if (!consent.contractId) {
+      const audit = Array.isArray(consent.audit) ? consent.audit : [];
+      audit.push({ at: now(), action: 'CONSENT_LINKED_TO_CONTRACT', actorUid: parentUid, contractId });
+      await db.set(COL.consentRecords, consent.consentId, { ...consent, contractId, audit });
+    }
+  }
   const paymentId = id('pay');
   await db.set(COL.payments, paymentId, {
     paymentId,
@@ -508,22 +539,97 @@ export async function confirmSchoolContract(db: TaxiDb, parentUid: string, contr
     status: 'ACTIVE',
     paymentStatus: 'DUE',
     paymentLabel: paymentLabel('DUE'),
-    pickupCode: code,
     learnerFirstName: contract.learnerFirstName,
     schoolName: contract.schoolName,
     plan: contract.plan,
-    note: 'Give the pickup code only to the assigned driver. Choosing weekly or monthly did not collect money.',
+    pinMode: 'DAILY_ROTATING',
+    note: 'Issue a daily PICKUP and DROPOFF PIN before each handover. A PIN is not proof of attendance. Choosing weekly or monthly did not collect money.',
   };
 }
 
-export async function confirmSchoolPayment(db: TaxiDb, operatorUid: string, contractId: string, reference: string) {
+export async function confirmSchoolPayment(
+  db: TaxiDb,
+  operatorUid: string,
+  contractId: string,
+  referenceOrBody: string | Record<string, any>
+) {
+  const body = typeof referenceOrBody === 'string' ? { reference: referenceOrBody } : referenceOrBody || {};
+  const reference = String(body.reference || '');
   if (!reference || reference.trim().length < 3) throw new TaxiError(400, 'REFERENCE_REQUIRED', 'Record how the operator received the money.');
   const contract = await db.get(COL.schoolContracts, contractId);
   if (!contract || contract.operatorUid !== operatorUid) throw new TaxiError(403, 'NOT_YOUR_CONTRACT', 'You cannot record payment on this contract.');
+  if (contract.status !== 'ACTIVE') {
+    throw new TaxiError(409, 'NOT_ACTIVE', 'Payment can only be recorded on an active school contract.');
+  }
+  if (['DISPUTED', 'CORRECTED', 'REVERSED'].includes(String(contract.paymentStatus || ''))) {
+    throw new TaxiError(409, 'PAYMENT_LOCKED', 'This payment record is locked. Request an authorised correction. The original record cannot be edited.');
+  }
+  const expectedAmount = Number(contract.priceCents || 0);
+  if (body.amountCents != null && Number(body.amountCents) !== expectedAmount) {
+    throw new TaxiError(400, 'AMOUNT_MISMATCH', 'Recorded amount must match the contract price. Elite Go does not independently verify the money.');
+  }
+  if (body.currency != null && String(body.currency).toUpperCase() !== 'ZAR') {
+    throw new TaxiError(400, 'BAD_CURRENCY', 'School payment records use ZAR only.');
+  }
+  const method = String(body.method || 'OPERATOR_ATTESTED').toUpperCase();
+  if (!['OPERATOR_ATTESTED', 'CASH', 'EFT'].includes(method)) {
+    throw new TaxiError(400, 'BAD_METHOD', 'Record cash, EFT, or an operator-attested reference. This is not a live charge.');
+  }
+  const trimmed = reference.trim();
+  if (contract.paymentStatus === 'PAID_OPERATOR_CONFIRMED') {
+    if (String(contract.paymentReference || '') === trimmed) {
+      return {
+        contractId,
+        paymentStatus: contract.paymentStatus,
+        paymentLabel: paymentLabel(contract.paymentStatus),
+        independentlyVerified: false,
+        replayed: true,
+        paymentRecordedAt: contract.paymentRecordedAt || null,
+        paymentRecordedBy: contract.paymentRecordedBy || operatorUid,
+        amountCents: expectedAmount,
+        currency: 'ZAR',
+      };
+    }
+    throw new TaxiError(409, 'ALREADY_RECORDED', 'School payment is already recorded. Elite Go has not independently verified the money.');
+  }
+  const recordedAt = now();
   contract.paymentStatus = 'PAID_OPERATOR_CONFIRMED';
-  contract.paymentReference = reference.trim();
+  contract.paymentReference = trimmed;
+  contract.paymentRecordedBy = operatorUid;
+  contract.paymentRecordedAt = recordedAt;
+  contract.paymentMethod = method;
+  contract.paymentAmountCents = expectedAmount;
+  contract.paymentCurrency = 'ZAR';
   await db.set(COL.schoolContracts, contractId, contract);
-  return { contractId, paymentStatus: contract.paymentStatus, paymentLabel: paymentLabel(contract.paymentStatus), independentlyVerified: false };
+  const dueRows = (await db.list(COL.payments, { field: 'contractId', value: contractId }))
+    .map((row) => row.data)
+    .filter((row) => row.contractId === contractId && row.kind === 'SCHOOL');
+  for (const row of dueRows) {
+    await db.set(COL.payments, row.paymentId, {
+      ...row,
+      status: 'PAID_OPERATOR_CONFIRMED',
+      reference: trimmed,
+      recordedBy: operatorUid,
+      recordedAt,
+      amountCents: expectedAmount,
+      currency: 'ZAR',
+      method,
+      independentlyVerified: false,
+    });
+  }
+  return {
+    contractId,
+    paymentStatus: contract.paymentStatus,
+    paymentLabel: paymentLabel(contract.paymentStatus),
+    independentlyVerified: false,
+    replayed: false,
+    paymentRecordedAt: recordedAt,
+    paymentRecordedBy: operatorUid,
+    amountCents: expectedAmount,
+    currency: 'ZAR',
+    method,
+    note: 'Elite Go has not independently verified that this money was received.',
+  };
 }
 
 async function holidayDatesForContract(db: TaxiDb, contract: Record<string, any>): Promise<Set<string>> {
@@ -556,8 +662,11 @@ export async function recordSchoolAttendance(db: TaxiDb, operatorUid: string, co
   if (holidays.has(attendanceDate)) {
     throw new TaxiError(409, 'HOLIDAY', 'This date is a school holiday on the calendar. Attendance was not recorded.');
   }
-  if (!body.code || hash(String(body.code).toUpperCase()) !== contract.pickupCodeHash) {
-    throw new TaxiError(403, 'BAD_CODE', 'The pickup code does not match. The learner cannot be marked as handed over.');
+  const prior = (await db.list(COL.attendance, { field: 'contractId', value: contractId }))
+    .map((row) => row.data)
+    .filter((row) => row.contractId === contractId && row.kind === 'SCHOOL' && row.event === event && String(row.date || '') === attendanceDate);
+  if (prior.length) {
+    throw new TaxiError(409, 'ALREADY_RECORDED', 'This school attendance event is already recorded for that date. A PIN is not reusable proof of a second handover.');
   }
   const attendanceId = id('att');
   const record = {
@@ -565,11 +674,26 @@ export async function recordSchoolAttendance(db: TaxiDb, operatorUid: string, co
     contractId,
     kind: 'SCHOOL',
     event,
+    date: attendanceDate,
     operatorUid,
     learnerFirstName: contract.learnerFirstName,
     at: now(),
+    pinVerified: true,
+    pinId: null as string | null,
+    verifiedBy: null as string | null,
+    verifiedAt: null as number | null,
+    note: 'Attendance is the operator record after daily PIN check. The PIN itself is not proof of attendance.',
   };
-  await db.set(COL.attendance, attendanceId, record);
+  const verified = await verifyAndConsumeSchoolDailyPin(
+    db,
+    operatorUid,
+    contract,
+    { ...body, date: attendanceDate },
+    record
+  );
+  record.pinId = verified.pinId;
+  record.verifiedBy = verified.verifiedBy;
+  record.verifiedAt = verified.verifiedAt;
   await notify(db, contract.parentUid, event === 'PICKUP' ? 'LEARNER_COLLECTED' : 'LEARNER_DROPPED', event === 'PICKUP' ? 'Learner collected' : 'Learner dropped off', `${contract.learnerFirstName} · ${event.toLowerCase()} recorded by the assigned driver.`);
   return record;
 }
@@ -618,11 +742,11 @@ export async function schoolContractHistory(db: TaxiDb, uid: string, contractId:
   if (contract.parentUid !== uid && contract.operatorUid !== uid) {
     throw new TaxiError(403, 'NOT_YOUR_CONTRACT', 'You cannot view boarding history for this contract.');
   }
-  const attendance = (await db.list(COL.attendance))
+  const attendance = (await db.list(COL.attendance, { field: 'contractId', value: contractId }))
     .map((row) => row.data)
     .filter((row) => row.contractId === contractId && row.kind === 'SCHOOL')
     .sort((a, b) => Number(a.at || 0) - Number(b.at || 0));
-  const absences = (await db.list(COL.absences))
+  const absences = (await db.list(COL.absences, { field: 'contractId', value: contractId }))
     .map((row) => row.data)
     .filter((row) => row.contractId === contractId)
     .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
@@ -639,11 +763,11 @@ export async function schoolContractHistory(db: TaxiDb, uid: string, contractId:
 export async function schoolDailyManifest(db: TaxiDb, operatorUid: string, date?: string) {
   const travelDate = date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : todayIsoDate();
   const weekday = weekdayCode(travelDate);
-  const absences = (await db.list(COL.absences))
+  const absences = (await db.list(COL.absences, { field: 'operatorUid', value: operatorUid }))
     .map((row) => row.data)
     .filter((row) => row.operatorUid === operatorUid && row.date === travelDate);
   const absentContractIds = new Set(absences.map((row) => row.contractId));
-  const contracts = (await db.list(COL.schoolContracts))
+  const contracts = (await db.list(COL.schoolContracts, { field: 'operatorUid', value: operatorUid }))
     .map((row) => row.data)
     .filter((row) => row.operatorUid === operatorUid && row.status === 'ACTIVE')
     .filter((row) => !Array.isArray(row.days) || row.days.includes(weekday) || !row.days?.length);
@@ -716,24 +840,31 @@ function publicWorkRequest(request: Record<string, any>) {
 export async function saveEmployer(db: TaxiDb, uid: string, body: Record<string, any>) {
   const businessName = String(body.businessName || body.employerName || '').trim();
   if (!businessName) throw new TaxiError(400, 'MISSING_FIELD', 'Business name is required.');
+  const evidence = requireEmployerConsentEvidence(uid, { ...body, businessName });
   const employerId = id('emp');
   const employer = {
     employerId,
     ownerUid: uid,
     businessName: businessName.slice(0, 120),
     registrationNumber: String(body.registrationNumber || '').trim().slice(0, 40),
+    employerAuthorityConsent: true,
+    employerAuthorityConsentAt: evidence.consentedAt,
+    authorisedName: evidence.authorisedName,
+    authorityRole: evidence.authorityRole,
+    consentVersion: evidence.consentVersion,
     createdAt: now(),
   };
   await db.set(COL.employers, employerId, employer);
-  return employer;
+  const consent = await recordWorkConsent(db, uid, employerId, evidence);
+  return { ...employer, consentId: consent.consentId, consentNote: 'A checkbox alone is not legal proof of employer authority.' };
 }
 
 export async function myEmployers(db: TaxiDb, uid: string) {
-  return (await db.list(COL.employers)).map((row) => row.data).filter((row) => row.ownerUid === uid);
+  return (await db.list(COL.employers, { field: 'ownerUid', value: uid })).map((row) => row.data).filter((row) => row.ownerUid === uid);
 }
 
 export async function myWorkRequests(db: TaxiDb, uid: string) {
-  return (await db.list(COL.workRequests))
+  return (await db.list(COL.workRequests, { field: 'requesterUid', value: uid }))
     .map((row) => row.data)
     .filter((row) => row.requesterUid === uid)
     .map((row) => ({
@@ -751,6 +882,9 @@ export async function createWorkRequest(db: TaxiDb, uid: string, body: Record<st
     const employer = await db.get(COL.employers, employerId);
     if (!employer || employer.ownerUid !== uid) {
       throw new TaxiError(403, 'NOT_YOUR_EMPLOYER', 'That employer profile is not on your account.');
+    }
+    if (!workConsentIsActive(employer)) {
+      throw new TaxiError(409, 'CONSENT_REVOKED', 'Employer authority is revoked. A work request was not created.');
     }
     employerName = employer.businessName;
   }
@@ -862,28 +996,49 @@ export async function recordWorkAttendance(db: TaxiDb, operatorUid: string, cont
   }
   const event = String(body.event || '');
   if (!['PICKUP', 'DROPOFF'].includes(event)) throw new TaxiError(400, 'BAD_EVENT', 'Record pickup or drop-off.');
-  if (contract.boardingCodeHash) {
-    if (!body.code || hash(String(body.code).toUpperCase()) !== contract.boardingCodeHash) {
-      throw new TaxiError(403, 'BAD_CODE', 'The boarding code does not match. Attendance was not recorded.');
-    }
+  const attendanceDate =
+    body.date && /^\d{4}-\d{2}-\d{2}$/.test(String(body.date)) ? String(body.date) : todayIsoDate();
+  const prior = (await db.list(COL.attendance, { field: 'contractId', value: contractId }))
+    .map((row) => row.data)
+    .filter((row) => row.contractId === contractId && row.kind === 'WORK' && row.event === event && String(row.date || '') === attendanceDate);
+  if (prior.length) {
+    throw new TaxiError(409, 'ALREADY_RECORDED', 'This work attendance event is already recorded for that date.');
   }
   const attendanceId = id('att');
   const record = {
     attendanceId,
     contractId,
+    date: attendanceDate,
     kind: 'WORK',
     event,
     operatorUid,
     workplace: contract.workplace,
     at: now(),
+    pinVerified: true,
+    note: 'Attendance is the operator record after PIN check. The PIN itself is not proof of attendance.',
   };
-  await db.set(COL.attendance, attendanceId, record);
+  await db.transact(async (tx) => {
+    const live = await tx.get(COL.workContracts, contractId);
+    if (!live || live.operatorUid !== operatorUid || live.status !== 'ACTIVE') {
+      throw new TaxiError(403, 'NOT_YOUR_CONTRACT', 'No active work contract for this driver.');
+    }
+    if (live.employerId) {
+      const employer = await tx.get(COL.employers, live.employerId);
+      if (!workConsentIsActive(employer)) {
+        throw new TaxiError(409, 'CONSENT_REVOKED', 'Employer authority is revoked. Work attendance was not recorded.');
+      }
+    }
+    if (!live.boardingCodeHash || !body.code || hash(String(body.code).toUpperCase()) !== live.boardingCodeHash) {
+      throw new TaxiError(403, 'BAD_CODE', 'The boarding code does not match. Attendance was not recorded.');
+    }
+    tx.set(COL.attendance, attendanceId, record);
+  });
   await notify(db, contract.requesterUid, event === 'PICKUP' ? 'WORK_PICKUP' : 'WORK_DROPOFF', event === 'PICKUP' ? 'Work pickup recorded' : 'Work drop-off recorded', `${contract.workplace} · ${event.toLowerCase()}.`);
   return record;
 }
 
 export async function myRecurring(db: TaxiDb, uid: string) {
-  const school = (await db.list(COL.schoolContracts))
+  const school = (await db.list(COL.schoolContracts, { field: 'parentUid', value: uid }))
     .map((row) => row.data)
     .filter((row) => row.parentUid === uid)
     .map((row) => {
@@ -895,7 +1050,7 @@ export async function myRecurring(db: TaxiDb, uid: string) {
       delete copy.pickupCodeHash;
       return copy;
     });
-  const work = (await db.list(COL.workContracts))
+  const work = (await db.list(COL.workContracts, { field: 'requesterUid', value: uid }))
     .map((row) => row.data)
     .filter((row) => row.requesterUid === uid)
     .map((row) => {
@@ -920,6 +1075,10 @@ export async function adminContractSummaries(db: TaxiDb) {
     status: row.data.status,
     plan: row.data.plan,
     paymentLabel: paymentLabel(row.data.paymentStatus),
+    independentlyVerified: false,
+    paymentRecordedAt: row.data.paymentRecordedAt || null,
+    paymentRecordedBy: row.data.paymentRecordedBy || null,
+    paymentAmountCents: row.data.paymentAmountCents ?? row.data.priceCents ?? null,
   }));
   const work = (await db.list(COL.workContracts)).map((row) => ({
     contractId: row.data.contractId,
@@ -962,7 +1121,7 @@ export async function myWorkspace(db: TaxiDb, uid: string) {
   const operator = await db.get(COL.operators, uid);
   const vehicles = await listOperatorVehicles(db, uid);
   const inbox = await driverInbox(db, uid);
-  const departures = (await db.list(COL.departures)).map((row) => row.data).filter((row) => row.operatorUid === uid).map((row) => ({
+  const departures = (await db.list(COL.departures, { field: 'operatorUid', value: uid })).map((row) => row.data).filter((row) => row.operatorUid === uid).map((row) => ({
     departureId: row.departureId,
     serviceType: row.serviceType,
     origin: row.origin,
@@ -974,14 +1133,14 @@ export async function myWorkspace(db: TaxiDb, uid: string) {
     seatCount: Array.isArray(row.seats) ? row.seats.length : 0,
     farePerPassengerCents: row.farePerPassengerCents || 0,
   }));
-  const bookings = (await db.list(COL.bookings)).map((row) => row.data).filter((row) => row.operatorUid === uid).map((row) => {
+  const bookings = (await db.list(COL.bookings, { field: 'operatorUid', value: uid })).map((row) => row.data).filter((row) => row.operatorUid === uid).map((row) => {
     const copy: Record<string, any> = { ...row, cashLabel: cashLabel(row.cashStatus) };
     delete copy.tokenHash;
     delete copy.ticketToken;
     return copy;
   });
   const bookingsByStatus = groupBookingsByStatus(bookings);
-  const school = (await db.list(COL.schoolContracts)).map((row) => row.data).filter((row) => row.operatorUid === uid).map((row) => ({
+  const school = (await db.list(COL.schoolContracts, { field: 'operatorUid', value: uid })).map((row) => row.data).filter((row) => row.operatorUid === uid).map((row) => ({
     contractId: row.contractId,
     status: row.status,
     schoolName: row.schoolName,
@@ -997,7 +1156,7 @@ export async function myWorkspace(db: TaxiDb, uid: string) {
     paymentStatus: row.paymentStatus,
     paymentLabel: paymentLabel(row.paymentStatus),
   }));
-  const work = (await db.list(COL.workContracts)).map((row) => row.data).filter((row) => row.operatorUid === uid).map((row) => ({
+  const work = (await db.list(COL.workContracts, { field: 'operatorUid', value: uid })).map((row) => row.data).filter((row) => row.operatorUid === uid).map((row) => ({
     contractId: row.contractId,
     status: row.status,
     employerName: row.employerName,
@@ -1152,10 +1311,12 @@ export async function inviteWorkEmployee(db: TaxiDb, ownerUid: string, body: Rec
     phone: phone || null,
     email: email || null,
     employerName: employer.businessName,
+    expiresAt: invitation.expiresAt,
   });
   invitation.deliveryStatus = delivery.deliveryStatus;
   invitation.smsDelivery = delivery.smsDelivery;
   invitation.emailDelivery = delivery.emailDelivery;
+  invitation.emailState = delivery.emailState;
   invitation.deliveryAttempts = delivery.attempts.map((a) => ({
     channel: a.channel,
     toMasked: a.toMasked,
@@ -1181,6 +1342,7 @@ export async function inviteWorkEmployee(db: TaxiDb, ownerUid: string, body: Rec
     deliveryStatus: delivery.deliveryStatus,
     pushDelivery: 'UNAVAILABLE',
     emailDelivery: delivery.emailDelivery,
+    emailState: delivery.emailState,
     smsDelivery: delivery.smsDelivery,
     note: delivery.note,
   };
@@ -1232,10 +1394,12 @@ export async function resendWorkEmployeeInvitation(db: TaxiDb, ownerUid: string,
     phone: invitation.intendedPhone || null,
     email: invitation.intendedEmail || null,
     employerName: employer?.businessName,
+    expiresAt: invitation.expiresAt,
   });
   invitation.deliveryStatus = delivery.deliveryStatus;
   invitation.smsDelivery = delivery.smsDelivery;
   invitation.emailDelivery = delivery.emailDelivery;
+  invitation.emailState = delivery.emailState;
   invitation.deliveryAttempts = delivery.attempts.map((a) => ({
     channel: a.channel,
     toMasked: a.toMasked,
@@ -1285,13 +1449,13 @@ export async function claimWorkEmployeeInvitation(
   const token = String(body.token || body.inviteCode || '').trim();
   if (token.length < 20) throw new TaxiError(400, 'BAD_TOKEN', 'A valid invite token is required.');
   const tokenHash = hash(token);
-  const invitation = (await db.list(COL.workEmployeeInvitations))
+  const invitation = (await db.list(COL.workEmployeeInvitations, { field: 'tokenHash', value: tokenHash }))
     .map((row) => row.data)
     .find((row) => row.tokenHash === tokenHash);
   if (!invitation) throw new TaxiError(404, 'INVITE_NOT_FOUND', 'Invitation token is invalid, used or unknown.');
 
   if (invitation.status === 'ACCEPTED' && invitation.employeeUid === employeeUid) {
-    const existing = (await db.list(COL.workEmployees))
+    const existing = (await db.list(COL.workEmployees, { field: 'employerId', value: invitation.employerId }))
       .map((row) => row.data)
       .find((row) => row.employerId === invitation.employerId && row.employeeUid === employeeUid);
     return {
@@ -1326,7 +1490,7 @@ export async function claimWorkEmployeeInvitation(
     }
   }
 
-  const already = (await db.list(COL.workEmployees))
+  const already = (await db.list(COL.workEmployees, { field: 'employerId', value: invitation.employerId }))
     .map((row) => row.data)
     .find((row) => row.employerId === invitation.employerId && row.employeeUid === employeeUid && row.status !== 'DEACTIVATED');
   if (already) {
@@ -1394,7 +1558,7 @@ export async function claimWorkEmployeeInvitation(
 }
 
 export async function myWorkEmployments(db: TaxiDb, employeeUid: string) {
-  const rows = (await db.list(COL.workEmployees))
+  const rows = (await db.list(COL.workEmployees, { field: 'employeeUid', value: employeeUid }))
     .map((row) => row.data)
     .filter((row) => row.employeeUid === employeeUid)
     .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
@@ -1533,7 +1697,7 @@ export async function listAdminPassengers(
 
 export async function getAdminPassenger(db: TaxiDb, uid: string) {
   const state = await db.get(COL.passengerAdminState, uid);
-  const bookings = (await db.list(COL.bookings))
+  const bookings = (await db.list(COL.bookings, { field: 'passengerUid', value: uid }))
     .map((row) => row.data)
     .filter((row) => row.passengerUid === uid);
   const hint = {
@@ -1553,7 +1717,7 @@ export async function suspendAdminPassenger(db: TaxiDb, actorUid: string, uid: s
   const why = clipStr(reason, 400);
   if (!why) throw new TaxiError(400, 'MISSING_FIELD', 'A suspension reason is required.');
   const existing = (await db.get(COL.passengerAdminState, uid)) || { uid };
-  const bookings = (await db.list(COL.bookings))
+  const bookings = (await db.list(COL.bookings, { field: 'passengerUid', value: uid }))
     .map((row) => row.data)
     .filter((row) => row.passengerUid === uid);
   existing.status = 'SUSPENDED';
@@ -1593,7 +1757,7 @@ export async function reinstateAdminPassenger(db: TaxiDb, actorUid: string, uid:
 }
 
 export async function adminPassengerBookings(db: TaxiDb, uid: string) {
-  const bookings = (await db.list(COL.bookings))
+  const bookings = (await db.list(COL.bookings, { field: 'passengerUid', value: uid }))
     .map((row) => row.data)
     .filter((row) => row.passengerUid === uid)
     .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
@@ -1686,7 +1850,7 @@ export async function createComplaint(db: TaxiDb, uid: string, body: Record<stri
 }
 
 export async function myComplaints(db: TaxiDb, uid: string) {
-  const rows = (await db.list(COL.complaints))
+  const rows = (await db.list(COL.complaints, { field: 'reporterUid', value: uid }))
     .map((row) => row.data)
     .filter((row) => row.reporterUid === uid)
     .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))

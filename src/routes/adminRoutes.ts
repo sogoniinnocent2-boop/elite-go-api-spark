@@ -1,4 +1,6 @@
+import { decideRenewalHandler, listRenewalsHandler } from '../controllers/documentRenewalController';
 import { db } from '../config/firebase';
+import { CursorError, pageMeta, parsePageRequest, readPage } from '../services/adminPagination';
 import { tripDisplayReference } from '../services/tripReference';
 import { Router, Request, Response, NextFunction } from 'express';
 import {
@@ -15,7 +17,19 @@ import {
   updateSupportCaseStatus,
   sendBroadcastNotification,
   cleanupAccounts,
-  getAdminSession
+  getAdminSession,
+  getAdminOverview,
+  getAdminTrips,
+  getAdminLiveOps,
+  getAdminPassengers,
+  getAdminPassengerDetails,
+  getAdminAnalytics,
+  getAdminDrivers,
+  listFounderVaultHandler,
+  createFounderVaultHandler,
+  updateFounderVaultHandler,
+  deleteFounderVaultHandler,
+  listAdminNotificationLogs
 } from '../controllers/adminController';
 import {
   listPassengerSupportCases,
@@ -45,6 +59,13 @@ import {
   migrateLegacyEliteScanHandler,
 } from '../controllers/eliteScanController';
 import {
+  clearVehicleComplianceOverrideHandler,
+  getVehicleComplianceHandler,
+  listVehicleComplianceHandler,
+  setDriverDocumentRequirementsHandler,
+  setVehicleComplianceOverrideHandler,
+} from '../controllers/vehicleComplianceController';
+import {
   adminEliteSendOverview,
   adminListEliteSend,
   confirmRefundEliteSend,
@@ -68,10 +89,13 @@ import {
   shieldFindingsHandler,
   shieldOverviewHandler,
   shieldRiskScanHandler,
+  fraudAlertsHandler,
+  fraudScanHandler,
   shieldTrustPassportHandler,
 } from '../controllers/eliteShieldController';
 import {
   adminDecideIdentityChallengeHandler,
+  adminIdentityChallengeEvidenceHandler,
   adminListIdentityChallengeAppealsHandler,
   adminListIdentityChallengesHandler,
 } from '../controllers/identityChallengeController';
@@ -91,6 +115,58 @@ function validateBody(schema: any) {
 }
 
 router.get('/session', authenticate, getAdminSession);
+router.get(
+  '/overview',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'FOUNDER', 'SAFETY_OFFICER', 'SUPPORT_AGENT', 'FINANCE_ADMIN', 'MARKETING_ADMIN']),
+  getAdminOverview
+);
+router.get(
+  '/trips',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'FOUNDER', 'SAFETY_OFFICER', 'SUPPORT_AGENT', 'FINANCE_ADMIN']),
+  getAdminTrips
+);
+router.get(
+  '/live-ops',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'FOUNDER', 'SAFETY_OFFICER', 'SUPPORT_AGENT']),
+  getAdminLiveOps
+);
+router.get(
+  '/passengers',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'FOUNDER', 'SAFETY_OFFICER', 'SUPPORT_AGENT']),
+  getAdminPassengers
+);
+router.get(
+  '/passengers/:passengerUid/details',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'FOUNDER', 'SAFETY_OFFICER', 'SUPPORT_AGENT']),
+  getAdminPassengerDetails
+);
+router.get(
+  '/analytics',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'FOUNDER', 'SAFETY_OFFICER', 'SUPPORT_AGENT', 'FINANCE_ADMIN', 'MARKETING_ADMIN']),
+  getAdminAnalytics
+);
+router.get(
+  '/drivers',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'FOUNDER', 'SAFETY_OFFICER', 'SUPPORT_AGENT']),
+  getAdminDrivers
+);
+router.get('/founder-vault', authenticate, requireRole(['SUPER_ADMIN', 'FOUNDER']), listFounderVaultHandler);
+router.post('/founder-vault', authenticate, requireRole(['SUPER_ADMIN', 'FOUNDER']), createFounderVaultHandler);
+router.put('/founder-vault/:id', authenticate, requireRole(['SUPER_ADMIN', 'FOUNDER']), updateFounderVaultHandler);
+router.delete('/founder-vault/:id', authenticate, requireRole(['SUPER_ADMIN', 'FOUNDER']), deleteFounderVaultHandler);
+router.get(
+  '/notification-logs',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'FOUNDER', 'MARKETING_ADMIN', 'SUPPORT_AGENT']),
+  listAdminNotificationLogs
+);
 router.post('/cleanup-accounts', authenticate, requireRole(['SUPER_ADMIN']), cleanupAccounts);
 router.post('/drivers/:driverUid/approve', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']), approveDriverApplication);
 router.post('/drivers/:driverUid/reject', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']), validateBody(rejectDriverSchema), rejectDriverApplication);
@@ -107,6 +183,55 @@ router.post('/elite-scan/migrate-legacy', authenticate, requireRole(['SUPER_ADMI
 router.get('/elite-scan', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER']), listEliteScansHandler);
 router.get('/elite-scan/:scanId', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER']), getEliteScanHandler);
 router.post('/elite-scan/:scanId/decide', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER']), decideEliteScanHandler);
+
+router.get(
+  '/vehicle-compliance',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER']),
+  listVehicleComplianceHandler
+);
+router.get(
+  '/vehicle-compliance/:driverUid',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER']),
+  getVehicleComplianceHandler
+);
+router.post(
+  '/vehicle-compliance/:driverUid/override',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']),
+  setVehicleComplianceOverrideHandler
+);
+router.delete(
+  '/vehicle-compliance/:driverUid/override',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']),
+  clearVehicleComplianceOverrideHandler
+);
+router.patch(
+  '/vehicle-compliance/:driverUid/document-requirements',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']),
+  setDriverDocumentRequirementsHandler
+);
+router.get(
+  '/vehicle-defects',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER']),
+  async (req, res) => {
+    try {
+      const { listVehicleDefectReports } = await import('../services/vehicleDefectReportService');
+      const reports = await listVehicleDefectReports({
+        status: req.query.status ? String(req.query.status) : undefined,
+        driverUid: req.query.driverUid ? String(req.query.driverUid) : undefined,
+        limit: req.query.limit ? Number(req.query.limit) : 50,
+      });
+      res.status(200).json({ reports });
+    } catch (e: any) {
+      res.status(e?.status || 500).json({ error: e?.message || 'Failed to list vehicle defects.' });
+    }
+  }
+);
 router.get('/drivers/:driverUid/approval-gate', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']), checkDriverApprovalGateHandler);
 router.patch('/passengers/:passengerUid/status', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER']), validateBody(updatePassengerStatusSchema), updatePassengerStatus);
 router.get('/staff', authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'FOUNDER']), listAdminStaff);
@@ -229,6 +354,14 @@ async function interveneTrip(req: Request, res: Response): Promise<void> {
       },
       { merge: true }
     );
+    const { revokeTravellerContact } = await import('../services/travellerContactService');
+    await revokeTravellerContact(tripId, 'ADMIN_CANCEL');
+    await import('../services/pickupReminderService')
+      .then((m) => m.cancelPickupRemindersForTrip(tripId))
+      .catch(() => {});
+    await import('../services/elitePay/elitePayService')
+      .then((m) => m.releaseEliteHoldForTrip(tripId, 'TRIP_CANCELLED_BY_ADMIN'))
+      .catch((err) => console.error(`[ElitePay] Hold release failed for admin-cancelled trip ${tripId}:`, err));
   }
   await db.collection('admin_audit_logs').add({
     action: action === 'CANCEL' ? 'TRIP_ADMIN_CANCEL' : 'TRIP_ADMIN_NOTE',
@@ -297,10 +430,20 @@ router.get('/elite-shield/overview', ...shieldAuth, shieldOverviewHandler);
 router.get('/elite-shield/findings', ...shieldAuth, shieldFindingsHandler);
 router.post('/elite-shield/findings/:findingId/decide', ...shieldAuth, shieldDecideFindingHandler);
 router.post('/elite-shield/risk-scan', ...shieldFounderScan, shieldRiskScanHandler);
+const renewalReviewers = [authenticate, requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER'])];
+router.get('/document-renewals', ...renewalReviewers, listRenewalsHandler);
+router.post('/document-renewals/:submissionId/decide', ...renewalReviewers, decideRenewalHandler);
+router.get('/elite-shield/fraud-alerts', ...shieldAuth, fraudAlertsHandler);
+router.post('/elite-shield/fraud-scan', ...shieldFounderScan, fraudScanHandler);
 router.get('/elite-shield/documents', ...shieldAuth, shieldDocumentsHandler);
 router.get('/elite-shield/appeals', ...shieldAuth, shieldAppealsHandler);
 router.get('/elite-shield/trust/:uid', ...shieldAuth, shieldTrustPassportHandler);
 router.get('/elite-shield/identity-challenges', ...shieldAuth, adminListIdentityChallengesHandler);
+router.get(
+  '/elite-shield/identity-challenges/:challengeId/evidence',
+  ...shieldAuth,
+  adminIdentityChallengeEvidenceHandler
+);
 router.post(
   '/elite-shield/identity-challenges/:challengeId/decide',
   ...shieldAuth,
@@ -403,11 +546,12 @@ router.get(
   async (req: Request, res: Response): Promise<void> => {
     try {
       const tripId = typeof req.query.tripId === 'string' ? req.query.tripId.trim() : '';
-      const limitN = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
+      const pageReq = parsePageRequest(req.query, { limit: 50, max: 100 });
       const base = db.collection('pickupReminderDeliveries');
+      // Cursor-paged (newest claim first when browsing; id order for one trip) so older deliveries are reachable.
       const snap = tripId
-        ? await base.where('tripId', '==', tripId).limit(limitN).get()
-        : await base.orderBy('claimedAt', 'desc').limit(limitN).get();
+        ? await readPage(base.where('tripId', '==', tripId), pageReq)
+        : await readPage(base, pageReq, { orderField: 'claimedAt', direction: 'desc' });
       const items = snap.docs.map((d) => {
         const data = d.data() || {};
         return {
@@ -424,10 +568,15 @@ router.get(
       res.json({
         items,
         count: items.length,
+        ...pageMeta(snap),
         note: 'Deliveries are claim records. Actual FCM/inbox status lives in notificationLogs under SCHEDULED_RIDE_REMINDER.',
       });
     } catch (err) {
       console.error('[AdminPickupReminders] list error:', err instanceof Error ? err.message : err);
+      if (err instanceof CursorError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
       res.status(500).json({ error: 'Failed to load pickup reminder deliveries.' });
     }
   }

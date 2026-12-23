@@ -14,6 +14,7 @@ import {
   reinstateDisc,
 } from '../services/discService';
 import { db } from '../config/firebase';
+import { collectAll } from '../services/firestoreScan';
 
 import { assertActiveAdmin } from '../middleware/roles';
 
@@ -136,12 +137,17 @@ export async function adminListDiscsHandler(req: Request, res: Response): Promis
   if (!adminUid || !(await assertAdmin(adminUid))) { res.status(403).json({ error: 'Forbidden.' }); return; }
 
   const status = req.query.status as string | undefined;
-  let q = db.collection('operatingDiscs').orderBy('createdAt', 'desc').limit(100);
-  const snap = await q.get();
-  const discs = snap.docs.map((d) => {
+  // A status filter is applied to EVERY disc, then the newest 100 are returned
+  // (was: newest 100 discs first, then filtered, so older discs of that status were invisible).
+  const sorted = status
+    ? (await collectAll(db.collection('operatingDiscs').where('status', '==', status), { label: 'admin-disc-list', ceiling: 20000 })).sort(
+        (a, b) => Number(b.data().createdAt || 0) - Number(a.data().createdAt || 0)
+      )
+    : (await db.collection('operatingDiscs').orderBy('createdAt', 'desc').limit(100).get()).docs;
+  const discs = sorted.slice(0, 100).map((d) => {
     const { pdfBase64: _pdf, qrDataUrl: _qr, ...safe } = d.data() as any;
     return safe;
-  }).filter((d) => !status || d.status === status);
+  });
   res.json({ discs });
 }
 

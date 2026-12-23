@@ -47,7 +47,7 @@ describe('Welcome email content', () => {
 
   it('passenger text carries the founder sign-off and PIN safety advice', () => {
     const text = passengerWelcomeText('Lebo');
-    expect(text).toContain('I.M Sogoni');
+    expect(text).toContain('I.M. Sogoni');
     expect(text).not.toContain('Mthuthuzeli');
     expect(text).toContain('The Elite Crew (Pty) Ltd');
     expect(text).toContain('Never share your trip PIN with anyone except your assigned driver.');
@@ -58,7 +58,7 @@ describe('Welcome email content', () => {
     const text = driverWelcomeText('Sipho');
     expect(text).toContain('registering does not automatically authorize you to transport passengers');
     expect(text).toContain('10. Activate your account after approval.');
-    expect(text).toContain('I.M Sogoni');
+    expect(text).toContain('I.M. Sogoni');
     expect(text).not.toContain('Mthuthuzeli');
     expect(text).toContain('Your Journey, Our Priority.');
   });

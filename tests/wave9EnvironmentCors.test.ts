@@ -70,8 +70,8 @@ describe('Wave 9 environment gates', () => {
       FIREBASE_AUTH_EMULATOR_HOST: undefined,
       FIREBASE_STORAGE_EMULATOR_HOST: undefined,
       USE_EMULATOR: 'false',
-      STAGING_FIREBASE_PROJECT_ID: 'elite-go-staging-PLACEHOLDER',
-      FIREBASE_PROJECT_ID: 'elite-go-staging-PLACEHOLDER',
+      STAGING_FIREBASE_PROJECT_ID: 'elitego-staging',
+      FIREBASE_PROJECT_ID: 'elitego-staging',
       CORS_ALLOWED_ORIGINS: 'https://staging-admin.example',
     };
     const v = validateEliteEnvironment(process.env);
@@ -130,11 +130,18 @@ describe('Environment fail-closed rules', () => {
     expect(v.ok).toBe(true);
   });
 
-  it('accepts PRODUCTION only with the production project and CORS origins', () => {
+  it('accepts PRODUCTION only with a founder-named project and CORS origins', () => {
     const base = { ...noEmulator, ELITE_ENV: 'PRODUCTION', NODE_ENV: 'production' };
     expect(validateEliteEnvironment({ ...base, FIREBASE_PROJECT_ID: 'elitego-staging', CORS_ALLOWED_ORIGINS: 'https://a.example' }).ok).toBe(false);
-    expect(validateEliteEnvironment({ ...base, FIREBASE_PROJECT_ID: 'szengo-3c533' }).ok).toBe(false);
-    expect(validateEliteEnvironment({ ...base, FIREBASE_PROJECT_ID: 'szengo-3c533', CORS_ALLOWED_ORIGINS: 'https://a.example' }).ok).toBe(true);
+    expect(validateEliteEnvironment({ ...base, FIREBASE_PROJECT_ID: 'szengo-3c533', CORS_ALLOWED_ORIGINS: 'https://a.example' }).ok).toBe(false);
+    expect(
+      validateEliteEnvironment({
+        ...base,
+        FIREBASE_PROJECT_ID: 'founder-named-prod',
+        FOUNDER_PRODUCTION_FIREBASE_PROJECT_ID: 'founder-named-prod',
+        CORS_ALLOWED_ORIGINS: 'https://a.example',
+      }).ok
+    ).toBe(true);
   });
 
   it('validates the env object passed in, not the ambient process env', () => {

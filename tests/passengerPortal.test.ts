@@ -7,6 +7,7 @@ import request from 'supertest';
 import app from '../src/app';
 import { db } from '../src/config/firebase';
 import { createTripRequest } from '../src/services/tripLifecycle';
+import { requireFirestoreEmulator } from './helpers/requireEmulator';
 
 const passenger = 'passenger-portal-test';
 const otherPassenger = 'passenger-portal-other';
@@ -14,59 +15,52 @@ const driver = 'driver-portal-pax-test';
 const suspended = 'passenger-suspended-test';
 
 async function cancelActiveTrips(uid: string) {
-  try {
-    const snap = await db.collection('trips').where('passengerUid', '==', uid).get();
-    if (snap.empty) return;
-    const batch = db.batch();
-    snap.docs.forEach((doc) => {
-      const status = doc.data().status;
-      if (['REQUESTED', 'ACCEPTED', 'ARRIVED', 'IN_PROGRESS'].includes(status)) {
-        batch.update(doc.ref, { status: 'CANCELLED', cancellationReason: 'test-cleanup' });
-      }
-    });
-    await batch.commit();
-  } catch {
-    /* emulator offline */
-  }
+  const snap = await db.collection('trips').where('passengerUid', '==', uid).get();
+  if (snap.empty) return;
+  const batch = db.batch();
+  snap.docs.forEach((doc) => {
+    const status = doc.data().status;
+    if (['REQUESTED', 'ACCEPTED', 'ARRIVED', 'IN_PROGRESS'].includes(status)) {
+      batch.update(doc.ref, { status: 'CANCELLED', cancellationReason: 'test-cleanup' });
+    }
+  });
+  await batch.commit();
 }
 
 describe('Passenger portal API', () => {
   beforeAll(async () => {
+    await requireFirestoreEmulator('passengerPortal.test.ts');
     await cancelActiveTrips(passenger);
     await cancelActiveTrips(otherPassenger);
-    try {
-      await db.collection('users').doc(passenger).set({
-        role: 'PASSENGER',
-        fullName: 'Portal Passenger',
-        email: 'portal-p@example.com',
-        accountStatus: 'ACTIVE',
-      });
-      await db.collection('users').doc(otherPassenger).set({
-        role: 'PASSENGER',
-        fullName: 'Other Passenger',
-        email: 'portal-o@example.com',
-        accountStatus: 'ACTIVE',
-      });
-      await db.collection('users').doc(suspended).set({
-        role: 'PASSENGER',
-        fullName: 'Suspended Passenger',
-        accountStatus: 'SUSPENDED',
-      });
-      await db.collection('users').doc(driver).set({
-        role: 'DRIVER',
-        fullName: 'Portal Driver',
-        verificationStatus: 'APPROVED',
-        isOnline: true,
-        vehicleInfo: {
-          make: 'Toyota',
-          model: 'Corolla',
-          color: 'White',
-          registrationNumber: 'CA123456',
-        },
-      });
-    } catch {
-      /* emulator offline */
-    }
+    await db.collection('users').doc(passenger).set({
+      role: 'PASSENGER',
+      fullName: 'Portal Passenger',
+      email: 'portal-p@example.com',
+      accountStatus: 'ACTIVE',
+    });
+    await db.collection('users').doc(otherPassenger).set({
+      role: 'PASSENGER',
+      fullName: 'Other Passenger',
+      email: 'portal-o@example.com',
+      accountStatus: 'ACTIVE',
+    });
+    await db.collection('users').doc(suspended).set({
+      role: 'PASSENGER',
+      fullName: 'Suspended Passenger',
+      accountStatus: 'SUSPENDED',
+    });
+    await db.collection('users').doc(driver).set({
+      role: 'DRIVER',
+      fullName: 'Portal Driver',
+      verificationStatus: 'APPROVED',
+      isOnline: true,
+      vehicleInfo: {
+        make: 'Toyota',
+        model: 'Corolla',
+        color: 'White',
+        registrationNumber: 'CA123456',
+      },
+    });
   });
 
   test('requirePassenger rejects DRIVER and missing auth', async () => {
@@ -76,10 +70,6 @@ describe('Passenger portal API', () => {
     const asDriver = await request(app)
       .get('/api/v1/passenger/providers')
       .set('Authorization', `Bearer mock-token-${driver}`);
-    if (asDriver.status === 500) {
-      console.warn('Skipping; emulator offline');
-      return;
-    }
     expect(asDriver.status).toBe(403);
     expect(String(asDriver.body.error || '')).toMatch(/PASSENGER/i);
 
@@ -101,10 +91,6 @@ describe('Passenger portal API', () => {
         routeIsEstimated: true,
         selectedCategory: 'standard',
       });
-    if (quote.status === 500) {
-      console.warn('Skipping; emulator offline');
-      return;
-    }
     expect(quote.status).toBe(403);
     expect(String(quote.body.error || '')).toMatch(/suspended/i);
 
@@ -122,10 +108,6 @@ describe('Passenger portal API', () => {
     const res = await request(app)
       .get('/api/v1/passenger/providers')
       .set('Authorization', `Bearer mock-token-${passenger}`);
-    if (res.status === 500) {
-      console.warn('Skipping; emulator offline');
-      return;
-    }
     expect(res.status).toBe(200);
     expect(res.body.sms?.available).toBe(false);
     expect(res.body.callMasking?.available).toBe(false);
@@ -143,10 +125,6 @@ describe('Passenger portal API', () => {
         routeIsEstimated: true,
         selectedCategory: 'standard',
       });
-    if (quote.status === 500) {
-      console.warn('Skipping; emulator offline');
-      return;
-    }
     expect(quote.status).toBe(201);
     expect(quote.body.quoteId).toBeTruthy();
     expect(Array.isArray(quote.body.categories)).toBe(true);
@@ -184,10 +162,6 @@ describe('Passenger portal API', () => {
         routeIsEstimated: false,
         selectedCategory: 'standard',
       });
-    if (quote.status === 500) {
-      console.warn('Skipping; emulator offline');
-      return;
-    }
     expect(quote.status).toBe(201);
     const fareQuoteId = quote.body.quoteId as string;
 
@@ -285,27 +259,22 @@ describe('Passenger portal API', () => {
   test('rating only on COMPLETED owned trip; support case scoped to passenger', async () => {
     const tripId = `completed-rate-${Date.now()}`;
     const activeId = `active-rate-${Date.now()}`;
-    try {
-      await db.collection('trips').doc(tripId).set({
-        tripId,
-        passengerUid: passenger,
-        driverUid: driver,
-        status: 'COMPLETED',
-        finalFareCents: 15000,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      });
-      await db.collection('trips').doc(activeId).set({
-        tripId: activeId,
-        passengerUid: passenger,
-        driverUid: driver,
-        status: 'IN_PROGRESS',
-        createdAt: Date.now(),
-      });
-    } catch {
-      console.warn('Skipping; emulator offline');
-      return;
-    }
+    await db.collection('trips').doc(tripId).set({
+      tripId,
+      passengerUid: passenger,
+      driverUid: driver,
+      status: 'COMPLETED',
+      finalFareCents: 15000,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    await db.collection('trips').doc(activeId).set({
+      tripId: activeId,
+      passengerUid: passenger,
+      driverUid: driver,
+      status: 'IN_PROGRESS',
+      createdAt: Date.now(),
+    });
 
     const notCompleted = await request(app)
       .post('/api/v1/passenger/ratings')
@@ -351,7 +320,9 @@ describe('Passenger portal API', () => {
       });
     expect(support.status).toBe(201);
     expect(support.body.caseId).toBeTruthy();
-    expect(support.body.passengerUid).toBe(passenger);
+    expect(support.body.passengerUid).toBeUndefined();
+    expect(support.body.reporterUid).toBeUndefined();
+    expect(support.body.auditHistory).toBeUndefined();
 
     await request(app)
       .post('/api/v1/passenger/support/cases')
@@ -366,7 +337,7 @@ describe('Passenger portal API', () => {
       .get('/api/v1/passenger/support/cases')
       .set('Authorization', `Bearer mock-token-${passenger}`);
     expect(list.status).toBe(200);
-    expect(list.body.cases.every((c: { passengerUid: string }) => c.passengerUid === passenger)).toBe(
+    expect(list.body.cases.every((c: { passengerUid?: string; reporterUid?: string }) => !c.passengerUid && !c.reporterUid)).toBe(
       true
     );
     expect(list.body.cases.some((c: { caseId: string }) => c.caseId === support.body.caseId)).toBe(
@@ -385,10 +356,6 @@ describe('Passenger portal API', () => {
         pickupNotes: 'Gate 2 blue wall',
         confirmed: true,
       });
-    if (res.status === 500) {
-      console.warn('Skipping; emulator offline');
-      return;
-    }
     expect(res.status).toBe(200);
     expect(Array.isArray(res.body.tips)).toBe(true);
     expect(res.body.tips.length).toBeGreaterThan(0);
@@ -397,23 +364,18 @@ describe('Passenger portal API', () => {
 
   test('contact verification requires consent on confirm', async () => {
     const contactId = `ec-${Date.now()}`;
-    try {
-      await db
-        .collection('users')
-        .doc(passenger)
-        .collection('emergencyContacts')
-        .doc(contactId)
-        .set({
-          contactId,
-          name: 'Test Contact',
-          phone: '+27821234567',
-          relationship: 'Friend',
-          createdAt: Date.now(),
-        });
-    } catch {
-      console.warn('Skipping; emulator offline');
-      return;
-    }
+    await db
+      .collection('users')
+      .doc(passenger)
+      .collection('emergencyContacts')
+      .doc(contactId)
+      .set({
+        contactId,
+        name: 'Test Contact',
+        phone: '+27821234567',
+        relationship: 'Friend',
+        createdAt: Date.now(),
+      });
 
     const start = await request(app)
       .post(`/api/v1/passenger/emergency-contacts/${contactId}/verify/start`)

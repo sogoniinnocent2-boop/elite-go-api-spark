@@ -52,7 +52,10 @@ export function assertPaystackCallable(): { secret: string; mode: 'TEST' | 'LIVE
   return { secret, mode };
 }
 
-/** Paystack signs webhooks with HMAC-SHA512 hex digest. */
+/**
+ * Legacy webhook auth: `x-paystack-signature` = HMAC-SHA512(secret key, raw body) hex.
+ * Used while the dashboard still signs with the API secret key.
+ */
 export function verifyPaystackSignature(rawBody: string | Buffer, signatureHeader: string | undefined | null): {
   ok: boolean;
   reason: string;
@@ -76,7 +79,106 @@ export function verifyPaystackSignature(rawBody: string | Buffer, signatureHeade
   } catch {
     return { ok: false, reason: 'SIGNATURE_PARSE_ERROR' };
   }
-  return { ok: true, reason: 'SIGNATURE_VALID' };
+  return { ok: true, reason: 'LEGACY_X_PAYSTACK_SIGNATURE_VALID' };
+}
+
+/** Active + optional previous webhook signing secrets (`whsec_…`) for rotation overlap. */
+export function paystackWebhookSecrets(): string[] {
+  const primary = String(process.env.PAYSTACK_WEBHOOK_SECRET || '').trim();
+  const previous = String(process.env.PAYSTACK_WEBHOOK_SECRET_PREV || '').trim();
+  return [primary, previous].filter((s) => s.length > 0);
+}
+
+/**
+ * Modern webhook auth: `Paystack-Signature: t=…,v1=whk_…:hex`
+ * HMAC-SHA512(whsec secret, `${t}.${rawBody}`) compared to each v1 signature.
+ * Rejects stamps older/newer than 300s. When this header is present, legacy is not a fallback.
+ */
+export function verifyPaystackSigningSecretHeader(
+  rawBody: string | Buffer,
+  header: string | undefined | null,
+  secrets = paystackWebhookSecrets(),
+  nowSec = Math.floor(Date.now() / 1000)
+): { ok: boolean; reason: string; keyId?: string | null } {
+  if (!header || !String(header).trim()) {
+    return { ok: false, reason: 'PAYSTACK_SIGNATURE_HEADER_MISSING' };
+  }
+  if (!secrets.length) {
+    return { ok: false, reason: 'PAYSTACK_WEBHOOK_SECRET_MISSING' };
+  }
+  const raw = Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(String(rawBody), 'utf8');
+  let t: number | null = null;
+  const entries: Array<{ kid: string; hex: string }> = [];
+  for (const part of String(header).split(',')) {
+    const i = part.indexOf('=');
+    if (i < 0) continue;
+    const key = part.slice(0, i).trim();
+    const value = part.slice(i + 1).trim();
+    if (key === 't') {
+      const n = Number(value);
+      if (Number.isFinite(n)) t = n;
+    } else if (key === 'v1') {
+      const colon = value.indexOf(':');
+      if (colon < 0) continue;
+      entries.push({ kid: value.slice(0, colon), hex: value.slice(colon + 1).toLowerCase() });
+    }
+  }
+  if (t == null || entries.length === 0) {
+    return { ok: false, reason: 'PAYSTACK_SIGNATURE_MALFORMED' };
+  }
+  if (Math.abs(nowSec - t) > 300) {
+    return { ok: false, reason: 'PAYSTACK_SIGNATURE_TIMESTAMP_SKEW' };
+  }
+  for (const secret of secrets) {
+    const expected = createHmac('sha512', secret).update(`${t}.`).update(raw).digest('hex');
+    for (const { kid, hex } of entries) {
+      if (!/^[0-9a-f]{128}$/.test(hex)) continue;
+      try {
+        const a = Buffer.from(expected, 'utf8');
+        const b = Buffer.from(hex, 'utf8');
+        if (a.length === b.length && timingSafeEqual(a, b)) {
+          return { ok: true, reason: 'PAYSTACK_SIGNING_SECRET_VALID', keyId: kid };
+        }
+      } catch {
+        /* try next */
+      }
+    }
+  }
+  return { ok: false, reason: 'PAYSTACK_SIGNING_SECRET_MISMATCH' };
+}
+
+/**
+ * Prefer modern `Paystack-Signature` when present; otherwise legacy `x-paystack-signature`.
+ * Never accept modern-header failures via legacy fallback.
+ */
+export function verifyPaystackWebhookRequest(
+  rawBody: string | Buffer,
+  headers: Record<string, string | string[] | undefined>
+): { ok: boolean; reason: string; scheme: 'SIGNING_SECRET' | 'LEGACY_SECRET_KEY' | 'NONE' } {
+  const modernRaw =
+    headers['paystack-signature'] ??
+    headers['Paystack-Signature'] ??
+    headers['PAYSTACK-SIGNATURE'];
+  const modern = Array.isArray(modernRaw) ? modernRaw[0] : modernRaw;
+  if (modern && String(modern).trim()) {
+    const r = verifyPaystackSigningSecretHeader(rawBody, modern);
+    return {
+      ok: r.ok,
+      reason: r.reason,
+      scheme: 'SIGNING_SECRET',
+    };
+  }
+  const legacyRaw =
+    headers['x-paystack-signature'] ??
+    headers['X-Paystack-Signature'] ??
+    headers['X-PAYSTACK-SIGNATURE'];
+  const legacy = Array.isArray(legacyRaw) ? legacyRaw[0] : legacyRaw;
+  const r = verifyPaystackSignature(rawBody, legacy);
+  return {
+    ok: r.ok,
+    reason: r.reason,
+    scheme: r.ok || legacy ? 'LEGACY_SECRET_KEY' : 'NONE',
+  };
 }
 
 export function newPaystackReference(prefix = 'EG'): string {
@@ -301,6 +403,8 @@ export function paystackReadinessSummary() {
     publicKeyConfigured: paystackPublicKeyPresent(),
     liveChargingEnabled: LIVE_CHARGING_ENABLED,
     webhookPath: '/api/v1/payments/webhooks/paystack',
+    callbackPath: '/api/v1/payments/paystack/callback',
+    webhookSigningSecretConfigured: paystackWebhookSecrets().length > 0,
     note:
       mode === 'TEST'
         ? 'TEST MODE — charges use Paystack test cards; collectedLive stays false until LIVE gate.'
@@ -309,6 +413,13 @@ export function paystackReadinessSummary() {
           : mode === 'LIVE_BLOCKED'
             ? 'Live secret blocked by LIVE_CHARGING_ENABLED=false.'
             : 'Set PAYSTACK_SECRET_KEY=sk_test_… for TEST MODE.',
-    env: ['PAYSTACK_SECRET_KEY', 'PAYSTACK_PUBLIC_KEY', 'PAYSTACK_CALLBACK_URL'],
+    env: [
+      'PAYSTACK_SECRET_KEY',
+      'PAYSTACK_PUBLIC_KEY',
+      'PAYSTACK_CALLBACK_URL',
+      'PAYSTACK_WEBHOOK_SECRET',
+      'PAYSTACK_WEBHOOK_SECRET_PREV',
+      'PAYSTACK_FRONTEND_RETURN_URL',
+    ],
   };
 }

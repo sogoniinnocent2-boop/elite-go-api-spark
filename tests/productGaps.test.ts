@@ -10,7 +10,7 @@ import {
 import { RECOGNITION_THRESHOLDS } from '../src/services/driverIntelligenceService';
 import { ALLOWED_TIP_CENTS } from '../src/validation/schemas';
 
-describe('vehiclePolicy year ≥ 2010', () => {
+describe('vehiclePolicy year ≥ 2006', () => {
   it('parses year strings and numbers', () => {
     expect(parseVehicleYear('2015')).toBe(2015);
     expect(parseVehicleYear(2012)).toBe(2012);
@@ -18,17 +18,19 @@ describe('vehiclePolicy year ≥ 2010', () => {
   });
 
   it('rejects years below floor', () => {
-    expect(() => assertVehicleYearEligible(2009)).toThrow(/2010/);
+    expect(() => assertVehicleYearEligible(2005)).toThrow(/2006/);
     expect(() => assertVehicleYearEligible('1999')).toThrow(/not eligible/);
   });
 
   it('accepts years on or after floor', () => {
-    expect(assertVehicleYearEligible(MIN_VEHICLE_YEAR)).toBe(2010);
+    expect(assertVehicleYearEligible(MIN_VEHICLE_YEAR)).toBe(2006);
+    expect(assertVehicleYearEligible(2006)).toBe(2006);
     expect(assertVehicleYearEligible('2022')).toBe(2022);
   });
 
   it('blocks go-online for old vehicles', () => {
-    expect(vehicleYearBlocksOnline({ year: '2005' })).toMatch(/2010/);
+    expect(vehicleYearBlocksOnline({ year: '2005' })).toMatch(/2006/);
+    expect(vehicleYearBlocksOnline({ year: '2006' })).toBeNull();
     expect(vehicleYearBlocksOnline({ year: '2018' })).toBeNull();
     expect(vehicleYearBlocksOnline(null)).toBeNull();
   });

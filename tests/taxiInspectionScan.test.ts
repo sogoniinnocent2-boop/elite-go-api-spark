@@ -42,8 +42,13 @@ describe('Taxi Scan inspection-scans (not boarding QR)', () => {
       email: 'owner@example.com',
       saIdNumber: '8505055002083',
       servicesRequested: ['LOCAL'],
+      declarationAccepted: true,
+      isTermsAccepted: true,
+      isPrivacyAcknowledged: true,
+      termsVersion: '1.0',
+      privacyVersion: '1.0',
     });
-    const vehicle = await taxi.addVehicle(db, 'owner-1', { registration: 'TSN111GP', capacity: 15 });
+    const vehicle = await taxi.addVehicle(db, 'owner-1', { registration: 'TSN111GP', year: '2019', capacity: 15 });
     expect(vehicle.freshCertified).not.toBe(true);
 
     const submitted = await taxi.submitInspectionScan(db, 'owner-1', {

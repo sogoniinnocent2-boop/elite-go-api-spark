@@ -3,6 +3,7 @@ import app from '../src/app';
 import { db } from '../src/config/firebase';
 import { checkSouthAfricanId, validateIdentity, maskIdentityNumber, todayJohannesburg } from '../src/validation/identity';
 import { newPasswordProblem, MIN_PASSWORD_LENGTH } from '../src/validation/password';
+import { hmacToken, identityCanonical, loadKeyring } from '../src/services/identityRegistry';
 
 const TODAY = '2026-11-09';
 
@@ -143,6 +144,21 @@ describe('Identity API (emulator)', () => {
   const superAdmin = `${run}-super`;
 
   beforeAll(async () => {
+    // These fixtures use FIXED identity numbers across runs. The registry (correctly) refuses to let a new
+    // account re-register an identity that an earlier run claimed, so the fixed numbers are freed up front.
+    for (const [type, number, issuing] of [
+      ['SA_ID', '8001015009087', 'ZA'],
+      ['SA_ID', '9002025001089', 'ZA'],
+      ['PASSPORT', 'AB1234567', 'MW'],
+    ] as const) {
+      const canonical = identityCanonical({ documentType: type, number, issuingCountryIso2: issuing });
+      for (const k of loadKeyring().all) {
+        const token = hmacToken('ID', canonical, k.key);
+        for (const category of ['PASSENGER', 'DRIVER', 'TAXI_DRIVER']) {
+          await db.collection('identity_claims').doc(`${category}__${token}`).delete();
+        }
+      }
+    }
     await db.collection('admin_users').doc(support).set({ uid: support, role: 'SUPPORT_AGENT', isActive: true, status: 'ACTIVE' });
     await db.collection('admin_users').doc(ops).set({ uid: ops, role: 'OPERATIONS_ADMIN', isActive: true, status: 'ACTIVE' });
     await db.collection('admin_users').doc(superAdmin).set({ uid: superAdmin, role: 'SUPER_ADMIN', isActive: true, status: 'ACTIVE' });

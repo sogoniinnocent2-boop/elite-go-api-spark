@@ -146,6 +146,17 @@ import('./platform/eliteEnvironment')
       );
 
       scheduleTick(
+        'vehicle-compliance-monitoring',
+        Number(process.env.VEHICLE_COMPLIANCE_TICK_MS || 3_600_000),
+        (s) => Number(s?.reminders ?? 0) + Number(s?.blockedOffline ?? 0),
+        async () => {
+          const { runVehicleComplianceTick } = await import('./services/vehicleComplianceService');
+          return runVehicleComplianceTick();
+        },
+        true
+      );
+
+      scheduleTick(
         'document-expiry-alerts',
         Number(process.env.DOCUMENT_EXPIRY_TICK_MS || 3_600_000),
         (s) => Number(s?.reminders ?? 0) + Number(s?.restrictions ?? 0),

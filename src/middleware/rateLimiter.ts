@@ -143,3 +143,28 @@ export const passengerPromoMutationLimiter = rateLimit({
   }) as any,
   message: { error: 'Too many promotion requests. Please wait a moment.', code: 'PROMO_RATE_LIMITED' },
 });
+
+/**
+ * Vehicle eligibility preview/sync. Keyed by authenticated uid (shared NAT/office IPs must not starve
+ * registration), with a generous per-minute budget for form-driven previews. Falls back to IP if no uid.
+ */
+export const vehicleEligibilityLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: ((req: Request) => {
+    const uid = (req as Request & { uid?: string }).uid;
+    return uid && typeof uid === 'string' && uid.length > 0 ? `veh-elig:${uid}` : `veh-elig-ip:${req.ip || 'unknown'}`;
+  }) as any,
+  message: { error: 'Too many vehicle checks. Please wait a moment.', code: 'VEHICLE_ELIGIBILITY_RATE_LIMITED' },
+});
+
+/** Unauthenticated vehicle preview (registration form before an account exists). Per IP, stateless endpoint. */
+export const publicVehiclePreviewLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 40,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many vehicle checks. Please wait a moment.', code: 'VEHICLE_PREVIEW_RATE_LIMITED' },
+});

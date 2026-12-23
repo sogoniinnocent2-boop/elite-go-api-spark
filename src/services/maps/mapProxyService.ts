@@ -8,9 +8,18 @@ import {
   geocodeBaseUrl,
   routeBaseUrl,
   mapsUserAgent,
-  isEmulatorPilotRuntime
+  isEmulatorPilotRuntime,
+  geoapifyActive
 } from './mapProviderConfig';
 import { buildCategorySearchQuery, PLACE_CATEGORIES, resolvePlaceCategory } from './placesCategories';
+import {
+  GEOAPIFY_ATTRIBUTION,
+  geoapifyReverse,
+  geoapifyRoute,
+  geoapifySearch,
+  geoapifyTile
+} from './geoapifyClient';
+import { __resetGeoapifyUsageForTests, geoapifyUsageSnapshot } from './geoapifyUsage';
 
 export class MapsProxyError extends Error {
   status: number;
@@ -96,6 +105,13 @@ async function fetchText(url: string): Promise<{ status: number; body: string }>
   return { status: res.status, body };
 }
 
+/**
+ * How precisely a geocode result pins the thing the user typed.
+ * ADDRESS = a mapped house/building address; STREET = the road segment only (pin is NOT the property);
+ * AREA = suburb/town/city centre; PLACE = a named place/POI.
+ */
+export type GeocodePrecision = 'ADDRESS' | 'STREET' | 'AREA' | 'PLACE';
+
 export interface GeocodePrediction {
   placeId: string;
   primaryText: string;
@@ -105,6 +121,50 @@ export interface GeocodePrediction {
   lng: number | null;
   osmType: string | null;
   osmId: string | null;
+  precision: GeocodePrecision;
+  /** True only when the typed house number equals the mapped house number. */
+  houseNumberMatched: boolean;
+}
+
+const ABBREVIATIONS: Array<[RegExp, string]> = [
+  [/\bst\.?(?=\s*(,|$))/gi, 'Street'],
+  [/\brd\.?(?=\s*(,|$))/gi, 'Road'],
+  [/\bave?\.?(?=\s*(,|$))/gi, 'Avenue'],
+  [/\bdr\.?(?=\s*(,|$))/gi, 'Drive'],
+  [/\bcres\.?(?=\s*(,|$))/gi, 'Crescent'],
+  [/\bln\.?(?=\s*(,|$))/gi, 'Lane'],
+  [/\bblvd\.?(?=\s*(,|$))/gi, 'Boulevard'],
+];
+
+/** Collapses whitespace, expands trailing street-type abbreviations ("Reitz St" -> "Reitz Street"). */
+export function normaliseAddressQuery(raw: string): string {
+  let q = String(raw || '').replace(/\s+/g, ' ').trim();
+  for (const [re, full] of ABBREVIATIONS) q = q.replace(re, full);
+  return q;
+}
+
+/** Pulls a leading house number ("69 Reitz Street", "No. 12A Main Rd") out of a query. Never invents one. */
+export function parseLeadingHouseNumber(raw: string): { houseNumber: string | null; rest: string } {
+  const q = String(raw || '').trim();
+  const m = q.match(/^(?:no\.?\s*|number\s+)?(\d{1,5}[a-zA-Z]?)(?:\s*[-/]\s*\d{1,5}[a-zA-Z]?)?\s+([^\d,].*)$/i);
+  if (!m) return { houseNumber: null, rest: q };
+  return { houseNumber: m[1].toUpperCase(), rest: m[2].trim() };
+}
+
+function normaliseHouseNumber(value: unknown): string {
+  return String(value ?? '').toUpperCase().replace(/[^0-9A-Z]/g, '');
+}
+
+function classifyPrecision(obj: any): GeocodePrecision {
+  if (obj?.address?.house_number) return 'ADDRESS';
+  const cls = String(obj?.class || '').toLowerCase();
+  const addrType = String(obj?.addresstype || '').toLowerCase();
+  if (cls === 'highway' || addrType === 'road') return 'STREET';
+  if (cls === 'boundary' || cls === 'place') {
+    if (['house', 'building', 'apartments'].includes(String(obj?.type || '').toLowerCase())) return 'ADDRESS';
+    return 'AREA';
+  }
+  return 'PLACE';
 }
 
 function buildLookupId(osmType: string | null | undefined, osmId: string | null | undefined): string | null {
@@ -115,71 +175,232 @@ function buildLookupId(osmType: string | null | undefined, osmId: string | null 
   return `${prefix}${osmId}`;
 }
 
-export async function geocodeSearch(uid: string, query: string, countryCodes = 'za'): Promise<{
+export type GeocodeFallback = 'NONE' | 'STREET_ONLY' | 'PARTIAL_ADDRESS';
+export type GeocodeReason =
+  | 'OK'
+  | 'HOUSE_NUMBER_NOT_ON_MAP'
+  | 'NO_MATCH'
+  | 'UPSTREAM_ERROR';
+
+export interface GeocodeSearchResult {
   state: 'IDLE' | 'RESULTS' | 'EMPTY' | 'FAILED';
   predictions: GeocodePrediction[];
   cached: boolean;
   attribution: string;
-}> {
-  assertUpstreamAllowed();
-  assertUidRateLimit(uid);
-  const q = query.trim();
-  if (!q) return { state: 'IDLE', predictions: [], cached: false, attribution: '© OpenStreetMap contributors' };
+  /** Why the result is (or is not) trustworthy. Clients must surface `message` and never hide it. */
+  reason: GeocodeReason;
+  /** When true the returned pin is NOT confirmed to be the typed property; the user must place/confirm the pin. */
+  needsPinConfirmation: boolean;
+  requestedHouseNumber: string | null;
+  fallback: GeocodeFallback;
+  message: string | null;
+}
 
-  const cacheKey = `search:${countryCodes}:${q.toLowerCase()}`;
-  const cached = cacheGet<GeocodePrediction[]>(cacheKey);
-  if (cached) {
-    return {
-      state: cached.length ? 'RESULTS' : 'EMPTY',
-      predictions: cached,
-      cached: true,
-      attribution: '© OpenStreetMap contributors'
-    };
+const OSM_ATTRIBUTION = '© OpenStreetMap contributors';
+
+function activeGeocodeAttribution(): string {
+  return geoapifyActive() ? GEOAPIFY_ATTRIBUTION : OSM_ATTRIBUTION;
+}
+
+function providerCachePrefix(): string {
+  return geoapifyActive() ? 'geoapify' : 'pilot';
+}
+
+function rethrowMapsProviderError(err: unknown): void {
+  const code = String((err as { code?: string; message?: string })?.code || (err as Error)?.message || '');
+  if (code === 'MAPS_QUOTA_EXHAUSTED') {
+    throw new MapsProxyError(
+      429,
+      'MAPS_QUOTA_EXHAUSTED',
+      'Map search is paused because today’s usage limit was reached. Place the pin manually; confirmed booking coordinates are unchanged.'
+    );
   }
-
-  const url =
-    `${geocodeBaseUrl()}/search?q=${encodeURIComponent(q)}` +
-    `&format=json&addressdetails=1&limit=5&countrycodes=${encodeURIComponent(countryCodes)}`;
-
-  try {
-    const { status, body } = await fetchText(url);
-    if (status !== 200) {
-      return { state: 'FAILED', predictions: [], cached: false, attribution: '© OpenStreetMap contributors' };
-    }
-    const arr = JSON.parse(body) as any[];
-    const predictions: GeocodePrediction[] = [];
-    for (const obj of arr) {
-      const osmType = String(obj.osm_type || 'node');
-      const osmId = String(obj.osm_id || '');
-      const placeId = buildLookupId(osmType, osmId);
-      if (!placeId) continue;
-      const display = String(obj.display_name || q);
-      const parts = display.split(',');
-      const lat = obj.lat != null ? Number(obj.lat) : null;
-      const lng = obj.lon != null ? Number(obj.lon) : null;
-      predictions.push({
-        placeId,
-        primaryText: (parts[0] || display).trim(),
-        secondaryText: parts.slice(1).join(',').trim() || 'South Africa',
-        fullText: display,
-        lat: Number.isFinite(lat as number) ? lat : null,
-        lng: Number.isFinite(lng as number) ? lng : null,
-        osmType,
-        osmId
-      });
-    }
-    cacheSet(cacheKey, predictions, GEOCODE_TTL_MS);
-    return {
-      state: predictions.length ? 'RESULTS' : 'EMPTY',
-      predictions,
-      cached: false,
-      attribution: '© OpenStreetMap contributors'
-    };
-  } catch {
-    return { state: 'FAILED', predictions: [], cached: false, attribution: '© OpenStreetMap contributors' };
+  if (code === 'MAPS_PROVIDER_RATE_LIMITED') {
+    throw new MapsProxyError(
+      429,
+      'MAPS_PROVIDER_RATE_LIMITED',
+      'The map provider asked us to slow down. Wait a moment, or place the pin manually.'
+    );
+  }
+  if (code === 'GEOAPIFY_KEY_MISSING') {
+    throw new MapsProxyError(503, 'MAPS_UPSTREAM_NOT_CONFIGURED', 'Map provider is not configured.');
   }
 }
 
+function parseNominatimSearch(body: string, q: string, requestedHouseNumber: string | null): GeocodePrediction[] {
+  const arr = JSON.parse(body) as any[];
+  const predictions: GeocodePrediction[] = [];
+  for (const obj of arr) {
+    const osmType = String(obj.osm_type || 'node');
+    const osmId = String(obj.osm_id || '');
+    const placeId = buildLookupId(osmType, osmId);
+    if (!placeId) continue;
+    const display = String(obj.display_name || q);
+    const parts = display.split(',');
+    const lat = obj.lat != null ? Number(obj.lat) : null;
+    const lng = obj.lon != null ? Number(obj.lon) : null;
+    const precision = classifyPrecision(obj);
+    const mapped = obj?.address?.house_number;
+    predictions.push({
+      placeId,
+      primaryText: (parts[0] || display).trim(),
+      secondaryText: parts.slice(1).join(',').trim() || 'South Africa',
+      fullText: display,
+      lat: Number.isFinite(lat as number) ? lat : null,
+      lng: Number.isFinite(lng as number) ? lng : null,
+      osmType,
+      osmId,
+      precision,
+      houseNumberMatched:
+        !!requestedHouseNumber &&
+        precision === 'ADDRESS' &&
+        !!mapped &&
+        normaliseHouseNumber(mapped) === normaliseHouseNumber(requestedHouseNumber)
+    });
+  }
+  return predictions;
+}
+
+/**
+ * Address/place search through the Elite Go proxy.
+ *
+ * Honesty rules (never relaxed):
+ *  - Never returns the caller's own position or any invented coordinate.
+ *  - A typed house number that is not mapped is reported (`HOUSE_NUMBER_NOT_ON_MAP`), the street-level result is
+ *    labelled `STREET`, and `needsPinConfirmation` is set so the client forces manual pin confirmation.
+ *  - Upstream failure is `FAILED` (never an empty/success look-alike).
+ * Bounded fallback cascade (max 3 upstream calls): as typed -> without house number -> without leading segments.
+ */
+export async function geocodeSearch(uid: string, query: string, countryCodes = 'za'): Promise<GeocodeSearchResult> {
+  assertUpstreamAllowed();
+  assertUidRateLimit(uid);
+  const base = {
+    cached: false,
+    attribution: activeGeocodeAttribution(),
+    reason: 'OK' as GeocodeReason,
+    needsPinConfirmation: false,
+    requestedHouseNumber: null as string | null,
+    fallback: 'NONE' as GeocodeFallback,
+    message: null as string | null
+  };
+  const typed = String(query || '').trim();
+  if (!typed) return { ...base, state: 'IDLE', predictions: [] };
+  if (typed.length < 3) {
+    return {
+      ...base,
+      state: 'IDLE',
+      predictions: [],
+      message: 'Type at least 3 characters, then search.'
+    };
+  }
+  if (typed.length > 200) {
+    throw new MapsProxyError(400, 'QUERY_TOO_LONG', 'Search text must be 200 characters or fewer.');
+  }
+  if (looksLikePhoneNumber(typed)) {
+    throw new MapsProxyError(
+      400,
+      'QUERY_REJECTED',
+      'Do not search with a phone number. Search a street, place or landmark, or drop a pin.'
+    );
+  }
+
+  const q = normaliseAddressQuery(typed);
+  const { houseNumber, rest } = parseLeadingHouseNumber(q);
+
+  const cacheKey = `search2:${providerCachePrefix()}:${countryCodes}:${q.toLowerCase()}`;
+  const cached = cacheGet<GeocodeSearchResult>(cacheKey);
+  if (cached) return { ...cached, cached: true };
+
+  const urlFor = (text: string) =>
+    `${geocodeBaseUrl()}/search?q=${encodeURIComponent(text)}` +
+    `&format=json&addressdetails=1&limit=5&countrycodes=${encodeURIComponent(countryCodes)}`;
+
+  const attempts: Array<{ text: string; fallback: GeocodeFallback }> = [{ text: q, fallback: 'NONE' }];
+  if (houseNumber) attempts.push({ text: rest, fallback: 'STREET_ONLY' });
+  const segments = q.split(',').map((s) => s.trim()).filter(Boolean);
+  if (segments.length > 2) {
+    attempts.push({ text: segments.slice(-2).join(', '), fallback: 'PARTIAL_ADDRESS' });
+  }
+
+  try {
+    for (const attempt of attempts) {
+      let predictions: GeocodePrediction[] = [];
+      if (geoapifyActive()) {
+        predictions = await geoapifySearch(attempt.text, countryCodes, houseNumber);
+      } else {
+        const { status, body } = await fetchText(urlFor(attempt.text));
+        if (status !== 200) {
+          return {
+            ...base,
+            state: 'FAILED',
+            predictions: [],
+            reason: 'UPSTREAM_ERROR',
+            message: 'Address search is temporarily unavailable. Please try again, or place the pin on the map.',
+            requestedHouseNumber: houseNumber
+          };
+        }
+        predictions = parseNominatimSearch(body, attempt.text, houseNumber);
+      }
+      if (!predictions.length) continue;
+
+      const exact = predictions.some((p) => p.houseNumberMatched);
+      let reason: GeocodeReason = 'OK';
+      let needsPin = false;
+      let message: string | null = null;
+      if (houseNumber && !exact) {
+        reason = 'HOUSE_NUMBER_NOT_ON_MAP';
+        needsPin = true;
+        message =
+          `House number ${houseNumber} is not mapped for this street, so the pin shows the street only, ` +
+          'not the exact property. Drag the pin to the correct spot before confirming.';
+      } else if (attempt.fallback !== 'NONE') {
+        needsPin = true;
+        message = 'Only part of the address could be matched. Check the pin position before confirming.';
+      } else if (predictions.every((p) => p.precision === 'AREA')) {
+        needsPin = true;
+        message = 'Only the area was found. Move the pin to the exact pickup or drop-off point.';
+      }
+      const result: GeocodeSearchResult = {
+        ...base,
+        state: 'RESULTS',
+        predictions,
+        reason,
+        needsPinConfirmation: needsPin,
+        requestedHouseNumber: houseNumber,
+        fallback: houseNumber && !exact ? 'STREET_ONLY' : attempt.fallback,
+        message
+      };
+      cacheSet(cacheKey, result, GEOCODE_TTL_MS);
+      return result;
+    }
+    const empty: GeocodeSearchResult = {
+      ...base,
+      state: 'EMPTY',
+      predictions: [],
+      reason: 'NO_MATCH',
+      needsPinConfirmation: true,
+      requestedHouseNumber: houseNumber,
+      message: 'No matching place was found. Check the spelling, or place the pin on the map manually.'
+    };
+    cacheSet(cacheKey, empty, GEOCODE_TTL_MS);
+    return empty;
+  } catch (err) {
+    if (err instanceof MapsProxyError) throw err;
+    try {
+      rethrowMapsProviderError(err);
+    } catch (mapped) {
+      if (mapped instanceof MapsProxyError) throw mapped;
+    }
+    return {
+      ...base,
+      state: 'FAILED',
+      predictions: [],
+      reason: 'UPSTREAM_ERROR',
+      message: 'Address search is temporarily unavailable. Please try again, or place the pin on the map.',
+      requestedHouseNumber: houseNumber
+    };
+  }
+}
 export async function geocodeReverse(uid: string, lat: number, lng: number): Promise<{
   address: string;
   lat: number;
@@ -189,32 +410,44 @@ export async function geocodeReverse(uid: string, lat: number, lng: number): Pro
 }> {
   assertUpstreamAllowed();
   assertUidRateLimit(uid);
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+  if (!isValidWgs84(lat, lng)) {
     throw new MapsProxyError(400, 'BAD_COORDINATES', 'Valid lat and lng are required.');
   }
-  const cacheKey = `rev:${lat.toFixed(4)},${lng.toFixed(4)}`;
+  const cacheKey = `rev:${providerCachePrefix()}:${lat.toFixed(5)},${lng.toFixed(5)}`;
   const cached = cacheGet<{ address: string }>(cacheKey);
   if (cached) {
-    return { address: cached.address, lat, lng, cached: true, attribution: '© OpenStreetMap contributors' };
+    return { address: cached.address, lat, lng, cached: true, attribution: activeGeocodeAttribution() };
   }
 
-  const url = `${geocodeBaseUrl()}/reverse?lat=${lat}&lon=${lng}&format=json`;
+  const coordinateLabel = `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
   try {
-    const { status, body } = await fetchText(url);
-    let address = `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
-    if (status === 200) {
-      const obj = JSON.parse(body);
-      if (obj.display_name) address = String(obj.display_name);
+    let address = coordinateLabel;
+    if (geoapifyActive()) {
+      const formatted = await geoapifyReverse(lat, lng);
+      if (formatted) address = formatted;
+    } else {
+      const url = `${geocodeBaseUrl()}/reverse?lat=${lat}&lon=${lng}&format=json`;
+      const { status, body } = await fetchText(url);
+      if (status === 200) {
+        const obj = JSON.parse(body);
+        if (obj.display_name) address = String(obj.display_name);
+      }
     }
     cacheSet(cacheKey, { address }, GEOCODE_TTL_MS);
-    return { address, lat, lng, cached: false, attribution: '© OpenStreetMap contributors' };
-  } catch {
+    return { address, lat, lng, cached: false, attribution: activeGeocodeAttribution() };
+  } catch (err) {
+    if (err instanceof MapsProxyError) throw err;
+    try {
+      rethrowMapsProviderError(err);
+    } catch (mapped) {
+      if (mapped instanceof MapsProxyError) throw mapped;
+    }
     return {
-      address: `${lat.toFixed(4)}, ${lng.toFixed(4)}`,
+      address: coordinateLabel,
       lat,
       lng,
       cached: false,
-      attribution: '© OpenStreetMap contributors'
+      attribution: activeGeocodeAttribution()
     };
   }
 }
@@ -228,6 +461,13 @@ export async function geocodeLookup(uid: string, osmIds: string): Promise<{
 }> {
   assertUpstreamAllowed();
   assertUidRateLimit(uid);
+  if (geoapifyActive()) {
+    throw new MapsProxyError(
+      400,
+      'LOOKUP_USE_SEARCH_COORDINATES',
+      'Use the coordinates returned by address search. Place lookup by OSM id is not used with the configured provider.'
+    );
+  }
   const id = osmIds.trim().toUpperCase();
   if (!/^[NWR]\d+$/.test(id)) {
     throw new MapsProxyError(400, 'BAD_OSM_ID', 'osmIds must look like N123, W456 or R789.');
@@ -261,6 +501,15 @@ export async function geocodeLookup(uid: string, osmIds: string): Promise<{
 export interface RoutePoint {
   latitude: number;
   longitude: number;
+}
+
+export function isValidWgs84(lat: number, lng: number): boolean {
+  return Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
+}
+
+export function looksLikePhoneNumber(raw: string): boolean {
+  const compact = String(raw || '').replace(/[\s()-]/g, '');
+  return /^(\+27|0)[6-8]\d{8}$/.test(compact);
 }
 
 function haversineMeters(a: RoutePoint, b: RoutePoint): number {
@@ -302,12 +551,16 @@ export async function routeDriving(
 ) {
   assertUpstreamAllowed();
   assertUidRateLimit(uid);
+  const points = [origin, ...waypoints.slice(0, 5), destination];
+  if (points.some((p) => !isValidWgs84(p.latitude, p.longitude))) {
+    throw new MapsProxyError(400, 'BAD_COORDINATES', 'Route coordinates must be valid latitude/longitude values.');
+  }
 
   const via = waypoints.slice(0, 5);
   const path = [origin, ...via, destination]
     .map((p) => `${p.longitude},${p.latitude}`)
     .join(';');
-  const cacheKey = `route:${path}`;
+  const cacheKey = `route:${providerCachePrefix()}:${path}`;
   const cached = cacheGet<ReturnType<typeof straightLineFallback> & { verifiedRoadRoute: boolean }>(cacheKey);
   if (cached) return { ...cached, cached: true };
 
@@ -317,6 +570,29 @@ export async function routeDriving(
     `?overview=full&geometries=geojson&steps=true&alternatives=${alternatives}`;
 
   try {
+    if (geoapifyActive()) {
+      const parsed = await geoapifyRoute(points);
+      if (!parsed) return straightLineFallback(origin, destination);
+      const result = {
+        polylinePoints: parsed.polylinePoints,
+        distanceMeters: parsed.distanceMeters,
+        durationSeconds: parsed.durationSeconds,
+        distanceText: `${(parsed.distanceMeters / 1000).toFixed(1)} km`,
+        durationText: parsed.durationSeconds < 60 ? '1 min' : `${Math.round(parsed.durationSeconds / 60)} mins`,
+        isEstimated: false,
+        isStraightLineFallback: false,
+        verifiedRoadRoute: true,
+        sourceLabel: 'Primary road route (proxied)',
+        steps: parsed.steps,
+        nextInstruction: parsed.steps[0]?.instruction ?? null,
+        distanceToNextMeters: parsed.steps[0]?.distanceMeters ?? null,
+        cached: false,
+        trafficAware: false
+      };
+      cacheSet(cacheKey, result, ROUTE_TTL_MS);
+      return result;
+    }
+
     let upstream: { status: number; body: string } | null = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
@@ -369,7 +645,13 @@ export async function routeDriving(
     };
     cacheSet(cacheKey, result, ROUTE_TTL_MS);
     return result;
-  } catch {
+  } catch (err) {
+    if (err instanceof MapsProxyError) throw err;
+    try {
+      rethrowMapsProviderError(err);
+    } catch (mapped) {
+      if (mapped instanceof MapsProxyError) throw mapped;
+    }
     return straightLineFallback(origin, destination);
   }
 }
@@ -433,11 +715,11 @@ export async function fetchBasemapTile(
   x: number,
   y: number
 ): Promise<{ bytes: Buffer; contentType: string; cached: boolean }> {
-  if (!isEmulatorPilotRuntime()) {
+  if (!geoapifyActive() && !isEmulatorPilotRuntime()) {
     throw new MapsProxyError(
       503,
       'MAPS_TILE_PROXY_DISABLED',
-      'Basemap tile proxy is only available in EMULATOR_PILOT / MAPS_ALLOW_PUBLIC_UPSTREAM.'
+      'Basemap tile proxy is only available in EMULATOR_PILOT / MAPS_ALLOW_PUBLIC_UPSTREAM, or when Geoapify is enabled with a server key.'
     );
   }
   if (!Number.isInteger(z) || !Number.isInteger(x) || !Number.isInteger(y)) {
@@ -451,10 +733,29 @@ export async function fetchBasemapTile(
     throw new MapsProxyError(400, 'BAD_TILE', 'Tile x/y exceed zoom bounds.');
   }
 
-  const key = `tile:${z}:${x}:${y}`;
+  const key = `tile:${providerCachePrefix()}:${z}:${x}:${y}`;
   const hit = tileCache.get(key);
   if (hit && hit.expiresAt > Date.now()) {
     return { bytes: hit.bytes, contentType: hit.contentType, cached: true };
+  }
+
+  if (geoapifyActive()) {
+    try {
+      const tile = await geoapifyTile(z, x, y);
+      if (tileCache.size >= TILE_MAX_CACHE) {
+        const first = tileCache.keys().next().value;
+        if (first) tileCache.delete(first);
+      }
+      tileCache.set(key, { expiresAt: Date.now() + TILE_TTL_MS, bytes: tile.bytes, contentType: tile.contentType });
+      return { bytes: tile.bytes, contentType: tile.contentType, cached: false };
+    } catch (err) {
+      try {
+        rethrowMapsProviderError(err);
+      } catch (mapped) {
+        if (mapped instanceof MapsProxyError) throw mapped;
+      }
+      throw new MapsProxyError(502, 'TILE_UPSTREAM_FAILED', 'Map tile is temporarily unavailable.');
+    }
   }
 
   // Do not use Nominatim throttleUpstream — tiles need parallel viewport fetches.
@@ -522,4 +823,13 @@ export function __clearMapsCachesForTests() {
   uidHits.clear();
   tileCache.clear();
   lastUpstreamAt = 0;
+  __resetGeoapifyUsageForTests();
+}
+
+export function mapsUsageReport() {
+  return {
+    provider: geoapifyActive() ? 'geoapify' : 'pilot_or_disabled',
+    geoapify: geoapifyUsageSnapshot(),
+    note: 'Credit counts are in-process safety counters. They reset on restart. They are not a provider invoice.',
+  };
 }

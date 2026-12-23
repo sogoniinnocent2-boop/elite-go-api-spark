@@ -1,5 +1,6 @@
 import { FieldValue } from 'firebase-admin/firestore';
 import { db } from '../config/firebase';
+import { claimServiceRegistration, purposeToCategory, recordIdentityAudit, type ClaimResult } from './identityRegistry';
 import {
   IdentityInput,
   IdentityPurpose,
@@ -115,7 +116,11 @@ const USER_PURPOSES: Record<string, IdentityPurpose> = {
  * later to correct an unapproved record. An approved identity cannot be
  * replaced from the client.
  */
-export async function recordOwnIdentity(uid: string, body: Record<string, any>) {
+export async function recordOwnIdentity(
+  uid: string,
+  body: Record<string, any>,
+  ctx: { phone?: { raw?: string | null; verified: boolean } | null } = {}
+) {
   const purpose = USER_PURPOSES[String(body.purpose || '').toUpperCase()];
   if (!purpose) {
     throw new IdentityError(400, 'IDENTITY_INVALID', 'purpose must be PASSENGER or ELITE_DRIVER.', { purpose: 'PURPOSE' });
@@ -128,13 +133,26 @@ export async function recordOwnIdentity(uid: string, body: Record<string, any>) 
     throw new IdentityError(409, 'ROLE_MISMATCH', 'This identity purpose does not match the account role.');
   }
 
+  // Backend-authoritative uniqueness: one registration per service category per verified identity,
+  // surviving account deletion. Throws IdentityRegistryError (friendly message + next step) on a duplicate.
+  const category = purposeToCategory(purpose);
+  const registration: ClaimResult | null = category
+    ? await claimServiceRegistration({
+        uid,
+        category,
+        identity,
+        phone: ctx.phone ?? null,
+        source: `POST /identity (${purpose})`,
+      })
+    : null;
+
   const store = firestoreIdentityStore();
   const existing = await store.get(uid);
   if (sameDocument(existing, identity)) {
     if (user && user.identityRecordStatus !== 'RECORDED') {
       await userRef.set({ ...maskedProfileFields(identity), idNumber: FieldValue.delete() }, { merge: true });
     }
-    return { identity: maskedIdentityView(existing), replayed: true };
+    return { identity: maskedIdentityView(existing), replayed: true, registration };
   }
   if (existing && user?.identityVerificationStatus === 'APPROVED') {
     throw new IdentityError(
@@ -161,7 +179,7 @@ export async function recordOwnIdentity(uid: string, body: Record<string, any>) 
     }
     await userRef.set(patch, { merge: true });
   }
-  return { identity: maskedIdentityView(record), replayed: false };
+  return { identity: maskedIdentityView(record), replayed: false, registration };
 }
 
 export async function getOwnIdentity(uid: string) {
@@ -169,9 +187,13 @@ export async function getOwnIdentity(uid: string) {
 }
 
 /** Masked identity for staff screens. Never returns the full number. */
-export async function adminIdentityView(uid: string) {
+export async function adminIdentityView(uid: string, viewerUid?: string) {
   const userSnap = await db.collection('users').doc(uid).get();
   if (!userSnap.exists) throw new IdentityError(404, 'NOT_FOUND', 'User not found.');
+  // Sensitive identity access by staff is logged (masked view only; no identity value is ever logged).
+  if (viewerUid) {
+    await recordIdentityAudit({ type: 'STAFF_VIEWED_IDENTITY', actor: viewerUid, uid, detail: { view: 'MASKED' } });
+  }
   const user = userSnap.data() ?? {};
   const record = await firestoreIdentityStore().get(uid);
   const review = user.documentReview ?? {};

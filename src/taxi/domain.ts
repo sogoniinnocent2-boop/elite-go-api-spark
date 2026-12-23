@@ -486,6 +486,10 @@ export function paymentLabel(status: string | null | undefined): string {
       return 'Overdue';
     case 'DISPUTED':
       return 'Disputed';
+    case 'CORRECTED':
+      return 'Corrected — operator record updated by admin review';
+    case 'REVERSED':
+      return 'Reversed — original record retained';
     case 'CANCELLED':
       return 'Cancelled';
     default:

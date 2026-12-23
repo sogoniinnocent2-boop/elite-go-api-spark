@@ -12,6 +12,8 @@
 export const ARRIVAL_RADIUS_M = 100;
 export const ARRIVAL_GPS_MAX_AGE_MS = 30_000;
 export const ARRIVAL_GPS_MAX_ACCURACY_M = 35;
+/** Manual "GPS can't confirm" claims are refused when the driver is farther than this. */
+export const MANUAL_ARRIVAL_MAX_DISTANCE_M = 2_000;
 
 /** Arrival sub-state stored on trips/{id}.arrivalState. Trip `status` names are unchanged. */
 export type ArrivalState =
@@ -175,4 +177,27 @@ export function arrivalNotVerifiedError(evaluation: ArrivalEvaluation): Error {
     code: 'ARRIVAL_NOT_VERIFIED',
     details: { verification: evaluation },
   });
+}
+
+/**
+ * M18 — a driver 106 km away must not use the unverified-arrival fallback.
+ * Only short GPS/accuracy failures near pickup may open an audit claim.
+ */
+export function canReportUnverifiedArrival(evaluation: ArrivalEvaluation): {
+  ok: boolean;
+  code?: string;
+  message?: string;
+} {
+  if (
+    evaluation.reason === 'OUTSIDE_PICKUP_RADIUS' &&
+    typeof evaluation.distanceMeters === 'number' &&
+    evaluation.distanceMeters > MANUAL_ARRIVAL_MAX_DISTANCE_M
+  ) {
+    return {
+      ok: false,
+      code: 'TOO_FAR_FOR_MANUAL_ARRIVAL',
+      message: `You are ${(evaluation.distanceMeters / 1000).toFixed(1)} km from pickup. Move closer before confirming arrival.`,
+    };
+  }
+  return { ok: true };
 }

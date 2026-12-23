@@ -2,6 +2,7 @@ import {
   DISC_RENEWAL_FEE_CENTS,
   assertCanIssueActiveDisc,
   discIssueFeeCents,
+  publicDriverDisplayName,
 } from '../src/services/discService';
 import { calculateCommission } from '../src/services/commissionService';
 import { createHash } from 'crypto';
@@ -9,6 +10,7 @@ import { createMemoryDb } from '../src/taxi/db';
 import { COL } from '../src/taxi/engine';
 import * as taxi from '../src/taxi/engine';
 import { recordBoardingException } from '../src/taxi/journey';
+import { seedCompliantTaxiOperator } from './helpers/taxiCompliant';
 
 describe('Operating disc fee and issue rules', () => {
   it('makes the first disc free and charges R85 for renewal or replacement', () => {
@@ -21,6 +23,13 @@ describe('Operating disc fee and issue rules', () => {
     expect(() => assertCanIssueActiveDisc(true, false)).toThrow(/already exists/);
     expect(() => assertCanIssueActiveDisc(true, true)).not.toThrow();
     expect(() => assertCanIssueActiveDisc(false, false)).not.toThrow();
+  });
+
+  it('prints initials only — never a full personal name', () => {
+    expect(publicDriverDisplayName('Thabo Mokoena')).toBe('T.M.');
+    expect(publicDriverDisplayName('Sipho')).toBe('S.');
+    expect(publicDriverDisplayName('')).toBe('Driver');
+    expect(publicDriverDisplayName('Lebo Anne Dlamini')).toBe('L.A.D.');
   });
 });
 
@@ -50,8 +59,12 @@ describe('Elite Taxi boarding scan authority', () => {
 
   async function seed(status: string, extra: Record<string, unknown> = {}) {
     const db = createMemoryDb();
+    // Boarding is only honoured for an operator who is still allowed to operate (strict Taxi gate).
+    const { vehicleId } = await seedCompliantTaxiOperator(db, 'driver-1');
     await db.set(COL.departures, 'dep_scan', {
       departureId: 'dep_scan',
+      vehicleId,
+      serviceType: 'LOCAL',
       operatorUid: 'driver-1',
       operatorName: 'Thabo',
       vehicleRegistration: 'ABC123GP',

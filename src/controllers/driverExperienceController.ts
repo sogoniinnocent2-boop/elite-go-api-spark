@@ -1,5 +1,7 @@
 import { Request, Response } from 'express';
 import { db } from '../config/firebase';
+import { collectAll } from '../services/firestoreScan';
+import { parsePageRequest } from '../services/adminPagination';
 import { assertActiveAdmin } from '../middleware/roles';
 import {
   getWorkRestPolicy,
@@ -320,7 +322,12 @@ export async function adminGetInspections(req: Request, res: Response) {
   const adminUid = uid(req);
   if (!adminUid || !(await assertAdmin(adminUid))) { res.status(403).json({ error: 'Forbidden' }); return; }
   const status = typeof req.query.status === 'string' ? req.query.status : undefined;
-  res.json({ inspections: await adminListInspections(status) });
+  try {
+    const out = await adminListInspections(status, parsePageRequest(req.query, { limit: 100 }));
+    res.json({ inspections: out.rows, hasMore: out.hasMore, nextCursor: out.nextCursor, pageSize: out.pageSize });
+  } catch (e: any) {
+    res.status(e?.status === 400 ? 400 : 500).json({ error: e?.status === 400 ? e.message : 'Could not load inspections.' });
+  }
 }
 
 export async function adminReviewInspectionHandler(req: Request, res: Response) {
@@ -343,8 +350,11 @@ export async function adminReviewInspectionHandler(req: Request, res: Response) 
 export async function adminGetSafety(req: Request, res: Response) {
   const adminUid = uid(req);
   if (!adminUid || !(await assertAdmin(adminUid))) { res.status(403).json({ error: 'Forbidden' }); return; }
-  const snap = await db.collection('driverSafetyIncidents').limit(100).get();
-  res.json({ incidents: snap.docs.map((d) => d.data()) });
+  // Every driver safety incident, newest first, capped at 500 in the RESPONSE with total/truncated disclosed
+  // (was: an arbitrary 100 with no indication that more existed).
+  const docs = await collectAll(db.collection('driverSafetyIncidents'), { label: 'admin-driver-safety', ceiling: 50_000 });
+  const all = docs.map((d) => d.data() as Record<string, any>).sort((a, b) => Number(b.createdAt ?? b.at ?? 0) - Number(a.createdAt ?? a.at ?? 0));
+  res.json({ incidents: all.slice(0, 500), total: all.length, truncated: all.length > 500 });
 }
 
 export async function adminGetExpenses(req: Request, res: Response) {
@@ -392,13 +402,13 @@ export async function adminGetLearning(req: Request, res: Response) {
 export async function adminGetSecurityEvents(req: Request, res: Response) {
   const adminUid = uid(req);
   if (!adminUid || !(await assertAdmin(adminUid))) { res.status(403).json({ error: 'Forbidden' }); return; }
-  const snap = await db
-    .collection('admin_audit_logs')
-    .where('action', '==', 'DRIVER_SECURITY_EVENT')
-    .limit(100)
-    .get()
-    .catch(async () => ({ docs: [] as any[] }));
-  res.json({ events: snap.docs.map((d: any) => d.data()) });
+  try {
+    const docs = await collectAll(db.collection('admin_audit_logs').where('action', '==', 'DRIVER_SECURITY_EVENT'), { label: 'admin-driver-security-events', ceiling: 50_000 });
+    const all = docs.map((d) => d.data() as Record<string, any>).sort((a, b) => Number(b.timestamp ?? b.at ?? b.createdAt ?? 0) - Number(a.timestamp ?? a.at ?? a.createdAt ?? 0));
+    res.json({ events: all.slice(0, 500), total: all.length, truncated: all.length > 500 });
+  } catch (e: any) {
+    res.status(500).json({ error: 'Security events could not be loaded.', code: 'SECURITY_EVENTS_READ_FAILED' });
+  }
 }
 
 export async function adminGetSchedules(req: Request, res: Response) {

@@ -129,6 +129,12 @@ export async function createFareQuote(input: FareQuoteRequest) {
     stops,
     clientDistanceKm: input.distanceKm,
   });
+  if (!route.verifiedRoadRoute || route.distanceMeters <= 0) {
+    throw Object.assign(
+      new Error('UNAVAILABLE: A verified road route is required before a fare can be quoted. Straight-line distance cannot set the fare.'),
+      { status: 503, code: 'ROUTING_UNAVAILABLE' }
+    );
+  }
   const distanceKm = route.distanceMeters / 1000;
   const supply = isScheduled
     ? { demand: null, nearestDriverMeters: null }
@@ -476,6 +482,9 @@ export async function consumeFareQuote(params: {
     }
     if (q.consumedAt != null && q.tripId && q.tripId !== params.tripId) {
       throw new Error('FAILED_PRECONDITION: Fare quote already used.');
+    }
+    if (q.verifiedRoadRoute !== true || q.routeIsEstimated === true) {
+      throw new Error('FAILED_PRECONDITION: Fare quote is not based on a verified road route. Request a new quote.');
     }
 
     const categoryId = (params.rideCategory || q.selectedCategoryId || 'comfort') as RideCategoryId;

@@ -6,6 +6,7 @@ import {
   isElectronicPaymentLabel,
 } from '../src/taxi/domain';
 import { COL } from '../src/taxi/engine';
+import { seedCompliantTaxiOperator } from './helpers/taxiCompliant';
 import * as taxi from '../src/taxi/engine';
 import { recordBoardingException } from '../src/taxi/journey';
 import * as passenger from '../src/taxi/passengerServices';
@@ -85,7 +86,10 @@ describe('taxi seat-booking matrix', () => {
     const db = createMemoryDb();
     const token = 'secret-token';
     const tokenHash = createHash('sha256').update(token).digest('hex');
+    const { vehicleId: boardVehicle } = await seedCompliantTaxiOperator(db, 'driver-1', { services: ['LONG_DISTANCE'] });
     await db.set(COL.departures, 'dep_board', {
+      vehicleId: boardVehicle,
+      serviceType: 'LONG_DISTANCE',
       departureId: 'dep_board',
       operatorUid: 'driver-1',
       status: 'PUBLISHED',

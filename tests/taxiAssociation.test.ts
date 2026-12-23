@@ -1,6 +1,7 @@
 import { createMemoryDb } from '../src/taxi/db';
 import * as taxi from '../src/taxi/engine';
 import * as associations from '../src/taxi/associations';
+import { EXPLICIT_TAXI_CONSENT } from './helpers/taxiConsentFixture';
 
 describe('taxi associations and fleet invite claim', () => {
   it('keeps association membership distinct from fleet ownership', async () => {
@@ -23,6 +24,7 @@ describe('taxi associations and fleet invite claim', () => {
       email: 'fleet@example.com',
       saIdNumber: '8505055002083',
       servicesRequested: ['LOCAL'],
+      ...EXPLICIT_TAXI_CONSENT,
     });
     await taxi.registerOperator(db, 'driver-1', {
       accountKind: 'INDEPENDENT_DRIVER',
@@ -34,7 +36,10 @@ describe('taxi associations and fleet invite claim', () => {
       licenceNumber: 'L1',
       licenceCode: 'C1',
       prdpNumber: 'P1',
+      licenceExpiry: '2099-12-31',
+      prdpExpiry: '2099-12-31',
       servicesRequested: ['LOCAL'],
+      ...EXPLICIT_TAXI_CONSENT,
     });
 
     const fleetApply = await associations.applyAssociationMembership(db, 'fleet-1', {
@@ -79,6 +84,7 @@ describe('taxi associations and fleet invite claim', () => {
       email: 'a@example.com',
       saIdNumber: '8505055002083',
       servicesRequested: ['LOCAL'],
+      ...EXPLICIT_TAXI_CONSENT,
     });
     const reviewed = await taxi.reviewOperator(db, 'admin', 'fleet-a', {
       documents: { identity: 'VERIFIED', personal: 'VERIFIED', businessRegistration: 'VERIFIED' },
@@ -96,10 +102,14 @@ describe('taxi associations and fleet invite claim', () => {
       licenceNumber: 'L9',
       licenceCode: 'C1',
       prdpNumber: 'P9',
+      licenceExpiry: '2099-12-31',
+      prdpExpiry: '2099-12-31',
       servicesRequested: ['LOCAL'],
+      ...EXPLICIT_TAXI_CONSENT,
     });
 
     const invite = await taxi.inviteFleetDriver(db, 'fleet-a', {
+    licenceExpiry: '2099-12-31', prdpExpiry: '2099-12-31',
       phone: '0733333333',
       email: 'driver-a@example.com',
       servicesRequested: ['LOCAL'],
@@ -134,6 +144,7 @@ describe('taxi associations and fleet invite claim', () => {
       email: 'pilot-fleet@example.com',
       saIdNumber: '8505055002083',
       servicesRequested: ['LOCAL'],
+      ...EXPLICIT_TAXI_CONSENT,
     });
     const reviewed = await taxi.pilotSelfReviewOperator(db, 'fleet-p');
     expect(reviewed.accountStatus).toBe('APPROVED_PENDING_PAYMENT');

@@ -106,7 +106,13 @@ describe('deliveryProviders honesty', () => {
     delete process.env.EMAIL_SMTP_PASS;
 
     const db = createMemoryDb();
-    const employer = await passenger.saveEmployer(db, 'owner-1', { businessName: 'MineCo' });
+    const employer = await passenger.saveEmployer(db, 'owner-1', {
+      businessName: 'MineCo',
+      employerAuthorityConsent: true,
+      authorisedName: 'MineCo Owner',
+      authorityRole: 'OWNER',
+      consentVersion: 'work-employer-v1',
+    });
     const invite = await passenger.inviteWorkEmployee(db, 'owner-1', {
       employerId: employer.employerId,
       name: 'Thabo',

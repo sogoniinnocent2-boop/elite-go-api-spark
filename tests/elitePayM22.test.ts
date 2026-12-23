@@ -5,7 +5,7 @@
  */
 import crypto from 'crypto';
 import request from 'supertest';
-import { describe, it, expect, beforeAll, afterAll } from '@jest/globals';
+import { describe, it, expect, beforeAll, afterAll, afterEach, jest } from '@jest/globals';
 import app from '../src/app';
 import { db } from '../src/config/firebase';
 import { createPaystackIntent, applyPaystackVerification } from '../src/services/paystackTransactions';
@@ -46,6 +46,22 @@ async function waitForLog(key: string, timeoutMs = 8000) {
 async function newPassenger(): Promise<string> {
   const id = uid('pax');
   await db.collection('users').doc(id).set({ role: 'PASSENGER', fullName: 'M22 Pax', email: `${id}@test.elitego`, accountStatus: 'ACTIVE' });
+  // Exhaust welcome Elite Pay discounts so FARE_PLUS_R10 leaves the wallet under the low-balance line.
+  await db.collection('growthPassengerProfiles').doc(id).set({
+    passengerUid: id,
+    welcomeElitePayLimit: 3,
+    welcomeElitePayUsed: 3,
+    welcomeElitePayHeld: 0,
+    welcomeCardLimit: 2,
+    welcomeCardUsed: 2,
+    welcomeCardHeld: 0,
+    welcomeCashLimit: 0,
+    welcomeCashUsed: 0,
+    welcomeCashHeld: 0,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    source: 'M22_TEST_SEED',
+  });
   return id;
 }
 async function newDriver(): Promise<string> {
@@ -142,11 +158,20 @@ describe('M22 receipts', () => {
   });
 
   it('cash receipt: amount to collect and collection status, no token fee', async () => {
-    const { pax, tripId, payableCents } = await completedRide('CASH');
+    const { pax, driver, tripId, payableCents } = await completedRide('CASH');
     const res = await request(app).get(`/api/v1/trips/${tripId}/receipt`).set(auth(pax));
     expect(res.status).toBe(200);
     expect(res.body.payment.rail).toBe('CASH');
-    expect(res.body.payment.cash).toEqual({ amountToCollectCents: payableCents, collectionStatus: 'COLLECTED' });
+    // Completion alone is NOT cash collection (intentional): it stays DUE until the driver confirms.
+    expect(res.body.payment.cash).toEqual({ amountToCollectCents: payableCents, collectionStatus: 'DUE' });
+    expect(res.body.payment.confirmation.state).toBe('CASH_DUE');
+    const confirm = await request(app).post(`/api/v1/trips/${tripId}/cash/confirm`).set(auth(driver)).send({});
+    expect(confirm.status).toBe(200);
+    const again = await request(app).post(`/api/v1/trips/${tripId}/cash/confirm`).set(auth(driver)).send({});
+    expect(again.body.replayed).toBe(true);
+    const after = await request(app).get(`/api/v1/trips/${tripId}/receipt`).set(auth(pax));
+    expect(after.body.payment.cash).toEqual({ amountToCollectCents: payableCents, collectionStatus: 'COLLECTED' });
+    expect(after.body.payment.confirmation.state).toBe('CASH_COLLECTED');
     expect(res.body.payment.elitePay).toBeNull();
     const fin = (await db.collection('company_trip_financials').doc(tripId).get()).data()!;
     expect(fin.tokenPaymentFeeCents).toBe(0);
@@ -179,8 +204,15 @@ describe('M22 driver earnings (ZAR only)', () => {
 
   it('GET /driver/trips/:id/earnings returns the stored snapshot to the assigned driver only', async () => {
     const { driver, tripId } = await completedRide('CASH');
+    const before = await request(app).get(`/api/v1/driver/trips/${tripId}/earnings`).set(auth(driver));
+    expect(before.body.cash.collectionStatus).toBe('DUE');
+    expect(before.body.earningsConfirmed).toBe(false);
+    const stranger = await newDriver();
+    expect((await request(app).post(`/api/v1/trips/${tripId}/cash/confirm`).set(auth(stranger)).send({})).status).toBe(403);
+    expect((await request(app).post(`/api/v1/trips/${tripId}/cash/confirm`).set(auth(driver)).send({})).status).toBe(200);
     const res = await request(app).get(`/api/v1/driver/trips/${tripId}/earnings`).set(auth(driver));
     expect(res.status).toBe(200);
+    expect(res.body.earningsConfirmed).toBe(true);
     const fin = (await db.collection('company_trip_financials').doc(tripId).get()).data()!;
     expect(res.body.driverNetCents).toBe(fin.driverNetCents);
     expect(res.body.commissionCents).toBe(fin.commissionAmountCents);
@@ -224,10 +256,53 @@ describe('M22 notifications', () => {
 
 describe('M22 Paystack webhook replays and bad amounts', () => {
   const signed = (body: string) => crypto.createHmac('sha512', process.env.PAYSTACK_SECRET_KEY!).update(body).digest('hex');
+  /**
+   * The webhook never trusts its own payload: every success claim is re-verified with Paystack's verify API
+   * (intentional hardening). These tests stand in for that API — no network, no live Paystack call.
+   */
+  const stubVerify = (reply: { status: string; amount: number } | 'DOWN') => {
+    const realFetch = globalThis.fetch;
+    return jest.spyOn(globalThis, 'fetch').mockImplementation((async (input: any, init?: any) => {
+      const url = String(typeof input === 'string' ? input : input?.url ?? input);
+      if (!url.includes('/transaction/verify/')) return realFetch(input, init);
+      if (reply === 'DOWN') return new Response(JSON.stringify({ status: false, message: 'upstream error' }), { status: 503 });
+      const ref = decodeURIComponent(url.split('/transaction/verify/')[1]);
+      return new Response(
+        JSON.stringify({ status: true, data: { reference: ref, status: reply.status, amount: reply.amount, currency: 'ZAR', gateway_response: reply.status === 'success' ? 'Approved' : 'Declined' } }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }) as any);
+  };
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('a signed success claim that Paystack cannot verify is NOT credited and is retryable (502)', async () => {
+    const pax = await newPassenger();
+    const reference = await topUpIntent(pax, 5000);
+    stubVerify('DOWN');
+    const body = JSON.stringify({ id: `evt-down-${reference}`, event: 'charge.success', data: { reference, status: 'success', amount: 5000, currency: 'ZAR' } });
+    const res = await request(app).post('/api/v1/payments/webhooks/paystack').set('Content-Type', 'application/json').set('x-paystack-signature', signed(body)).send(body);
+    expect(res.status).toBe(502);
+    expect(res.body.reason).toBe('PROVIDER_VERIFY_FAILED');
+    expect((await getEliteWallet(pax)).purchasedCents).toBe(0);
+  });
+
+  it('a signed success claim that Paystack says is NOT paid credits nothing', async () => {
+    const pax = await newPassenger();
+    const reference = await topUpIntent(pax, 5000);
+    stubVerify({ status: 'failed', amount: 5000 });
+    const body = JSON.stringify({ id: `evt-np-${reference}`, event: 'charge.success', data: { reference, status: 'success', amount: 5000, currency: 'ZAR' } });
+    const res = await request(app).post('/api/v1/payments/webhooks/paystack').set('Content-Type', 'application/json').set('x-paystack-signature', signed(body)).send(body);
+    expect(res.status).toBe(200);
+    expect(res.body.paid).toBe(false);
+    expect((await getEliteWallet(pax)).purchasedCents).toBe(0);
+  });
 
   it('duplicate charge.success webhooks credit the wallet exactly once', async () => {
     const pax = await newPassenger();
     const reference = await topUpIntent(pax, 5000);
+    stubVerify({ status: 'success', amount: 5000 });
     const body = JSON.stringify({ id: `evt-${reference}`, event: 'charge.success', data: { reference, status: 'success', amount: 5000, currency: 'ZAR', gateway_response: 'Approved' } });
     const send = () => request(app).post('/api/v1/payments/webhooks/paystack').set('Content-Type', 'application/json').set('x-paystack-signature', signed(body)).send(body);
     const [a, b] = await Promise.all([send(), send()]);
@@ -242,6 +317,7 @@ describe('M22 Paystack webhook replays and bad amounts', () => {
   it('a provider amount that does not match the server price is refused and the passenger is told', async () => {
     const pax = await newPassenger();
     const reference = await topUpIntent(pax, 2500);
+    stubVerify({ status: 'success', amount: 100 }); // Paystack itself reports R1.00 against a R25.00 server price
     const body = JSON.stringify({ id: `evt-bad-${reference}`, event: 'charge.success', data: { reference, status: 'success', amount: 100, currency: 'ZAR' } });
     const res = await request(app).post('/api/v1/payments/webhooks/paystack').set('Content-Type', 'application/json').set('x-paystack-signature', signed(body)).send(body);
     expect(res.status).toBe(200);

@@ -21,7 +21,9 @@ export async function authenticate(req: AuthenticatedRequest, res: Response, nex
       req.user = {
         uid,
         email: `${uid}@example.com`,
-        auth_time: Math.floor(Date.now() / 1000)
+        auth_time: Math.floor(Date.now() / 1000),
+        // Test-only: simulates a provider-verified phone claim. Never reachable outside NODE_ENV=test.
+        ...(typeof req.headers['x-mock-phone'] === 'string' ? { phone_number: req.headers['x-mock-phone'] } : {})
       } as admin.auth.DecodedIdToken;
       req.uid = uid;
       return next();
@@ -33,8 +35,10 @@ export async function authenticate(req: AuthenticatedRequest, res: Response, nex
     next();
   } catch (error: any) {
     const message = error?.message || '';
+    const eliteEnv = String(process.env.ELITE_ENV || process.env.EG_ENV || '').trim().toUpperCase();
     const expectedProject =
-      process.env.FIREBASE_PROJECT_ID || 'szengo-3c533';
+      process.env.FIREBASE_PROJECT_ID ||
+      (eliteEnv === 'PRODUCTION' || eliteEnv === 'STAGING' ? '' : 'szengo-3c533');
 
     // Decode JWT payload without verification so wrong-project tokens are
     // reported clearly even when signature/format verification fails first.

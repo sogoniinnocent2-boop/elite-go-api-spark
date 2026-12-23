@@ -201,11 +201,10 @@ describe('Real Email Delivery Provider, Retries, Bounces & Template Integrity', 
     });
     expect(rendered.htmlBody).not.toContain('<script>Sipho');
     expect(rendered.htmlBody).toContain('&lt;script&gt;Sipho');
-    expect(rendered.textBody).toContain('I.M Sogoni');
-    expect(rendered.textBody).toContain('Founder');
+    expect(rendered.textBody).toContain('Elite Go');
     expect(rendered.textBody).toContain('The Elite Crew (Pty) Ltd');
-    expect(rendered.textBody).toContain('Elite Go (TEC)');
-    expect(rendered.textBody).toContain('Your Journey, Our Priority.');
+    expect(rendered.textBody).toContain('Official Elite Go communication.');
+    expect(rendered.textBody).toContain('Support: support@elitego.co.za');
     expect(rendered.textBody).not.toContain('Mthuthuzeli');
   });
 });

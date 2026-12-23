@@ -13,3 +13,20 @@ seed-result.json
 seed-stage3-result.json
 verify-pdf-result.json
 scripts/backup-production-firestore.js
+
+# Spark / Render secrets — never commit
+.env
+.env.*
+!.env.example
+!.env.staging.example
+!.env.production.example
+**/secrets/
+*service-account*.json
+*-sa.json
+GOOGLE_APPLICATION_CREDENTIALS*
+FIREBASE_SERVICE_ACCOUNT*
+
+# One-off local probes and captured test output
+/_*.js
+/tmp_*.js
+/phase*-*.txt

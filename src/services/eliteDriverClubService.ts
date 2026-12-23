@@ -8,6 +8,7 @@
 
 import { FieldValue } from 'firebase-admin/firestore';
 import { db } from '../config/firebase';
+import { scanAll } from './firestoreScan';
 
 export type DriverClubLevel = 'NONE' | 'BRONZE' | 'SILVER' | 'GOLD' | 'PLATINUM';
 
@@ -383,12 +384,21 @@ export async function getDriverClubMembership(driverUid: string) {
   };
 }
 
-export async function adminDriverClubDistribution(limit = 200) {
-  const snap = await db.collection(MEMBERSHIP_COL).limit(limit).get();
+export async function adminDriverClubDistribution() {
+  // Every membership document is counted (streamed in pages); the old version counted only the first 200 documents.
   const counts: Record<string, number> = { NONE: 0, BRONZE: 0, SILVER: 0, GOLD: 0, PLATINUM: 0 };
-  for (const d of snap.docs) {
-    const level = String(d.data().level || 'NONE');
-    counts[level] = (counts[level] || 0) + 1;
-  }
-  return { counts, sampled: snap.size, note: 'Sample of membership documents only — not a full census unless backfilled.' };
+  const total = await scanAll(
+    db.collection(MEMBERSHIP_COL),
+    (d) => {
+      const level = String(d.data().level || 'NONE');
+      counts[level] = (counts[level] || 0) + 1;
+    },
+    { label: 'driver-club-distribution', ceiling: 200_000 }
+  );
+  return {
+    counts,
+    sampled: total,
+    complete: true,
+    note: 'Counted over every membership document that exists. Drivers with no membership document are not included.',
+  };
 }

@@ -6,6 +6,10 @@ import { pilotLog } from './utils/pilotLogger';
 import safetyRoutes from './routes/safetyRoutes';
 import tripRoutes from './routes/tripRoutes';
 import userRoutes from './routes/userRoutes';
+import { renewalRouter, adminRenewalRouter } from './routes/renewalRoutes';
+import { adminPickupVerificationRouter } from './routes/adminPickupVerificationRoutes';
+import { adminPickupCatalogueRouter } from './routes/adminPickupCatalogueRoutes';
+import { documentRouter, adminDocumentRouter, emailPreferenceRouter } from './routes/documentRoutes';
 import adminRoutes from './routes/adminRoutes';
 import financialRoutes from './routes/financialRoutes';
 import discRoutes from './routes/discRoutes';
@@ -22,7 +26,8 @@ import adminPlatformRoutes from './routes/adminPlatformRoutes';
 import growthRoutes from './routes/growthRoutes';
 import driverOtpRoutes from './routes/driverOtpRoutes';
 import identityChallengeRoutes from './routes/identityChallengeRoutes';
-import { identityRouter, adminIdentityRouter } from './routes/identityRoutes';
+import { vehicleEligibilityRouter, adminVehicleEligibilityRouter } from './routes/vehicleEligibilityRoutes';
+import { identityRouter, adminIdentityRouter, adminIdentityRegistryRouter } from './routes/identityRoutes';
 import { publicResolverLimiter } from './middleware/rateLimiter';
 import { trackEliteCourier } from './controllers/eliteSendController';
 import {
@@ -38,6 +43,7 @@ import {
   listPaymentMethods,
   listSavedCards,
   validateCardPayment,
+  paystackBrowserCallback,
 } from './controllers/paystackController';
 import { authenticate } from './middleware/auth';
 import { buildHealthPayload } from './platform/healthSnapshot';
@@ -104,9 +110,23 @@ app.use('/api/v1/passenger', passengerPortalRoutes);
 app.use('/api/v1/users', userRoutes);
 app.use('/api/v1/identity', identityRouter);
 app.use('/api/v1/admin/identity', adminIdentityRouter);
+app.use('/api/v1/admin/identity-registry', adminIdentityRegistryRouter);
+app.use('/api/v1/renewals', renewalRouter);
+app.use('/api/v1/admin/renewals', adminRenewalRouter);
+app.use('/api/v1/admin/pickup-verification', adminPickupVerificationRouter);
+app.use('/api/v1/admin/pickup-catalogue', adminPickupCatalogueRouter);
+app.use('/api/v1/documents', documentRouter);
+app.use('/api/v1/me/email-preferences', emailPreferenceRouter);
+app.use('/api/v1/admin/documents', adminDocumentRouter);
+app.use('/api/v1/admin/vehicle-eligibility', adminVehicleEligibilityRouter);
+app.use('/api/v1/vehicle-eligibility', vehicleEligibilityRouter);
 app.use('/api/v1/admin', adminRoutes);
 app.use('/api/v1/financial', financialRoutes);
 // Paystack TEST MODE — secret stays on server; Android only opens authorizationUrl.
+// Public browser return URL (Paystack Dashboard → Test Callback URL). No auth — verifies via Paystack API.
+app.get('/api/v1/payments/paystack/callback', (req, res, next) => {
+  void paystackBrowserCallback(req, res).catch(next);
+});
 app.get('/api/v1/payments/paystack/status', authenticate, getPaystackStatus);
 app.get('/api/v1/payments/methods', authenticate, (req, res, next) => {
   void listPaymentMethods(req as any, res).catch(next);

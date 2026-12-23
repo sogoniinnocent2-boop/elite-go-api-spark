@@ -1,4 +1,5 @@
 import { createMemoryDb } from '../src/taxi/db';
+import { seedCompliantTaxiOperator } from './helpers/taxiCompliant';
 import { assertPassengerCanCancel, CANCEL_CLOSE_MS } from '../src/taxi/domain';
 import * as taxi from '../src/taxi/engine';
 import { COL } from '../src/taxi/engine';
@@ -15,17 +16,13 @@ function sastWallClock(ms: number) {
 }
 
 async function seedLocalDeparture(db = createMemoryDb(), capacity = 2) {
-  await db.set(COL.operators, 'driver-1', {
-    uid: 'driver-1',
-    accountStatus: 'ACTIVE',
-    servicesApproved: ['LOCAL'],
-    fullName: 'Local Driver',
-  });
+  const { vehicleId: localVehicleId } = await seedCompliantTaxiOperator(db, 'driver-1', { services: ['LOCAL'], fullName: 'Local Driver' });
   await db.set(COL.departures, 'dep_local', {
     departureId: 'dep_local',
     serviceType: 'LOCAL',
     status: 'PUBLISHED',
     operatorUid: 'driver-1',
+    vehicleId: localVehicleId,
     operatorName: 'Local Driver',
     driverVerified: true,
     vehicleLabel: 'Toyota Quantum',
@@ -56,15 +53,22 @@ async function seedLdOneSeat(db = createMemoryDb()) {
     servicesRequested: 'LONG_DISTANCE',
     licenceNumber: 'L1',
     prdpNumber: 'P1',
+    licenceExpiry: '2099-12-31',
+    prdpExpiry: '2099-12-31',
     operatingLicenceNumber: 'OL1',
+    declarationAccepted: true,
+    isTermsAccepted: true,
+    isPrivacyAcknowledged: true,
+    termsVersion: '1.0',
+    privacyVersion: '1.0',
   });
   await taxi.reviewOperator(db, admin, driver, {
     documents: { identity: 'VERIFIED', drivingLicence: 'VERIFIED', prdp: 'VERIFIED', operatingLicence: 'VERIFIED' },
     servicesApproved: ['LONG_DISTANCE'],
   });
   const vehicle = await taxi.addVehicle(db, driver, {
-    registration: 'ABC123GP',
-    capacity: 2,
+    registration: 'ABC123GP', year: '2019',
+    capacity: 15,
     makeModel: 'Toyota Quantum',
     serviceType: 'LONG_DISTANCE',
   });

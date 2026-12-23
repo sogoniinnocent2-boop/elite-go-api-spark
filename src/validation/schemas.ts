@@ -21,6 +21,12 @@ export const verifyPinSchema = z.object({
   pin: z.string().regex(/^\d{4}$/, "4-digit pickup PIN is required")
 });
 
+export const verifyQrSchema = z.object({
+  tripId: z.string().min(1, "Valid tripId is required"),
+  // Raw 256-bit base64url token, or the scanned payload "EGPQ1.<token>".
+  token: z.string().min(43, "Scanned QR is required").max(60)
+});
+
 const locationSchema = z.object({
   address: z.string().min(1).max(300),
   latitude: z.number().min(-90).max(90),
@@ -39,9 +45,9 @@ export const createTripSchema = z.object({
   destination: locationSchema,
   /** Intermediate stops — max 5 in addition to pickup and destination */
   stops: z.array(stopSchema).max(5).optional(),
-  /** Preferred: server quote id from POST /passenger/fare-quote */
-  fareQuoteId: z.string().min(8).max(64).optional(),
-  /** Legacy client estimate — accepted only when fareQuoteId is omitted */
+  /** Required server quote id from POST /passenger/fare-quote */
+  fareQuoteId: z.string().min(8).max(64),
+  /** Ignored client hint. New bookings lock the fare from fareQuoteId only. */
   fareEstimate: z.number().min(0).max(100000).optional(),
   /** Ride Now categories — keep legacy ids; map Send → Elite Courier on client */
   rideCategory: z
@@ -86,8 +92,10 @@ export const createTripSchema = z.object({
   paymentAuthorizationReference: z.string().min(4).max(128).optional(),
   /** Promo code — reserved atomically at booking; an ineligible code rejects the booking. */
   promoCode: z.string().trim().min(3).max(32).optional(),
-}).refine((b) => !!b.fareQuoteId || typeof b.fareEstimate === 'number', {
-  message: 'fareQuoteId or fareEstimate is required'
+  /** True when the account holder is booking for a different traveller. Owner remains the authenticated passenger. */
+  bookedForOther: z.boolean().optional(),
+  travellerName: z.string().trim().min(2).max(80).optional(),
+  travellerPhone: z.string().trim().min(9).max(20).optional(),
 }).refine((b) => b.bookingType !== 'SCHEDULED' || (typeof b.scheduledFor === 'number' && b.scheduledFor > Date.now()), {
   message: 'scheduledFor must be a future timestamp when bookingType is SCHEDULED'
 }).refine((b) => b.paymentMethod !== 'ELECTRONIC' || !!b.paymentProvider, {
@@ -98,6 +106,8 @@ export const createTripSchema = z.object({
   message: 'departureCity and destinationCity are required for CITY_TO_CITY'
 }).refine((b: any) => !('cardNumber' in b || 'pan' in b || 'cvv' in b || 'cvc' in b), {
   message: 'Raw card numbers and CVV values are forbidden'
+}).refine((b) => b.bookedForOther !== true || (!!b.travellerName && !!b.travellerPhone), {
+  message: 'travellerName and travellerPhone are required when bookedForOther is true'
 });
 
 /** Preset tip amounts in cents — 0 = no tip; common R5/R10/R20/R30/R50 */
@@ -237,7 +247,8 @@ export const updatePassengerStatusSchema = z.object({
 });
 
 export const updateDriverAccountStatusSchema = z.object({
-  newStatus: z.enum(["ACTIVE", "SUSPENDED"]),
+  // Must match adminController.updateDriverAccountStatus allowedStatuses (M18).
+  newStatus: z.enum(["ACTIVE", "SUSPENDED", "RESTRICTED", "DISABLED", "UNDER_REVIEW"]),
   reason: z.string().min(3).max(500),
 });
 
@@ -259,7 +270,7 @@ export const broadcastNotificationSchema = z.object({
 
 export const registerDeviceTokenSchema = z.object({
   token: z.string().min(10).max(512, "FCM token too long"),
-  platform: z.enum(["ANDROID", "IOS", "WEB"]).default("ANDROID"),
+  platform: z.enum(["ANDROID", "IOS", "WEB", "UNKNOWN"]).default("ANDROID"),
   /** Previous token from this device. Deactivated for this user only. */
   replacedToken: z.string().min(10).max(512).optional()
 });
@@ -328,4 +339,14 @@ export const updateDriverJourneySchema = z.object({
 
 export const acceptJourneyPriceSchema = z.object({
   acceptedPricePerSeatZar: z.number().min(5).max(5000),
+});
+
+/** Driver bank destination — account number is accepted once, stored encrypted, and never returned in full. */
+export const driverBankPayoutDestinationSchema = z.object({
+  accountHolderName: z.string().trim().min(2).max(80),
+  bankName: z.string().trim().min(2).max(80),
+  bankCode: z.string().trim().regex(/^\d{3,10}$/, 'bankCode must be the numeric bank or branch code'),
+  accountNumber: z.string().trim().regex(/^\d{6,16}$/, 'accountNumber must be 6 to 16 digits'),
+  accountType: z.enum(['personal', 'business']),
+  branchCode: z.string().trim().regex(/^\d{3,10}$/).optional(),
 });

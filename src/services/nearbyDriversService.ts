@@ -1,10 +1,10 @@
 import crypto from 'crypto';
 import { db } from '../config/firebase';
+import { scanAll } from './firestoreScan';
 import { isCategoryEligible } from './dispatchEligibility';
 import {
-  evaluateEliteDriverEligibility,
-  loadDriverDiscs,
-  loadMandatoryDocumentSlots,
+  checkEliteDriverOnlineEligibility,
+  forceOfflineIfIneligible,
 } from './driverOnlineEligibility';
 import {
   isFreshLocationUpdatedAt,
@@ -150,18 +150,42 @@ export async function listNearbyEligibleDrivers(input: {
   const activeStatuses = ['ACCEPTED', 'ARRIVED', 'IN_PROGRESS'];
   const busyUids = new Set<string>();
   for (const status of activeStatuses) {
-    const snap = await db.collection('trips').where('status', '==', status).limit(200).get();
-    for (const doc of snap.docs) {
-      const uid = String(doc.data().driverUid || '');
-      if (uid) busyUids.add(uid);
-    }
+    await scanAll(
+      db.collection('trips').where('status', '==', status).select('driverUid'),
+      (doc) => {
+        const uid = String(doc.data().driverUid || '');
+        if (uid) busyUids.add(uid);
+      },
+      { label: 'nearby-busy-drivers' }
+    );
   }
 
   const points: NearbyDriverPoint[] = [];
   for (const doc of driversSnap.docs) {
     if (busyUids.has(doc.id)) continue;
     const data = doc.data() || {};
-    if (data.status === 'SUSPENDED' || data.accountStatus === 'SUSPENDED') continue;
+    {
+      const standing = String(data.accountStatus || data.status || 'ACTIVE').toUpperCase();
+      if (['SUSPENDED', 'RESTRICTED', 'DISABLED', 'UNDER_REVIEW'].includes(standing)) {
+        await forceOfflineIfIneligible(
+          doc.id,
+          {
+            eligible: false,
+            reasons: [
+              {
+                requirement: 'ACCOUNT',
+                code: `ACCOUNT_${standing}`,
+                status: standing,
+                message: 'Account standing blocks dispatch.',
+              },
+            ],
+            checkedAt: now,
+          },
+          data
+        );
+        continue;
+      }
+    }
     if (!isCategoryEligible(data, input.category)) continue;
 
     const coords = resolveDriverCoords(data);
@@ -170,9 +194,12 @@ export async function listNearbyEligibleDrivers(input: {
     const distanceKm = haversineKm(input.latitude, input.longitude, coords.latitude, coords.longitude);
     if (distanceKm > radiusKm) continue;
 
-    const discs = await loadDriverDiscs(doc.id);
-    const studioSlots = await loadMandatoryDocumentSlots(doc.id);
-    if (!evaluateEliteDriverEligibility(data, discs, now, studioSlots).eligible) continue;
+    // Full check includes Identity Shield PENDING — soft evaluateEliteDriverEligibility missed it.
+    const eligibility = await checkEliteDriverOnlineEligibility(doc.id, data);
+    if (!eligibility.eligible) {
+      await forceOfflineIfIneligible(doc.id, eligibility, data);
+      continue;
+    }
 
     points.push({
       idHash: anonymizeDriverId(doc.id),
@@ -252,14 +279,37 @@ export async function nearbySupplyByCategory(input: {
   for (const doc of driversSnap.docs) {
     if (busyUids.has(doc.id)) continue;
     const data = doc.data() || {};
-    if (data.status === 'SUSPENDED' || data.accountStatus === 'SUSPENDED') continue;
+    {
+      const standing = String(data.accountStatus || data.status || 'ACTIVE').toUpperCase();
+      if (['SUSPENDED', 'RESTRICTED', 'DISABLED', 'UNDER_REVIEW'].includes(standing)) {
+        await forceOfflineIfIneligible(
+          doc.id,
+          {
+            eligible: false,
+            reasons: [
+              {
+                requirement: 'ACCOUNT',
+                code: `ACCOUNT_${standing}`,
+                status: standing,
+                message: 'Account standing blocks dispatch.',
+              },
+            ],
+            checkedAt: now,
+          },
+          data
+        );
+        continue;
+      }
+    }
     const coords = resolveDriverCoords(data);
     if (!coords) continue;
     const distanceKm = haversineKm(input.latitude, input.longitude, coords.latitude, coords.longitude);
     if (distanceKm > maxRadius) continue;
-    const discs = await loadDriverDiscs(doc.id);
-    const studioSlots = await loadMandatoryDocumentSlots(doc.id);
-    if (!evaluateEliteDriverEligibility(data, discs, now, studioSlots).eligible) continue;
+    const eligibility = await checkEliteDriverOnlineEligibility(doc.id, data);
+    if (!eligibility.eligible) {
+      await forceOfflineIfIneligible(doc.id, eligibility, data);
+      continue;
+    }
     candidates.push({ data, distanceKm, uid: doc.id });
   }
 

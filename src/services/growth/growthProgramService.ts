@@ -15,11 +15,13 @@ import { db } from '../../config/firebase';
 import { isExcludedFromBusinessReporting } from '../ledgerReporting';
 import { deferNotificationForDriving, isDriverActivelyDriving, sendNotificationToUser } from '../notificationService';
 import { getWorkSessionSummary } from '../driverExperienceService';
-import { paymentConfirmationOf } from '../payments/paymentPresentation';
+import { referralPaymentEligibility } from './referralPaymentEligibility';
 import { getGrowthConfig, listGrowthCampaigns } from './growthConfigService';
+import { collectAll, countOf, scanAll, ScanCeilingExceeded } from '../firestoreScan';
 import {
   computeBoundedPercentCents,
   computeDriverLoyaltyTier,
+  computeMidMonthMomentumLevel,
   DriverLoyaltyTier,
   evaluatePassengerBestDiscount,
   GrowthCampaign,
@@ -29,6 +31,10 @@ import {
   isEligibleElitePayRewardTrip,
   isGrowthCampaignEligibleForTrip,
   isPassengerCashWelcomeActive,
+  midMonthNewlyUnlockedLevels,
+  midMonthRewardCentsForLevel,
+  midMonthWindowKey,
+  MidMonthMomentumLevel,
   PassengerDiscountEvaluation,
   resolveBonusBaseCents,
   resolveGrowthPaymentChannel,
@@ -62,6 +68,12 @@ export interface GrowthDriverWallet {
   eligibleCardCompletedTrips?: number;
   /** Elite Pay / TOKENS trips counted toward Elite Pay Champion unlock. */
   elitePayCompletedTrips?: number;
+  /** Africa/Johannesburg YYYY-MM window for Mid-Month Momentum. */
+  midMonthWindowKey?: string | null;
+  /** Eligible CARD/ELITE_PAY trips counted in the current mid-month window. */
+  midMonthEligibleTrips?: number;
+  midMonthHighestLevel?: MidMonthMomentumLevel;
+  midMonthTotalRewardsCents?: number;
   newDriverRewardUnlocked: boolean;
   newDriverUnlockedAt: number | null;
   newDriverRewardExpiresAt: number | null;
@@ -130,6 +142,7 @@ export interface GrowthTransaction {
     | 'DRIVER_REFERRAL_2_PERCENT'
     | 'DRIVER_REFERRAL_FLAT'
     | 'CAMPAIGN_BONUS'
+    | 'MID_MONTH_MOMENTUM'
     | 'FUEL_ASSISTANCE_CREDIT'
     | 'MONTH_END_CASHBACK'
     | 'EMERGENCY_ASSISTANCE_GRANT'
@@ -186,6 +199,10 @@ export async function getOrCreateDriverGrowthWallet(driverUid: string, config?: 
     eligibleCompletedTrips: 0,
     eligibleCardCompletedTrips: 0,
     elitePayCompletedTrips: 0,
+    midMonthWindowKey: null,
+    midMonthEligibleTrips: 0,
+    midMonthHighestLevel: 'NONE',
+    midMonthTotalRewardsCents: 0,
     newDriverRewardUnlocked: false,
     newDriverUnlockedAt: null,
     newDriverRewardExpiresAt: null,
@@ -305,7 +322,11 @@ export function normalizeReferralCode(raw: unknown): string {
   return String(raw ?? '').replace(/\s+/g, '').toUpperCase().slice(0, 40);
 }
 
-/** Growth codes (ELITEP/ELITED + 6) and legacy driver codes (EG-XXXXXXXX). */
+/** Short hash used to record attempts without storing the code text. Shared with the Admin usage review. */
+export function referralCodeHash(code: string): string {
+  return sha256Short(normalizeReferralCode(code));
+}
+
 export function isReferralCodeFormat(code: string): boolean {
   return /^[A-Z0-9][A-Z0-9-]{4,19}$/.test(code);
 }
@@ -338,19 +359,73 @@ async function passengerClaimWindow(uid: string, nowMs = Date.now()): Promise<{ 
   return { ok: true, message: '' };
 }
 
-async function referrerOfCode(code: string): Promise<{ uid: string; role: 'DRIVER' | 'PASSENGER' } | null> {
+export type ReferralCodeState = 'ACTIVE' | 'DISABLED' | 'EXPIRED' | 'NOT_STARTED';
+
+/** Codes are multi-use; an Admin (or a future programme) can switch one off with `disabled`/`status: DISABLED` or give it an `expiresAt`. */
+export function referralCodeState(data: Record<string, any> | undefined, nowMs = Date.now()): ReferralCodeState {
+  if (!data) return 'ACTIVE';
+  if (data.disabled === true || String(data.status || '').toUpperCase() === 'DISABLED') return 'DISABLED';
+  const startsAt = epochMsOf(data.startsAt);
+  if (startsAt != null && startsAt > nowMs) return 'NOT_STARTED';
+  const expiresAt = epochMsOf(data.expiresAt);
+  return expiresAt != null && expiresAt <= nowMs ? 'EXPIRED' : 'ACTIVE';
+}
+
+type CodeOwner = {
+  uid: string;
+  role: 'DRIVER' | 'PASSENGER';
+  state: ReferralCodeState;
+  /**
+   * Admin-issued reference code: records where an account came from and NOTHING else. It has no owner account, never
+   * grants a discount or reward, and is ignored by every reward processor. `allowedTypes` limits which account types may use it.
+   */
+  attributionOnly?: boolean;
+  allowedTypes?: string[];
+};
+
+async function referrerOfCode(code: string): Promise<CodeOwner | null> {
   const snap = await db.collection(REF_CODES_COL).doc(code).get();
+  if (snap.exists && snap.data()?.attributionOnly === true) {
+    const types = Array.isArray(snap.data()!.allowedTypes) ? (snap.data()!.allowedTypes as unknown[]).map((t) => String(t)) : [];
+    return { uid: '', role: 'PASSENGER', state: referralCodeState(snap.data()), attributionOnly: true, allowedTypes: types };
+  }
   if (snap.exists && snap.data()?.uid) {
-    return { uid: String(snap.data()!.uid), role: snap.data()!.role === 'DRIVER' ? 'DRIVER' : 'PASSENGER' };
+    return { uid: String(snap.data()!.uid), role: snap.data()!.role === 'DRIVER' ? 'DRIVER' : 'PASSENGER', state: referralCodeState(snap.data()) };
   }
   const legacy = await db.collection('referralCodes').doc(code).get();
-  return legacy.exists && legacy.data()?.driverUid ? { uid: String(legacy.data()!.driverUid), role: 'DRIVER' } : null;
+  return legacy.exists && legacy.data()?.driverUid
+    ? { uid: String(legacy.data()!.driverUid), role: 'DRIVER', state: referralCodeState(legacy.data()) }
+    : null;
+}
+
+const REFERRAL_ATTEMPT_AUDIT_COL = 'growthReferralAttempts';
+const MAX_FAILED_CLAIMS_PER_HOUR = 10;
+
+/** Records a failed or suspicious claim. Stores only a short hash of the code, never contact details. Best effort. */
+async function auditReferralAttempt(uid: string, code: string, outcome: string): Promise<void> {
+  await db
+    .collection(REFERRAL_ATTEMPT_AUDIT_COL)
+    .add({ uid, codeHash: sha256Short(code), outcome, at: Date.now() })
+    .catch(() => undefined);
+}
+
+/** Too many failed claims from one account in the last hour: stop guessing codes. */
+async function tooManyFailedClaims(uid: string, nowMs = Date.now()): Promise<boolean> {
+  // Every attempt of this account (was: any 60, so an account with more than 60 attempts could hide its recent ones).
+  let docs: FirebaseFirestore.QueryDocumentSnapshot[];
+  try {
+    docs = await collectAll(db.collection(REFERRAL_ATTEMPT_AUDIT_COL).where('uid', '==', uid), { label: 'referral-attempts-of-uid', ceiling: 5000 });
+  } catch (err) {
+    if (err instanceof ScanCeilingExceeded) return true; // a runaway number of attempts is abuse: block
+    return false;
+  }
+  return docs.filter((d) => Number(d.data().at) > nowMs - 3_600_000).length >= MAX_FAILED_CLAIMS_PER_HOUR;
 }
 
 /** What a new passenger receives from a referral, phrased only from the live configuration. */
 export function passengerReferralRewardSummary(cfg: GrowthProgramConfig): string | null {
   if (!cfg.passengerReferralEnabled || cfg.passengerReferralTripLimit <= 0 || cfg.passengerReferralPercent <= 0) return null;
-  const methods = cfg.passengerReferralAllowedMethods.map((m) => (m === 'PAYSHAP' ? 'PayShap' : m.toLowerCase()));
+  const methods = cfg.passengerReferralAllowedMethods.map((m) => (m === 'PAYSHAP' ? 'PayShap' : m === 'ELITE_PAY' ? 'Elite Pay' : m.toLowerCase().replace(/_/g, ' ')));
   const via = methods.length ? ` paid by ${methods.join(' or ')}` : '';
   const trips = cfg.passengerReferralTripLimit === 1 ? 'your first eligible ride' : `your first ${cfg.passengerReferralTripLimit} eligible rides`;
   return `${cfg.passengerReferralPercent}% off ${trips}${via}.`;
@@ -363,15 +438,20 @@ export function passengerReferralRewardSummary(cfg: GrowthProgramConfig): string
 export async function validateReferralCodeForSignup(raw: unknown): Promise<{
   valid: boolean;
   code: string;
+  reason?: string;
   message: string;
   rewardSummary: string | null;
 }> {
   const code = normalizeReferralCode(raw);
-  const invalid = { valid: false, code, message: "This code isn't valid. Check it, or continue without a code.", rewardSummary: null };
+  const invalid = { valid: false, code, reason: 'INVALID', message: "This code isn't valid. Check it, or continue without a code.", rewardSummary: null as string | null };
   if (!isReferralCodeFormat(code)) return invalid;
   const owner = await referrerOfCode(code);
   if (!owner) return invalid;
-  const rewardSummary = passengerReferralRewardSummary(await getGrowthConfig());
+  if (owner.state === 'EXPIRED') return { ...invalid, reason: 'EXPIRED', message: 'This code has expired. You can continue without a code.' };
+  if (owner.state === 'DISABLED') return { ...invalid, reason: 'DISABLED', message: 'This code is no longer active. You can continue without a code.' };
+  if (owner.state === 'NOT_STARTED') return { ...invalid, reason: 'NOT_STARTED', message: 'This code is not active yet. You can continue without a code.' };
+  // An Admin-issued reference code never carries a benefit, so never describe one.
+  const rewardSummary = owner.attributionOnly ? null : passengerReferralRewardSummary(await getGrowthConfig());
   return {
     valid: true,
     code,
@@ -442,27 +522,110 @@ async function notifyDriverGrowthSafely(params: {
   );
 }
 
+/**
+ * Claim of an Admin-issued reference code. Records the attribution (one per account, ever) and stops there: no wallet,
+ * no passenger discount, no referrer reward, no notification about a reward. The referral row is marked `attributionOnly`
+ * so every reward processor skips it.
+ */
+async function claimAttributionOnlyCode(args: {
+  code: string;
+  owner: CodeOwner;
+  params: { newUserUid: string; newUserRole: 'DRIVER' | 'PASSENGER' | 'TAXI_DRIVER' | 'FLEET_OWNER' };
+}): Promise<{ status: 'REGISTERED' | 'INELIGIBLE' | 'DUPLICATE'; message: string; referralId?: string }> {
+  const { code, owner, params } = args;
+  if (owner.allowedTypes && owner.allowedTypes.length > 0 && !owner.allowedTypes.includes(params.newUserRole)) {
+    await auditReferralAttempt(params.newUserUid, code, 'TYPE_NOT_ALLOWED');
+    return { status: 'INELIGIBLE', message: 'This code cannot be applied to this type of account.' };
+  }
+  const existing = await db.collection(REFERRALS_COL).where('referredUid', '==', params.newUserUid).limit(1).get();
+  if (!existing.empty) return { status: 'DUPLICATE', message: 'This account already has a referral attribution.' };
+  if (params.newUserRole === 'PASSENGER') {
+    const windowCheck = await passengerClaimWindow(params.newUserUid);
+    if (!windowCheck.ok) return { status: 'INELIGIBLE', message: windowCheck.message };
+  }
+  const now = Date.now();
+  const referralId = sha256Short(`admin-code:${code}:${params.newUserUid}`);
+  const attributionRef = db.collection(REFERRAL_ATTRIBUTIONS_COL).doc(params.newUserUid);
+  const created = await db.runTransaction(async (tx) => {
+    if ((await tx.get(attributionRef)).exists) return false;
+    tx.create(attributionRef, {
+      referredUid: params.newUserUid,
+      referralId,
+      referrerUid: null,
+      referralCode: code,
+      attributionOnly: true,
+      source: 'REGISTRATION',
+      createdAt: now,
+    });
+    tx.set(db.collection(REFERRALS_COL).doc(referralId), {
+      referralId,
+      referrerUid: null,
+      referrerRole: 'ADMIN_ISSUED',
+      referredUid: params.newUserUid,
+      referredRole: params.newUserRole,
+      referralCode: code,
+      attributionOnly: true,
+      status: 'ATTRIBUTION_ONLY',
+      referredCompletedTrips: 0,
+      targetTrips: 0,
+      rewardUnlocked: false,
+      rewardPaid: false,
+      fraudFlagged: false,
+      fraudReason: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    return true;
+  });
+  if (!created) return { status: 'DUPLICATE', message: 'This account already has a referral attribution.' };
+  return { status: 'REGISTERED', referralId, message: 'Reference code recorded. It does not change your documents, fees or approval.' };
+}
+
 export async function claimGrowthReferralCode(params: {
   newUserUid: string;
-  newUserRole: 'DRIVER' | 'PASSENGER';
+  /** TAXI_DRIVER / FLEET_OWNER are recorded for attribution only: no reward programme exists for them. */
+  newUserRole: 'DRIVER' | 'PASSENGER' | 'TAXI_DRIVER' | 'FLEET_OWNER';
   referralCode: string;
   deviceFingerprint?: string;
   phone?: string;
   email?: string;
 }): Promise<{
-  status: 'REGISTERED' | 'INVALID' | 'REJECTED_SELF' | 'DUPLICATE' | 'BLOCKED_FRAUD' | 'INELIGIBLE';
+  status: 'REGISTERED' | 'INVALID' | 'EXPIRED' | 'DISABLED' | 'NOT_STARTED' | 'REJECTED_SELF' | 'DUPLICATE' | 'BLOCKED_FRAUD' | 'INELIGIBLE' | 'TOO_MANY_ATTEMPTS';
   message: string;
   referralId?: string;
 }> {
   const code = normalizeReferralCode(params.referralCode);
-  if (!isReferralCodeFormat(code)) return { status: 'INVALID', message: 'Referral code not found.' };
+  if (await tooManyFailedClaims(params.newUserUid)) {
+    return { status: 'TOO_MANY_ATTEMPTS', message: 'Too many unsuccessful code attempts. Please try again later or continue without a code.' };
+  }
+  if (!isReferralCodeFormat(code)) {
+    await auditReferralAttempt(params.newUserUid, code, 'INVALID_FORMAT');
+    return { status: 'INVALID', message: 'Referral code not found.' };
+  }
   const owner = await referrerOfCode(code);
   if (!owner) {
+    await auditReferralAttempt(params.newUserUid, code, 'INVALID');
     return { status: 'INVALID', message: 'Referral code not found.' };
+  }
+  if (owner.state === 'EXPIRED') {
+    await auditReferralAttempt(params.newUserUid, code, 'EXPIRED');
+    return { status: 'EXPIRED', message: 'This referral code has expired.' };
+  }
+  if (owner.state === 'DISABLED') {
+    await auditReferralAttempt(params.newUserUid, code, 'DISABLED');
+    return { status: 'DISABLED', message: 'This referral code is no longer active.' };
+  }
+  if (owner.state === 'NOT_STARTED') {
+    await auditReferralAttempt(params.newUserUid, code, 'NOT_STARTED');
+    return { status: 'NOT_STARTED', message: 'This referral code is not active yet.' };
+  }
+  if (owner.attributionOnly) {
+    return claimAttributionOnlyCode({ code, owner, params });
   }
   const referrerUid = owner.uid;
   const referrerRole = owner.role;
   if (referrerUid === params.newUserUid) {
+    await auditReferralAttempt(params.newUserUid, code, 'SELF_REFERRAL');
     return { status: 'REJECTED_SELF', message: 'Self-referrals are not permitted.' };
   }
 
@@ -482,6 +645,14 @@ export async function claimGrowthReferralCode(params: {
   ]);
   const rUser = refUserSnap.data() ?? {};
   const nUser = newUserSnap.data() ?? {};
+
+  // The client states which kind of account is claiming. The stored account type wins: a driver claiming as a passenger
+  // (or the reverse) would be attributed to the wrong reward programme.
+  const storedRole = String(nUser.role || '').toUpperCase();
+  if ((storedRole === 'DRIVER' || storedRole === 'PASSENGER') && (params.newUserRole === 'DRIVER' || params.newUserRole === 'PASSENGER') && storedRole !== params.newUserRole) {
+    await auditReferralAttempt(params.newUserUid, code, 'ROLE_MISMATCH');
+    return { status: 'INELIGIBLE', message: 'This code cannot be applied to this type of account.' };
+  }
 
   const rPhone = String(rUser.phoneE164 || rUser.phone || '').trim();
   const nPhone = String(params.phone || nUser.phoneE164 || nUser.phone || '').trim();
@@ -595,7 +766,9 @@ export async function claimGrowthReferralCode(params: {
     message:
       params.newUserRole === 'DRIVER'
         ? 'Driver referral registered. Verification and 50 eligible trips required to unlock the 2% card reward.'
-        : 'Passenger referral reward activated.',
+        : params.newUserRole === 'PASSENGER'
+          ? 'Passenger referral reward activated.'
+          : 'Reference code recorded. It does not change your documents, fees or approval.',
   };
 }
 
@@ -1190,8 +1363,12 @@ export async function processPassengerReferralMilestone(params: {
 
   const referralRef = referralSnap.docs[0].ref;
   const referral = referralSnap.docs[0].data();
+  if (referral.attributionOnly === true) return { credited: false, reason: 'attribution_only' };
   if (referral.fraudFlagged === true || referral.status === 'BLOCKED_FRAUD') {
     return { credited: false, reason: 'fraud_blocked' };
+  }
+  if (String(referral.referrerUid || '') === params.passengerUid) {
+    return { credited: false, reason: 'self_referral' };
   }
 
   // Count this completed trip on the referral row even when the referrer reward is off.
@@ -1216,35 +1393,38 @@ export async function processPassengerReferralMilestone(params: {
     return { credited: false, reason: 'already_paid' };
   }
 
-  const fareCents = Math.max(0, Math.floor(params.finalFareCents));
+  const tripSnap = await db.collection('trips').doc(params.tripId).get();
+  const tripDoc = tripSnap.exists ? ({ tripId: params.tripId, ...(tripSnap.data() || {}) } as Record<string, any>) : null;
+  if (tripDoc?.passengerUid && String(tripDoc.passengerUid) !== params.passengerUid) {
+    await referralRef.set(
+      { referrerRewardPending: true, referrerRewardSkipReason: 'TRIP_MISMATCH', updatedAt: nowMs },
+      { merge: true }
+    );
+    return { credited: false, reason: 'trip_mismatch' };
+  }
+  const eligibility = referralPaymentEligibility(tripDoc, params.tripId);
+  if (!eligibility.ok) {
+    await referralRef.set(
+      {
+        referrerRewardPending: true,
+        referrerRewardSkipReason: eligibility.skipReason,
+        referrerRewardEligibilityNote:
+          eligibility.skipReason === 'AWAITING_CASH_COLLECTION'
+            ? 'Awaiting verified cash collection. A completed trip is not proof of payment.'
+            : 'Referral credit is not yet eligible.',
+        updatedAt: nowMs,
+      },
+      { merge: true }
+    );
+    return { credited: false, reason: eligibility.reason };
+  }
+  const fareCents = Math.max(0, Math.floor(Number(tripDoc?.finalFareCents ?? 0)));
   if (fareCents < cfg.passengerReferrerMinFareCents) {
     await referralRef.set(
       { referrerRewardPending: true, referrerRewardSkipReason: 'MIN_FARE', updatedAt: nowMs },
       { merge: true }
     );
     return { credited: false, reason: 'min_fare' };
-  }
-
-  const tripDoc =
-    params.trip ??
-    (await db.collection('trips').doc(params.tripId).get()).data() ??
-    {
-      status: 'COMPLETED',
-      paymentMethod: params.paymentMethod,
-      paymentProvider: params.paymentProvider,
-      paymentStatus: params.paymentMethod === 'CASH' ? 'CASH_COLLECTED' : 'PAID',
-    };
-  const confirmation = paymentConfirmationOf(tripDoc as Record<string, any>);
-  const paymentOk =
-    confirmation.state === 'CASH_COLLECTED' ||
-    confirmation.state === 'CONFIRMED' ||
-    (params.paymentMethod === 'CASH' && confirmation.state !== 'FAILED');
-  if (!paymentOk) {
-    await referralRef.set(
-      { referrerRewardPending: true, referrerRewardSkipReason: 'PAYMENT_UNCONFIRMED', updatedAt: nowMs },
-      { merge: true }
-    );
-    return { credited: false, reason: 'payment_unconfirmed' };
   }
 
   const rewardCents = Math.max(0, Math.floor(cfg.passengerReferrerRewardCents));
@@ -1317,7 +1497,11 @@ export async function processPassengerReferralMilestone(params: {
         referralId: referral.referralId,
         qualifyingFareCents: fareCents,
         rewardCents,
-        // Trip details of the friend are intentionally omitted.
+        tripId: params.tripId,
+        cashCollectedAt: tripDoc?.cashCollectedAt ?? null,
+        cashCollectedByUid: tripDoc?.cashCollectedByUid ?? null,
+        paymentStatus: tripDoc?.paymentStatus ?? null,
+        // Trip route and passenger identity of the friend are intentionally omitted.
       },
       auditNote: 'Ride credit for inviting a friend who completed their first qualifying ride.',
       nowMs,
@@ -1420,7 +1604,8 @@ export async function processDriverTripGrowthOnComplete(params: {
 
   // Also check if this driver was referred by someone
   const referredSnap = await db.collection(REFERRALS_COL).where('referredUid', '==', params.driverUid).limit(1).get();
-  const referralDoc = referredSnap.empty ? null : referredSnap.docs[0];
+  // An Admin-issued reference code is attribution only: it never feeds a referrer reward.
+  const referralDoc = referredSnap.empty || referredSnap.docs[0].data().attributionOnly === true ? null : referredSnap.docs[0];
   const paymentChannel = resolveGrowthPaymentChannel(params.paymentMethod, params.paymentProvider);
   const cardEligible = isEligibleCardRewardTrip(params.paymentMethod, params.paymentProvider);
   const elitePayEligible = isEligibleElitePayRewardTrip(params.paymentMethod, params.paymentProvider);
@@ -1439,13 +1624,22 @@ export async function processDriverTripGrowthOnComplete(params: {
     const newDrvTxRef = db.collection(TX_COL).doc(sha256Short(`card-champ:${params.tripId}`));
     const eliteTxRef = db.collection(TX_COL).doc(sha256Short(`elite-pay-champ:${params.tripId}`));
     const refDrvTxRef = db.collection(TX_COL).doc(sha256Short(`drv-ref-2pct:${params.tripId}`));
-    const [existingClaim, wSnap, newDrvTxSnap, eliteTxSnap, refDrvTxSnap] = await Promise.all([
-      tx.get(claimRef),
-      tx.get(walletRef),
-      tx.get(newDrvTxRef),
-      tx.get(eliteTxRef),
-      tx.get(refDrvTxRef),
-    ]);
+    // Mid-month may unlock up to 3 tiers on one trip; pre-read potential refs for Firestore txn rules.
+    const windowKeyPreview = midMonthWindowKey(nowMs);
+    const midBronzeRef = db.collection(TX_COL).doc(sha256Short(`mid-month:${params.driverUid}:${windowKeyPreview}:BRONZE`));
+    const midSilverRef = db.collection(TX_COL).doc(sha256Short(`mid-month:${params.driverUid}:${windowKeyPreview}:SILVER`));
+    const midGoldRef = db.collection(TX_COL).doc(sha256Short(`mid-month:${params.driverUid}:${windowKeyPreview}:GOLD`));
+    const [existingClaim, wSnap, newDrvTxSnap, eliteTxSnap, refDrvTxSnap, midBronzeSnap, midSilverSnap, midGoldSnap] =
+      await Promise.all([
+        tx.get(claimRef),
+        tx.get(walletRef),
+        tx.get(newDrvTxRef),
+        tx.get(eliteTxRef),
+        tx.get(refDrvTxRef),
+        tx.get(midBronzeRef),
+        tx.get(midSilverRef),
+        tx.get(midGoldRef),
+      ]);
     if (existingClaim.exists) {
       const prev = existingClaim.data()!;
       return {
@@ -1646,9 +1840,57 @@ export async function processDriverTripGrowthOnComplete(params: {
       }
     }
 
+    // Mid-Month Momentum — CARD/ELITE_PAY only; cash & PayShap excluded; idempotent per tier/window.
+    const windowKey = midMonthWindowKey(nowMs);
+    const prevWindowKey = w.midMonthWindowKey || null;
+    const sameWindow = prevWindowKey === windowKey;
+    const prevMidTrips = sameWindow ? w.midMonthEligibleTrips || 0 : 0;
+    const prevMidLevel: MidMonthMomentumLevel =
+      sameWindow && w.midMonthHighestLevel ? w.midMonthHighestLevel : 'NONE';
+    const midEligibleTrip = cardEligible || elitePayEligible;
+    const nextMidTrips =
+      cfg.midMonthMomentumEnabled && isVerified && midEligibleTrip ? prevMidTrips + 1 : prevMidTrips;
+    const midEval = computeMidMonthMomentumLevel(nextMidTrips, cfg.midMonthMomentum);
+    const unlockedLevels =
+      cfg.midMonthMomentumEnabled && isVerified
+        ? midMonthNewlyUnlockedLevels(prevMidLevel, midEval.level)
+        : [];
+    const midSnapByLevel = {
+      BRONZE: midBronzeSnap,
+      SILVER: midSilverSnap,
+      GOLD: midGoldSnap,
+    } as const;
+    let midMonthRewardCents = 0;
+    for (const level of unlockedLevels) {
+      const cents = midMonthRewardCentsForLevel(level, cfg.midMonthMomentum);
+      if (cents <= 0) continue;
+      const idempotencyKey = `mid-month:${params.driverUid}:${windowKey}:${level}`;
+      writeGrowthTxInTx(tx, midSnapByLevel[level].exists, {
+        idempotencyKey,
+        uid: params.driverUid,
+        role: 'DRIVER',
+        type: 'MID_MONTH_MOMENTUM',
+        amountCents: cents,
+        fundingSource: 'ELITE_GO_MID_MONTH_MOMENTUM_BUDGET',
+        paymentStatus: 'CREDITED_WALLET',
+        tripId: params.tripId,
+        calculation: {
+          windowKey,
+          level,
+          tripsInWindow: nextMidTrips,
+          paymentChannel,
+        },
+        auditNote: `Mid-Month Momentum ${level} reward after ${nextMidTrips} eligible trips in ${windowKey}.`,
+        nowMs,
+      });
+      midMonthRewardCents += cents;
+    }
+    const nextMidLevel: MidMonthMomentumLevel = midEval.level;
+
     const tierInfo = computeDriverLoyaltyTier(nextTrips, cfg.driverLoyaltyTiers);
     const loyaltyUpgradedTo = tierInfo.tier !== w.loyaltyTier ? tierInfo.tier : null;
-    const creditedNow = newDriverRewardCents + elitePayChampionRewardCents + referralRewardCents;
+    const creditedNow =
+      newDriverRewardCents + elitePayChampionRewardCents + referralRewardCents + midMonthRewardCents;
 
     tx.set(
       walletRef,
@@ -1656,6 +1898,10 @@ export async function processDriverTripGrowthOnComplete(params: {
         eligibleCompletedTrips: nextTrips,
         eligibleCardCompletedTrips: nextCardTrips,
         elitePayCompletedTrips: nextEliteTrips,
+        midMonthWindowKey: windowKey,
+        midMonthEligibleTrips: nextMidTrips,
+        midMonthHighestLevel: nextMidLevel,
+        midMonthTotalRewardsCents: (sameWindow ? w.midMonthTotalRewardsCents || 0 : 0) + midMonthRewardCents,
         newDriverRewardUnlocked,
         newDriverUnlockedAt,
         newDriverRewardExpiresAt,
@@ -1667,6 +1913,7 @@ export async function processDriverTripGrowthOnComplete(params: {
         totalElitePayChampionRewardsCents:
           (w.totalElitePayChampionRewardsCents || 0) + elitePayChampionRewardCents,
         totalReferralRewardsCents: (w.totalReferralRewardsCents || 0) + referralRewardCents,
+        totalCampaignRewardsCents: (w.totalCampaignRewardsCents || 0) + midMonthRewardCents,
         nextRewardPayoutDate: nextMondayIso(nowMs),
         updatedAt: nowMs,
       },
@@ -1682,6 +1929,8 @@ export async function processDriverTripGrowthOnComplete(params: {
       newDriverRewardCents,
       elitePayChampionRewardCents,
       referralRewardCents,
+      midMonthRewardCents,
+      midMonthLevel: nextMidLevel,
       paymentChannel,
       createdAt: nowMs,
     });
@@ -1694,6 +1943,7 @@ export async function processDriverTripGrowthOnComplete(params: {
       elitePayChampionUnlockedNow,
       elitePayChampionRewardCents,
       referralRewardCents,
+      midMonthRewardCents,
       loyaltyUpgradedTo,
     };
   });
@@ -2110,8 +2360,8 @@ export async function reverseGrowthRewardsForRefund(params: {
   refundId: string;
   reason?: string;
 }): Promise<{ reversedCount: number; reversedTotalCents: number }> {
-  const snap = await db.collection(TX_COL).where('tripId', '==', params.tripId).limit(50).get();
-  if (snap.empty) return { reversedCount: 0, reversedTotalCents: 0 };
+  const snap = { docs: await collectAll(db.collection(TX_COL).where('tripId', '==', params.tripId), { label: 'growth-tx-of-trip', ceiling: 5000 }) };
+  if (snap.docs.length === 0) return { reversedCount: 0, reversedTotalCents: 0 };
 
   let reversedCount = 0;
   let reversedTotalCents = 0;
@@ -2235,8 +2485,28 @@ export async function getDriverGrowthDashboard(driverUid: string) {
     listGrowthCampaigns({ audience: 'DRIVER', status: 'ACTIVE', activeAtMs: Date.now() }),
   ]);
 
-  const progressSnap = await db.collection('users').doc(driverUid).collection('growthCampaignProgress').get();
-  const progressByCamp = new Map(progressSnap.docs.map((d) => [d.id, d.data()]));
+  // Bound progress to listed active campaign IDs (getAll) — missing docs are not completions.
+  const {
+    campaignIdsForGrowthProgressFetch,
+    mergeGrowthCampaignProgress,
+    progressMapFromSnapshots,
+  } = await import('./growthCampaignProgressReads');
+  const progressIds = campaignIdsForGrowthProgressFetch(campaigns);
+  let progressByCamp = new Map<string, Record<string, unknown>>();
+  if (progressIds.length > 0) {
+    const refs = progressIds.map((id) =>
+      db.collection('users').doc(driverUid).collection('growthCampaignProgress').doc(id)
+    );
+    const progressSnaps = await db.getAll(...refs);
+    progressByCamp = progressMapFromSnapshots(
+      progressSnaps.map((s) => ({
+        id: s.id,
+        exists: s.exists,
+        data: () => (s.data() || {}) as Record<string, unknown>,
+      }))
+    );
+  }
+  const campaignsWithProgress = mergeGrowthCampaignProgress(campaigns, progressByCamp);
 
   const cardProgress = cfg.newDriverCountCardTripsOnly
     ? wallet.eligibleCardCompletedTrips || 0
@@ -2313,9 +2583,16 @@ export async function getDriverGrowthDashboard(driverUid: string) {
       nextRewardPayoutDate: wallet.nextRewardPayoutDate,
       currency: 'ZAR',
     },
-    activeCampaigns: campaigns.map((c) => ({
+    activeCampaigns: campaignsWithProgress.map((c) => ({
       ...c,
-      driverProgress: progressByCamp.get(c.campaignId) ?? { completedTrips: 0, earnedCents: 0 },
+      // driverProgress.source is STORED | DEFAULT_ZERO — missing docs are not completions.
+      driverProgress: {
+        completedTrips: c.driverProgress.completedTrips,
+        earnedCents: c.driverProgress.earnedCents,
+        bonusCyclesAwarded: c.driverProgress.bonusCyclesAwarded,
+        status: c.driverProgress.status,
+        source: c.driverProgress.source,
+      },
     })),
     recentTransactions: txSnap.docs
       .map((d) => d.data() as GrowthTransaction)
@@ -2362,6 +2639,12 @@ export async function getPassengerGrowthDashboard(passengerUid: string) {
               ? 'BLOCKED'
               : 'NONE',
       rewardCents: status === 'REWARD_CREDITED' ? Number(row.referrerRewardCents) || cfg.passengerReferrerRewardCents : null,
+      eligibilityNote:
+        row.referrerRewardSkipReason === 'AWAITING_CASH_COLLECTION'
+          ? 'Awaiting verified cash collection. A completed trip is not proof of payment.'
+          : row.referrerRewardPending === true
+            ? 'Referral credit is not yet eligible.'
+            : null,
     };
   });
 
@@ -2420,8 +2703,8 @@ export async function getPassengerGrowthDashboard(passengerUid: string) {
         rewardsPaidCount: profile.referrerRewardsPaidCount || 0,
         availableVoucherCents: profile.availableVoucherCents,
         explanation: cfg.passengerReferrerRewardEnabled
-          ? `Earn R${(cfg.passengerReferrerRewardCents / 100).toFixed(2)} ride credit when a friend completes their first qualifying ride of at least R${(cfg.passengerReferrerMinFareCents / 100).toFixed(2)}.`
-          : 'Referrer rewards are not active right now.',
+        ? `Earn R${(cfg.passengerReferrerRewardCents / 100).toFixed(2)} ride credit when a friend completes their first qualifying ride of at least R${(cfg.passengerReferrerMinFareCents / 100).toFixed(2)}. Cash rides also require verified cash collection. Completion alone is not payment.`
+        : 'Referrer rewards are not active right now.',
       },
     },
     loyaltyClub: {
@@ -2537,35 +2820,42 @@ export async function adminFlagGrowthFraud(
 }
 
 export async function getGrowthLiabilitiesReport() {
-  const [walletsSnap, txSnap, campaigns, referralsSnap] = await Promise.all([
-    db.collection(WALLETS_COL).limit(1000).get(),
-    db.collection(TX_COL).limit(1000).get(),
+  // Liabilities must cover EVERY wallet and EVERY transaction: stream them page by page instead of sampling.
+  const [campaigns, flaggedFraudReferralsCount] = await Promise.all([
     listGrowthCampaigns(),
-    db.collection(REFERRALS_COL).where('fraudFlagged', '==', true).limit(200).get(),
+    countOf(db.collection(REFERRALS_COL).where('fraudFlagged', '==', true)),
   ]);
 
   let driverRewardWalletTotalCents = 0;
   let driverFuelWalletTotalCents = 0;
-  for (const w of walletsSnap.docs) {
-    const d = w.data() as GrowthDriverWallet;
-    driverRewardWalletTotalCents += d.rewardWalletBalanceCents || 0;
-    driverFuelWalletTotalCents += d.fuelWalletBalanceCents || 0;
-  }
+  await scanAll(
+    db.collection(WALLETS_COL),
+    (w) => {
+      const d = w.data() as GrowthDriverWallet;
+      driverRewardWalletTotalCents += d.rewardWalletBalanceCents || 0;
+      driverFuelWalletTotalCents += d.fuelWalletBalanceCents || 0;
+    },
+    { label: 'growth:liabilities:wallets' }
+  );
 
   const byType: Record<string, { count: number; totalCents: number }> = {};
-  for (const doc of txSnap.docs) {
-    const t = doc.data() as GrowthTransaction;
-    if (!byType[t.type]) byType[t.type] = { count: 0, totalCents: 0 };
-    byType[t.type].count += 1;
-    byType[t.type].totalCents += t.amountCents || 0;
-  }
+  await scanAll(
+    db.collection(TX_COL),
+    (doc) => {
+      const t = doc.data() as GrowthTransaction;
+      if (!byType[t.type]) byType[t.type] = { count: 0, totalCents: 0 };
+      byType[t.type].count += 1;
+      byType[t.type].totalCents += t.amountCents || 0;
+    },
+    { label: 'growth:liabilities:transactions' }
+  );
 
   return {
     generatedAt: Date.now(),
     currency: 'ZAR',
     driverRewardWalletLiabilitiesCents: driverRewardWalletTotalCents,
     driverFuelWalletLiabilitiesCents: driverFuelWalletTotalCents,
-    flaggedFraudReferralsCount: referralsSnap.size,
+    flaggedFraudReferralsCount,
     campaignSummary: campaigns.map((c) => ({
       campaignId: c.campaignId,
       title: c.title,
@@ -2580,9 +2870,28 @@ export async function getGrowthLiabilitiesReport() {
   };
 }
 
-export async function exportGrowthTransactionsCsv(limitN = 500): Promise<string> {
-  const snap = await db.collection(TX_COL).limit(Math.max(1, Math.min(2000, limitN))).get();
-  const rows = snap.docs.map((d) => d.data() as GrowthTransaction).sort((a, b) => b.createdAt - a.createdAt);
+export async function exportGrowthTransactionsCsv(limitN?: number): Promise<string> {
+  return (await exportGrowthTransactionsCsvWithMeta(limitN)).csv;
+}
+
+/**
+ * Growth transactions, newest first. With no `limitN` the export is COMPLETE (cursor-paginated, 50 000-row ceiling that
+ * fails loudly). With an explicit `limitN` the newest N rows are returned and `truncated` says whether older rows exist,
+ * so a partial finance export can never be mistaken for a complete one.
+ */
+export async function exportGrowthTransactionsCsvWithMeta(limitN?: number): Promise<{ csv: string; rowCount: number; truncated: boolean }> {
+  const base = db.collection(TX_COL).orderBy('createdAt', 'desc');
+  let docs: FirebaseFirestore.QueryDocumentSnapshot[];
+  let truncated = false;
+  if (typeof limitN === 'number' && Number.isFinite(limitN) && limitN > 0) {
+    const cap = Math.min(Math.trunc(limitN), 50_000);
+    const probe = await base.limit(cap + 1).get();
+    truncated = probe.size > cap;
+    docs = probe.docs.slice(0, cap);
+  } else {
+    docs = await collectAll(base, { label: 'growth-transactions-export', ceiling: 50_000 });
+  }
+  const rows = docs.map((d) => d.data() as GrowthTransaction);
   const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
   const header = [
     'transactionId',
@@ -2614,5 +2923,5 @@ export async function exportGrowthTransactionsCsv(limitN = 500): Promise<string>
       esc(new Date(r.createdAt).toISOString()),
     ].join(',')
   );
-  return [header, ...lines].join('\n');
+  return { csv: [header, ...lines].join('\n'), rowCount: rows.length, truncated };
 }

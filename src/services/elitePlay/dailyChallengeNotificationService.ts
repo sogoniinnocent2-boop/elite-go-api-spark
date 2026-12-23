@@ -11,6 +11,7 @@
 
 import { db } from '../../config/firebase';
 import { FieldValue } from 'firebase-admin/firestore';
+import { scanAll } from '../firestoreScan';
 import { getNotificationPreferences, localClockInTimeZone, DEFAULT_TIMEZONE } from '../notificationPreferences';
 import { deferNotificationForDriving, sendNotificationToUser } from '../notificationService';
 import { checkPlayEligibility } from './elitePlayService';
@@ -267,19 +268,19 @@ export async function runDailyChallengeNotificationsTick(
 
 export async function getDailyChallengeNotificationAdminReport(date?: string) {
   const targetDate = date || localClockInTimeZone(Date.now(), DEFAULT_TIMEZONE).date;
-  const snap = await db
-    .collection('elitePlayDailyNotifDeliveries')
-    .where('date', '==', targetDate)
-    .limit(500)
-    .get();
+  // Every delivery record of the day (the old report stopped at 500 and under-reported busy days).
   const counts: Record<string, number> = {};
-  for (const d of snap.docs) {
-    const st = String(d.data()?.status ?? 'UNKNOWN');
-    counts[st] = (counts[st] ?? 0) + 1;
-  }
+  const totalRecords = await scanAll(
+    db.collection('elitePlayDailyNotifDeliveries').where('date', '==', targetDate),
+    (d) => {
+      const st = String(d.data()?.status ?? 'UNKNOWN');
+      counts[st] = (counts[st] ?? 0) + 1;
+    },
+    { label: 'daily-challenge-notif-report', ceiling: 500_000 }
+  );
   return {
     date: targetDate,
-    totalRecords: snap.size,
+    totalRecords,
     byStatus: counts,
     policy: await getDailyChallengeNotificationPolicy(),
   };

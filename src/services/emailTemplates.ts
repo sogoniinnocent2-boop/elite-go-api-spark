@@ -10,6 +10,8 @@
  */
 
 import { BRAND, companySignatureLines, supportEmail } from './brandAssets';
+import { appDocumentsUrl } from '../documents/brandConfig';
+import { escapeHtml, renderBrandedEmailHtml, type EmailCategory, type EmailLayoutInput } from '../documents/emailLayout';
 import type { DocumentKind, ReminderLevel } from './documentExpiryPolicy';
 
 export const TEMPLATE_VARIABLES = [
@@ -97,54 +99,11 @@ export function renderTemplateText(source: string, values: Partial<Record<Templa
   return out;
 }
 
-export function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
+export { escapeHtml };
 
-const GREEN = '#16C995';
-const INK = '#0D1712';
-
-/** Email-client-safe HTML: single column, inline styles, no scripts, no external CSS or images. */
-export function htmlFromPlainText(text: string, heading: string): string {
-  const lines = text.split('\n');
-  const body: string[] = [];
-  let list: 'ul' | 'ol' | null = null;
-  const closeList = () => {
-    if (list) body.push(`</${list}>`);
-    list = null;
-  };
-  for (const raw of lines) {
-    const bullet = /^- (.*)$/.exec(raw);
-    const numbered = /^\d+\. (.*)$/.exec(raw);
-    if (bullet || numbered) {
-      const kind = bullet ? 'ul' : 'ol';
-      if (list !== kind) {
-        closeList();
-        body.push(`<${kind} style="margin:4px 0 12px 20px;padding:0">`);
-        list = kind;
-      }
-      body.push(`<li style="margin:2px 0">${escapeHtml((bullet ?? numbered)![1])}</li>`);
-      continue;
-    }
-    closeList();
-    if (raw.trim()) body.push(`<p style="margin:0 0 10px">${escapeHtml(raw)}</p>`);
-  }
-  closeList();
-  return [
-    '<!doctype html><html><body style="margin:0;background:#F4F7F5;font-family:Arial,Helvetica,sans-serif;color:#0D1712">',
-    '<table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr><td align="center" style="padding:24px 12px">',
-    '<table role="presentation" width="600" cellspacing="0" cellpadding="0" style="max-width:600px;background:#FFFFFF;border-radius:12px;overflow:hidden">',
-    `<tr><td style="background:${INK};padding:22px 28px;color:${GREEN};font-size:22px;font-weight:bold">ELITE GO`,
-    `<div style="color:#A7B8AE;font-size:12px;font-weight:normal;margin-top:4px">${escapeHtml(BRAND.company)} · ${escapeHtml(heading)}</div></td></tr>`,
-    `<tr><td style="padding:24px 28px;font-size:14px;line-height:1.55">${body.join('')}</td></tr>`,
-    `<tr><td style="background:${INK};padding:14px 28px;color:#A7B8AE;font-size:11px">${escapeHtml(BRAND.shortMark)} · ${escapeHtml(supportEmail())}</td></tr>`,
-    '</table></td></tr></table></body></html>',
-  ].join('');
+/** Email-client-safe branded HTML (shared layout in documents/emailLayout). category defaults to TRANSACTIONAL. */
+export function htmlFromPlainText(text: string, heading: string, category: EmailCategory = 'TRANSACTIONAL', extra: Partial<Omit<EmailLayoutInput, 'heading' | 'bodyText' | 'category'>> = {}): string {
+  return renderBrandedEmailHtml({ heading, bodyText: text, category, ...extra });
 }
 
 export function signedBody(body: string): string {
@@ -165,13 +124,20 @@ export function renderEmail(
   values: Partial<Record<TemplateVariable, unknown>>
 ): RenderedEmail {
   const subject = renderTemplateText(template.subject, values);
-  const text = signedBody(renderTemplateText(template.body, values));
+  let rendered = renderTemplateText(template.body, values);
+  // "Tap below" copy needs a real button. Without an owner-configured https link, point to the app instead of a missing button.
+  const link = appDocumentsUrl();
+  const wantsButton = /\btap below\b/i.test(rendered);
+  if (wantsButton && !link) rendered = rendered.replace(/Tap below to review/i, 'Open the Elite Go app to review');
+  const text = signedBody(rendered);
+  const plain = wantsButton && link ? signedBody(`${rendered}\n\nReview my documents: ${link}`) : text;
+  const action = wantsButton && link ? { label: 'Review my documents', url: link } : undefined;
   return {
     templateId: template.id,
     templateVersion: template.version,
     subject,
-    textBody: text,
-    htmlBody: htmlFromPlainText(text, template.name),
+    textBody: plain,
+    htmlBody: htmlFromPlainText(text, template.name, template.id.startsWith('DRIVER_DOCUMENT') ? 'COMPLIANCE' : template.category === 'MARKETING' ? 'MARKETING' : 'TRANSACTIONAL', action ? { action } : {}),
   };
 }
 

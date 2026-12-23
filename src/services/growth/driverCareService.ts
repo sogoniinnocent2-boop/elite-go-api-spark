@@ -13,7 +13,10 @@
 
 import crypto from 'crypto';
 import { FieldValue } from 'firebase-admin/firestore';
+import type { Query } from 'firebase-admin/firestore';
 import { db } from '../../config/firebase';
+import { collectAll } from '../firestoreScan';
+import { parsePageRequest, readPage, toPaged, type PageRequest, type Paged } from '../adminPagination';
 import { getDriverBalance, getDriverTransactions } from '../ledgerService';
 import { getWorkSessionSummary, listDriverExpenses } from '../driverExperienceService';
 import { deferNotificationForDriving, isDriverActivelyDriving, sendNotificationToUser } from '../notificationService';
@@ -118,18 +121,39 @@ export async function getDriverCareDashboard(driverUid: string, nowMs = Date.now
   const weekNetEstimatedCents = weekGrossCents - weekCommissionCents - weekExpenseCents;
 
   const monthlyGoalData = goalSnap.exists ? goalSnap.data()! : { targetNetCents: 0, label: '' };
-  const progressSnap = await db.collection('users').doc(driverUid).collection('growthCampaignProgress').get();
-  const progressByCamp = new Map(progressSnap.docs.map((d) => [d.id, d.data()]));
 
-  const careCampaigns = campaigns.map((c) => ({
-    ...c,
-    driverProgress: progressByCamp.get(c.campaignId) ?? { completedTrips: 0, earnedCents: 0 },
-  }));
+  // Bound progress reads to active Care campaign IDs only (getAll) — never full subcollection scan.
+  const {
+    campaignIdsForGrowthProgressFetch,
+    mergeGrowthCampaignProgress,
+    progressMapFromSnapshots,
+  } = await import('./growthCampaignProgressReads');
+  const progressIds = campaignIdsForGrowthProgressFetch(campaigns);
+  let progressByCamp = new Map<string, Record<string, unknown>>();
+  if (progressIds.length > 0) {
+    const refs = progressIds.map((id) =>
+      db.collection('users').doc(driverUid).collection('growthCampaignProgress').doc(id)
+    );
+    const progressSnaps = await db.getAll(...refs);
+    progressByCamp = progressMapFromSnapshots(
+      progressSnaps.map((s) => ({
+        id: s.id,
+        exists: s.exists,
+        data: () => (s.data() || {}) as Record<string, unknown>,
+      }))
+    );
+  }
+  const careCampaigns = mergeGrowthCampaignProgress(campaigns, progressByCamp);
 
   const week3Or4Campaigns = careCampaigns.filter((c) =>
-    ['MONTH_END_WEEK_3', 'MONTH_END_WEEK_4', 'MONTH_END_TRIP_BONUS', 'FUEL_ASSISTANCE', 'MONTH_END_CASHBACK', 'MONTH_END_PRIORITY'].includes(
-      c.kind
-    )
+    [
+      'MONTH_END_WEEK_3',
+      'MONTH_END_WEEK_4',
+      'MONTH_END_TRIP_BONUS',
+      'FUEL_ASSISTANCE',
+      'MONTH_END_CASHBACK',
+      'MONTH_END_PRIORITY',
+    ].includes(String(c.kind || ''))
   );
 
   const assistanceApplications = assistanceSnap.docs
@@ -295,11 +319,15 @@ export async function submitEmergencyAssistanceApplication(
   return doc;
 }
 
-export async function adminListAssistanceApplications(status?: string) {
-  const snap = await db.collection(ASSISTANCE_COL).limit(100).get();
-  let rows = snap.docs.map((d) => d.data() as EmergencyAssistanceApplication);
-  if (status) rows = rows.filter((r) => r.status === status);
-  return rows.sort((a, b) => b.createdAt - a.createdAt);
+export async function adminListAssistanceApplications(
+  status?: string,
+  page?: PageRequest
+): Promise<Paged<EmergencyAssistanceApplication>> {
+  let base: Query = db.collection(ASSISTANCE_COL);
+  if (status) base = base.where('status', '==', status);
+  const p = await readPage(base, page ?? parsePageRequest({}, { limit: 100 }));
+  const rows = p.docs.map((d) => d.data() as EmergencyAssistanceApplication).sort((a, b) => b.createdAt - a.createdAt);
+  return toPaged(p, rows);
 }
 
 export async function adminReviewAssistanceApplication(params: {
@@ -443,7 +471,7 @@ export async function broadcastMonthEndDriverCareNotice(
 ) {
   const docs: FirebaseFirestore.DocumentSnapshot[] = driverUids?.length
     ? await Promise.all(driverUids.slice(0, 100).map((id) => db.collection('users').doc(id).get()))
-    : (await db.collection('users').where('role', '==', 'DRIVER').limit(200).get()).docs;
+    : await collectAll(db.collection('users').where('role', '==', 'DRIVER'), { label: 'driver-care-broadcast', ceiling: 50_000 }); // EVERY driver (was: the first 200)
 
   let notified = 0;
   let deferred = 0;

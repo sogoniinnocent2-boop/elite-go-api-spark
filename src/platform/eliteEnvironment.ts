@@ -129,9 +129,18 @@ export function validateEliteEnvironment(envVars: NodeJS.ProcessEnv = process.en
     if (emulator) {
       errors.push('PRODUCTION must not set Firebase emulator host env vars.');
     }
-    if (!projectId || projectId !== PRODUCTION_FIREBASE_PROJECT_ID) {
+    const founderProductionProjectId = String(envVars.FOUNDER_PRODUCTION_FIREBASE_PROJECT_ID || '').trim();
+    if (!founderProductionProjectId) {
       errors.push(
-        `PRODUCTION requires FIREBASE_PROJECT_ID='${PRODUCTION_FIREBASE_PROJECT_ID}' (got '${projectId}').`
+        'PRODUCTION requires FOUNDER_PRODUCTION_FIREBASE_PROJECT_ID named by the founder. The API will not assume szengo-3c533 or elitego-staging is production.'
+      );
+    } else if (!projectId || projectId !== founderProductionProjectId) {
+      errors.push(
+        `PRODUCTION FIREBASE_PROJECT_ID must equal FOUNDER_PRODUCTION_FIREBASE_PROJECT_ID ('${founderProductionProjectId}').`
+      );
+    } else if (founderProductionProjectId === EXPECTED_STAGING_FIREBASE_PROJECT_ID) {
+      errors.push(
+        'PRODUCTION project must not equal the staging Firebase project elitego-staging unless the founder later records an explicit exception.'
       );
     }
     if (!String(envVars.CORS_ALLOWED_ORIGINS || '').trim()) {

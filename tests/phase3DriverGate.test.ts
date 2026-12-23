@@ -130,8 +130,14 @@ describe('Elite Driver online eligibility (pure)', () => {
   it('blocks unapproved or too-old vehicles and suspended accounts', () => {
     const v = compliantEliteDriver().vehicleInfo;
     expect(codes(compliantEliteDriver({ vehicleInfo: { ...v, vehicleApprovalStatus: 'PENDING_REVIEW' } }))).toEqual(['VEHICLE_PENDING']);
-    expect(codes(compliantEliteDriver({ vehicleInfo: { ...v, year: '2008' } }))).toEqual(['VEHICLE_TOO_OLD']);
+    expect(codes(compliantEliteDriver({ vehicleInfo: { ...v, year: '1995' } }))).toEqual(['VEHICLE_TOO_OLD']);
     expect(codes(compliantEliteDriver({ status: 'SUSPENDED' }))).toEqual(['ACCOUNT_SUSPENDED']);
+  });
+
+  it('M18 blocks RESTRICTED / DISABLED / UNDER_REVIEW account standing', () => {
+    expect(codes(compliantEliteDriver({ accountStatus: 'RESTRICTED' }))).toEqual(['ACCOUNT_RESTRICTED']);
+    expect(codes(compliantEliteDriver({ accountStatus: 'DISABLED' }))).toEqual(['ACCOUNT_DISABLED']);
+    expect(codes(compliantEliteDriver({ accountStatus: 'UNDER_REVIEW' }))).toEqual(['ACCOUNT_UNDER_REVIEW']);
   });
 
   it('never applies to taxi drivers or fleet owners', () => {
@@ -179,7 +185,8 @@ describe('Vehicle change parsing (pure)', () => {
     const reg = parseVehicleChanges({ registrationNumber: 'xyz 999 gp' }, current);
     expect(reg).toEqual({ registrationNumber: 'XYZ 999 GP' });
     expect(requiresRecertification(reg)).toBe(true);
-    expect(() => parseVehicleChanges({ year: '2005' }, current)).toThrow(/2010/);
+    expect(() => parseVehicleChanges({ year: '2005' }, current)).toThrow(/2006/);
+    expect(parseVehicleChanges({ year: '2006' }, current)).toEqual({ year: '2006' });
   });
 });
 

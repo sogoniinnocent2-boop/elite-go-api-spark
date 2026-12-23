@@ -39,6 +39,7 @@ router.post(
 router.get('/elite-pay/wallet', ...authPassenger, elitePay.getWallet);
 router.get('/elite-pay/transactions', ...authPassenger, elitePay.getTransactions);
 router.post('/elite-pay/top-ups', ...authPassenger, sensitiveOperationLimiter, elitePay.createTopUp);
+router.get('/trips', ...authPassenger, c.listTrips);
 router.get('/trips/:tripId/driver-card', ...authPassenger, c.driverCard);
 router.get('/trips/:tripId/driver-media', ...authPassenger, c.driverMedia);
 router.get('/trips/:tripId/pin', ...authPassenger, c.pinCentre);
@@ -60,7 +61,9 @@ router.get('/preferences', ...authPassenger, c.getPreferences);
 router.put('/preferences', ...authPassenger, c.putPreferences);
 router.post('/support/cases', ...authPassenger, sensitiveOperationLimiter, c.createSupport);
 router.get('/support/cases', ...authPassenger, c.listSupport);
+router.post('/support/cases/:caseId/follow-up', ...authPassenger, sensitiveOperationLimiter, c.followUpSupport);
 router.get('/support/safety-categories', ...authPassenger, c.listSafetyCategories);
+router.post('/vehicle-defects', ...authPassenger, sensitiveOperationLimiter, c.reportVehicleDefect);
 router.post('/assistant', ...authPassenger, sensitiveOperationLimiter, c.assistant);
 router.get('/suggestions', ...authPassenger, c.suggestions);
 router.post('/pickup-intelligence', ...authPassenger, c.pickupIntelligence);

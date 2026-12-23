@@ -1,11 +1,70 @@
 import {
+  assertVehicleYearEligible,
   classifyVehicleClass,
+  DEFAULT_MIN_VEHICLE_YEAR,
   vehicleClassBlocksDriverOnline,
   vehicleEligibilityForService,
+  vehicleYearBlocksOnline,
 } from '../src/services/vehiclePolicy';
 import { evaluateEliteDriverEligibility } from '../src/services/driverOnlineEligibility';
 import { findMallEntrances, SA_MALL_ENTRANCES } from '../src/services/maps/placesCategories';
 import { getAnnualPeriod, getDailyPeriod } from '../src/services/statementService';
+
+describe('Vehicle model year policy (2006 inclusive floor)', () => {
+  test('2005 fails and 2006 passes the year gate helpers', () => {
+    expect(() => assertVehicleYearEligible(2005)).toThrow(/2006/);
+    expect(assertVehicleYearEligible(2006)).toBe(2006);
+    expect(vehicleYearBlocksOnline({ year: 2005 })).toMatch(/2006/);
+    expect(vehicleYearBlocksOnline({ year: 2006 })).toBeNull();
+    expect(DEFAULT_MIN_VEHICLE_YEAR).toBe(2006);
+  });
+
+  test('go-online evaluator blocks 2005 and allows 2006 when other requirements pass', () => {
+    const discs = [{ status: 'ACTIVE', expiresAt: Date.now() + 30 * 86_400_000 }];
+    const baseDriver = {
+      role: 'DRIVER',
+      verificationStatus: 'APPROVED',
+      identityVerificationStatus: 'APPROVED',
+      selfiePath: 'drivers/test/selfie.jpg',
+      documentReview: {
+        selfie: { status: 'APPROVED' },
+        identity: { status: 'APPROVED' },
+        licence: { status: 'APPROVED' },
+        prdp: { status: 'APPROVED' },
+      },
+      licenceInfo: {
+        licenceNumber: 'L12345',
+        expiryDate: '2030-01-01',
+        licenceReviewStatus: 'APPROVED',
+        prdpNumber: 'P12345',
+        prdpExpiryDate: '2030-01-01',
+        prdpReviewStatus: 'APPROVED',
+      },
+      vehicleInfo: {
+        registrationNumber: 'ELG777GP',
+        vehicleApprovalStatus: 'APPROVED',
+        eliteScanStatus: 'APPROVED',
+        roadworthyExpiresAt: Date.now() + 200 * 86_400_000,
+        operatingLicenceExpiresAt: Date.now() + 200 * 86_400_000,
+        eliteScanExpiresAt: Date.now() + 200 * 86_400_000,
+      },
+    };
+
+    const tooOld = evaluateEliteDriverEligibility(
+      { ...baseDriver, vehicleInfo: { ...baseDriver.vehicleInfo, year: 2005 } },
+      discs
+    );
+    expect(tooOld.eligible).toBe(false);
+    expect(tooOld.reasons.map((r) => r.code)).toContain('VEHICLE_TOO_OLD');
+
+    const borderline = evaluateEliteDriverEligibility(
+      { ...baseDriver, vehicleInfo: { ...baseDriver.vehicleInfo, year: 2006 } },
+      discs
+    );
+    expect(borderline.reasons.map((r) => r.code)).not.toContain('VEHICLE_TOO_OLD');
+    expect(borderline.eligible).toBe(true);
+  });
+});
 
 describe('Vehicle class eligibility (Small car, Six-seater, Seven-seater, Minibus)', () => {
   test('classifies small cars, 6-seaters, 7-seaters, and minibuses accurately', () => {
@@ -68,6 +127,9 @@ describe('Vehicle class eligibility (Small car, Six-seater, Seven-seater, Minibu
         year: 2021,
         vehicleApprovalStatus: 'APPROVED',
         eliteScanStatus: 'APPROVED',
+        roadworthyExpiresAt: Date.now() + 200 * 86_400_000,
+        operatingLicenceExpiresAt: Date.now() + 200 * 86_400_000,
+        eliteScanExpiresAt: Date.now() + 200 * 86_400_000,
       },
     };
     const discs = [{ status: 'ACTIVE', expiresAt: Date.now() + 30 * 86_400_000 }];

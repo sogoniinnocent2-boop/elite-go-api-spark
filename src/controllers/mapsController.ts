@@ -33,6 +33,10 @@ export async function getMapProviders(_req: AuthenticatedRequest, res: Response)
   res.status(200).json(doc);
 }
 
+export async function getMapUsage(_req: AuthenticatedRequest, res: Response) {
+  res.status(200).json(maps.mapsUsageReport());
+}
+
 export async function geocodeSearch(req: AuthenticatedRequest, res: Response) {
   try {
     const q = String(req.body?.query ?? req.query?.q ?? '').trim();
@@ -73,7 +77,29 @@ export async function listMallEntrances(req: AuthenticatedRequest, res: Response
   const { findMallEntrances, SA_MALL_ENTRANCES } = await import('../services/maps/placesCategories');
   const query = String(req.query?.query ?? req.query?.q ?? '').trim();
   const entrances = query ? findMallEntrances(query) : SA_MALL_ENTRANCES;
-  res.status(200).json({ entrances });
+  res.status(200).json({
+    entrances,
+    verified: false,
+    inventsEntrances: false,
+    provenance: 'CURATED_CATALOGUE_UNVERIFIED',
+    needsPinConfirmation: entrances.length > 0,
+    message: entrances.length
+      ? 'Listed mall entrances are catalogue options. Coordinates are not independently verified. Confirm the pin on the map.'
+      : null,
+  });
+}
+
+export async function listVerifiedPickupPoints(_req: AuthenticatedRequest, res: Response) {
+  const { listPassengerVerifiedPickupPoints } = await import('../services/maps/verifiedPickupCatalogue');
+  const points = await listPassengerVerifiedPickupPoints();
+  res.status(200).json({
+    points,
+    verifiedOnly: true,
+    inventsEntrances: false,
+    message: points.length
+      ? null
+      : 'No verified pickup entrances are published yet. Search the venue, then confirm a pin.',
+  });
 }
 
 export async function placesSearch(req: AuthenticatedRequest, res: Response) {
@@ -95,10 +121,8 @@ export async function routeDriving(req: AuthenticatedRequest, res: Response) {
     if (
       !origin ||
       !destination ||
-      !Number.isFinite(Number(origin.latitude)) ||
-      !Number.isFinite(Number(origin.longitude)) ||
-      !Number.isFinite(Number(destination.latitude)) ||
-      !Number.isFinite(Number(destination.longitude))
+      !maps.isValidWgs84(Number(origin.latitude), Number(origin.longitude)) ||
+      !maps.isValidWgs84(Number(destination.latitude), Number(destination.longitude))
     ) {
       res.status(400).json({ error: 'origin and destination with latitude/longitude are required.', code: 'BAD_ROUTE_BODY' });
       return;

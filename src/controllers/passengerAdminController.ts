@@ -2,6 +2,8 @@ import { Response } from 'express';
 import crypto from 'crypto';
 import { AuthenticatedRequest } from '../middleware/auth';
 import { db } from '../config/firebase';
+import { collectAll } from '../services/firestoreScan';
+import { pageMeta, parsePageRequest, readPage } from '../services/adminPagination';
 import { logAdminAction } from '../audit/auditLogger';
 import { sosHonestyFields } from '../safety/sosHonesty';
 import { CATEGORY_TARIFF } from '../services/pricing/categoryTariffs';
@@ -46,7 +48,8 @@ export async function listPassengerSupportCases(req: AuthenticatedRequest, res: 
 /** GET /admin/passenger-sos-incidents — SOS + passenger safety check-in incidents */
 export async function listPassengerSosIncidents(_req: AuthenticatedRequest, res: Response) {
   try {
-    const snap = await db.collection('safety_incidents').limit(150).get();
+    // SOS is a safety queue: read EVERY incident, then filter to SOS (was: any 150, so an SOS could be hidden).
+    const snap = { docs: await collectAll(db.collection('safety_incidents'), { label: 'admin-sos-incidents', ceiling: 50_000 }) };
     const incidents = snap.docs
       .map((d) => {
         const row = { id: d.id, ...d.data() } as Record<string, any>;
@@ -83,11 +86,11 @@ export async function listAdminSafetyIncidents(req: AuthenticatedRequest, res: R
   try {
     const passengerUid =
       typeof req.query.passengerUid === 'string' ? req.query.passengerUid.trim() : '';
-    let query: FirebaseFirestore.Query = db.collection('safety_incidents').limit(200);
-    if (passengerUid) {
-      query = db.collection('safety_incidents').where('passengerUid', '==', passengerUid).limit(100);
-    }
-    const snap = await query.get();
+    // Every incident (optionally of one passenger); was an arbitrary 200 / 100 page that could hide a safety report.
+    const query: FirebaseFirestore.Query = passengerUid
+      ? db.collection('safety_incidents').where('passengerUid', '==', passengerUid)
+      : db.collection('safety_incidents');
+    const snap = { docs: await collectAll(query, { label: 'admin-safety-incidents', ceiling: 50_000 }) };
     const incidents = snap.docs
       .map((d) => {
         const row = { id: d.id, incidentId: d.id, ...d.data() } as Record<string, any>;
@@ -108,11 +111,11 @@ export async function listAdminSafetyIncidents(req: AuthenticatedRequest, res: R
 /** GET /admin/passenger-ratings — moderation list */
 export async function listPassengerRatings(_req: AuthenticatedRequest, res: Response) {
   try {
-    const snap = await db.collection('tripRatings').limit(150).get();
-    const ratings = snap.docs
+    const page = await readPage(db.collection('tripRatings'), parsePageRequest(_req.query, { limit: 150 }));
+    const ratings = page.docs
       .map((d) => ({ id: d.id, ...d.data() }))
       .sort((a: any, b: any) => (b.createdAt || 0) - (a.createdAt || 0));
-    res.status(200).json({ ratings });
+    res.status(200).json({ ratings, ...pageMeta(page) });
   } catch (e: any) {
     mapErr(e, res);
   }

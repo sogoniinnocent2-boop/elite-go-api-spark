@@ -2,6 +2,7 @@
  * Passenger Journey Centre + Driver Schedule Centre read models.
  */
 import { db } from '../config/firebase';
+import { collectAll } from './firestoreScan';
 import {
   SCHEDULE_CANCEL_POLICY,
   SCHEDULE_EARLY_ARRIVE_MS,
@@ -96,6 +97,8 @@ function publicTrip(id: string, t: FirebaseFirestore.DocumentData) {
     // Backup never exposed as the confirmed driver
     hasBackupStandby: t.backupStatus === 'STANDBY' && !!t.backupDriverUid,
     passengerUid: t.passengerUid || null,
+    bookedForOther: t.bookedForOther === true,
+    travellerName: t.bookedForOther === true && typeof t.travellerName === 'string' ? t.travellerName : null,
     soloConsentAt: t.soloConsentAt || null,
     cancelPolicyCode: t.cancelPolicyCode || SCHEDULE_CANCEL_POLICY.code,
     cancelDisclosure: t.cancelDisclosurePassenger || SCHEDULE_CANCEL_POLICY.passengerDisclosure,
@@ -186,7 +189,18 @@ function buildTimeline(t: FirebaseFirestore.DocumentData) {
 }
 
 export async function passengerScheduleCentre(passengerUid: string) {
-  const snap = await db.collection('trips').where('passengerUid', '==', passengerUid).limit(80).get();
+  // Every upcoming/live trip of this passenger, plus a bounded sample of finished ones (was: any 80 trips of any status).
+  const openDocs = await collectAll(
+    db.collection('trips').where('passengerUid', '==', passengerUid).where('status', 'in', ['SCHEDULED', 'REQUESTED', 'ACCEPTED', 'ARRIVED', 'IN_PROGRESS']),
+    { label: 'passenger-schedule-open', ceiling: 20000 }
+  );
+  const pastSnap = await db
+    .collection('trips')
+    .where('passengerUid', '==', passengerUid)
+    .where('status', 'in', ['COMPLETED', 'CANCELLED', 'EXPIRED'])
+    .limit(80)
+    .get();
+  const snap = { docs: [...openDocs, ...pastSnap.docs] };
   const items = snap.docs
     .map((d) => publicTrip(d.id, d.data()))
     .filter(
@@ -217,7 +231,13 @@ export async function passengerScheduleCentre(passengerUid: string) {
 
 export async function driverScheduleCentre(driverUid: string) {
   await runJourneyGuardScan().catch(() => {});
-  const snap = await db.collection('trips').where('driverUid', '==', driverUid).limit(80).get();
+  // Every live/reserved trip of this driver, plus a bounded sample of completed ones (was: any 80 trips of any status).
+  const openDocs = await collectAll(
+    db.collection('trips').where('driverUid', '==', driverUid).where('status', 'in', ['REQUESTED', 'SCHEDULED', 'ACCEPTED', 'ARRIVED', 'IN_PROGRESS']),
+    { label: 'driver-schedule-open', ceiling: 20000 }
+  );
+  const doneSnap = await db.collection('trips').where('driverUid', '==', driverUid).where('status', '==', 'COMPLETED').limit(200).get();
+  const snap = { docs: [...openDocs, ...doneSnap.docs] };
   const reserved = [];
   const live = [];
   const completed = [];
@@ -267,8 +287,9 @@ export async function driverScheduleCentre(driverUid: string) {
 
 export async function adminScheduleOverview() {
   const guard = await runJourneyGuardScan();
-  const snap = await db.collection('trips').where('bookingType', '==', 'SCHEDULED').limit(100).get();
-  const rows = snap.docs.map((d) => publicTrip(d.id, d.data()));
+  // Every OPEN scheduled booking (was: any 100 scheduled trips of all time, including finished ones, which hid open work).
+  const openDocs = await collectAll(db.collection('trips').where('status', 'in', ['SCHEDULED', 'REQUESTED', 'ACCEPTED', 'ARRIVED', 'IN_PROGRESS']), { label: 'admin-schedule-overview', ceiling: 50_000 });
+  const rows = openDocs.filter((d) => d.data().bookingType === 'SCHEDULED').map((d) => publicTrip(d.id, d.data()));
   const unassigned = rows.filter(
     (r) =>
       !r.driverUid && ['SCHEDULED', 'REQUESTED'].includes(String(r.status))

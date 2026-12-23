@@ -16,6 +16,11 @@ async function seedApprovedDriver(db: ReturnType<typeof createMemoryDb>, uid = '
     prdpCategory: 'P',
     prdpExpiry: '2028-01-01',
     servicesRequested: ['LOCAL'],
+    declarationAccepted: true,
+    isTermsAccepted: true,
+    isPrivacyAcknowledged: true,
+    termsVersion: '1.0',
+    privacyVersion: '1.0',
   });
   await taxi.reviewOperator(db, 'admin', uid, {
     documents: { identity: 'VERIFIED', drivingLicence: 'VERIFIED', prdp: 'VERIFIED', operatingLicence: 'VERIFIED' },

@@ -17,6 +17,7 @@ import {
   getShiftPlanner,
   upsertPersonalAvailability,
   listBenefits,
+  adminPatchBenefitProvider,
   adminUpsertBenefitProvider,
   reportBenefitIssue,
   createFairnessDispute,
@@ -41,6 +42,8 @@ import {
   listDriverSupportCases,
 } from '../services/driverPortalService';
 import { db } from '../config/firebase';
+import { countOf } from '../services/firestoreScan';
+import { pageMeta, parsePageRequest, readPage } from '../services/adminPagination';
 import { assertActiveAdmin } from '../middleware/roles';
 
 function uid(req: Request): string | null {
@@ -430,7 +433,11 @@ export async function adminVaultList(req: Request, res: Response) {
     return;
   }
   const status = typeof req.query.status === 'string' ? req.query.status : 'PENDING_REVIEW';
-  res.json(await adminListVaultReviews(status));
+  const rows = await adminListVaultReviews(status);
+  // Total waiting, so the screen can say "showing the oldest 200 of N" (the list itself is oldest-first).
+  const total = await countOf(db.collection('vaultReviewIndex').where('reviewStatus', '==', status)).catch(() => null);
+  if (total !== null) res.setHeader('X-Total-Count', String(total));
+  res.json(rows);
 }
 
 export async function adminVaultReview(req: Request, res: Response) {
@@ -444,7 +451,11 @@ export async function adminVaultReview(req: Request, res: Response) {
       slot: await adminReviewVaultSlot(adminUid, req.params.driverUid, req.params.slot, req.body ?? {}),
     });
   } catch (e: any) {
-    res.status(400).json({ error: e.message });
+    res.status(e.status || 400).json({
+      error: e.message,
+      ...(e.code ? { code: e.code } : {}),
+      ...(e.currentReviewStatus !== undefined ? { currentReviewStatus: e.currentReviewStatus } : {}),
+    });
   }
 }
 
@@ -458,6 +469,32 @@ export async function adminBenefitsUpsert(req: Request, res: Response) {
     res.status(201).json(await adminUpsertBenefitProvider(adminUid, req.body ?? {}));
   } catch (e: any) {
     res.status(400).json({ error: e.message });
+  }
+}
+
+export async function adminBenefitsList(req: Request, res: Response) {
+  const adminUid = uid(req);
+  if (!adminUid || !(await assertAdmin(adminUid))) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+  try {
+    res.json(await listBenefits(false));
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+}
+
+export async function adminBenefitsPatch(req: Request, res: Response) {
+  const adminUid = uid(req);
+  if (!adminUid || !(await assertAdmin(adminUid, ['OPERATIONS_ADMIN', 'MARKETING_ADMIN', 'FINANCE_ADMIN']))) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+  try {
+    res.json(await adminPatchBenefitProvider(adminUid, req.params.providerId, req.body ?? {}));
+  } catch (e: any) {
+    res.status(statusOf(e)).json({ error: e.message });
   }
 }
 
@@ -493,8 +530,12 @@ export async function adminFairnessList(req: Request, res: Response) {
     res.status(403).json({ error: 'Forbidden' });
     return;
   }
-  const snap = await db.collection('driverDisputes').limit(100).get();
-  res.json({ disputes: snap.docs.map((d) => d.data()) });
+  try {
+    const page = await readPage(db.collection('driverDisputes'), parsePageRequest(req.query, { limit: 100 }));
+    res.json({ disputes: page.docs.map((d) => d.data()), ...pageMeta(page) });
+  } catch (e: any) {
+    res.status(e?.status === 400 ? 400 : 500).json({ error: e?.status === 400 ? e.message : 'Could not load disputes.' });
+  }
 }
 
 export async function adminCheckIns(req: Request, res: Response) {
@@ -503,7 +544,12 @@ export async function adminCheckIns(req: Request, res: Response) {
     res.status(403).json({ error: 'Forbidden' });
     return;
   }
-  res.json({ checkIns: await adminListSafetyCheckIns() });
+  try {
+    const out = await adminListSafetyCheckIns(parsePageRequest(req.query, { limit: 100 }));
+    res.json({ checkIns: out.rows, hasMore: out.hasMore, nextCursor: out.nextCursor, pageSize: out.pageSize });
+  } catch (e: any) {
+    res.status(e?.status === 400 ? 400 : 500).json({ error: e?.status === 400 ? e.message : 'Could not load check-ins.' });
+  }
 }
 
 export async function adminSupportList(req: Request, res: Response) {
@@ -513,10 +559,18 @@ export async function adminSupportList(req: Request, res: Response) {
     return;
   }
   const status = typeof req.query.status === 'string' ? req.query.status : undefined;
-  res.json({
-    cases: await adminListSupportCases(status),
-    note: 'Ordinary support cases only. Founder Inbox remains restricted.',
-  });
+  try {
+    const out = await adminListSupportCases(status, parsePageRequest(req.query, { limit: 100 }));
+    res.json({
+      cases: out.rows,
+      hasMore: out.hasMore,
+      nextCursor: out.nextCursor,
+      pageSize: out.pageSize,
+      note: 'Ordinary support cases only. Founder Inbox remains restricted.',
+    });
+  } catch (e: any) {
+    res.status(e?.status === 400 ? 400 : 500).json({ error: e?.status === 400 ? e.message : 'Could not load support cases.' });
+  }
 }
 
 export async function adminSupportPatch(req: Request, res: Response) {

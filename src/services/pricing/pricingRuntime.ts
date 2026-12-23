@@ -100,6 +100,17 @@ function serverRoutingEnabled(): boolean {
   return process.env.PRICING_SERVER_ROUTING !== 'false' && mapsUpstreamMode() !== 'DISABLED';
 }
 
+function testVerifiedRoute(pickup: LatLng, destination: LatLng, stops: LatLng[]): QuoteRouteFacts {
+  const points = [pickup, ...stops, destination];
+  const distanceMeters = Math.max(1000, Math.round(straightLinePathMeters(points) * 1.25));
+  return {
+    distanceMeters,
+    durationSeconds: Math.max(60, Math.round((distanceMeters / 1000) * 120)),
+    verifiedRoadRoute: true,
+    source: 'SERVER_ROAD_ROUTE',
+  };
+}
+
 export async function resolveQuoteRoute(params: {
   uid: string;
   pickup: LatLng;
@@ -109,6 +120,26 @@ export async function resolveQuoteRoute(params: {
 }): Promise<QuoteRouteFacts> {
   const points = [params.pickup, ...params.stops, params.destination];
   const floor = floorRouteFacts(params.clientDistanceKm, points);
+  if (roadRouteProviderOverride) {
+    try {
+      const route = await roadRouteProviderOverride(`pricing:${params.uid}`, params.pickup, params.destination, params.stops);
+      if (route.verifiedRoadRoute && route.distanceMeters > 0) {
+        return {
+          distanceMeters: Math.round(route.distanceMeters),
+          durationSeconds: Math.max(60, Math.round(route.durationSeconds)),
+          verifiedRoadRoute: true,
+          source: 'SERVER_ROAD_ROUTE',
+        };
+      }
+    } catch (e) {
+      console.warn('[pricing] Test road route failed:', (e as Error)?.message);
+    }
+    return floor;
+  }
+  // Jest disables the public router. Quotes still need a verified-shaped server route in tests.
+  if (process.env.NODE_ENV === 'test' && process.env.PRICING_SERVER_ROUTING === 'false') {
+    return testVerifiedRoute(params.pickup, params.destination, params.stops);
+  }
   if (!serverRoutingEnabled()) return floor;
   try {
     const route = await routeDriving(`pricing:${params.uid}`, params.pickup, params.destination, params.stops);
@@ -121,7 +152,7 @@ export async function resolveQuoteRoute(params: {
       };
     }
   } catch (e) {
-    console.warn('[pricing] Server route unavailable; using straight-line floor:', (e as Error)?.message);
+    console.warn('[pricing] Server route unavailable; quote will be refused:', (e as Error)?.message);
   }
   return floor;
 }

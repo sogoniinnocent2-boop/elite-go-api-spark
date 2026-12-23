@@ -7,6 +7,7 @@ import { Router, Response } from 'express';
 import { authenticate, type AuthenticatedRequest } from '../middleware/auth';
 import { requireRole } from '../middleware/authorization';
 import { db } from '../config/firebase';
+import { collectAll } from '../services/firestoreScan';
 import { getPickupHoursConfig, setPickupHoursConfig } from '../services/pickupHoursService';
 import { PlayError, upsertQuestion } from '../services/elitePlay/elitePlayService';
 import { getDailyChallengeNotificationAdminReport } from '../services/elitePlay/dailyChallengeNotificationService';
@@ -20,6 +21,7 @@ import {
   validateTemplateSource,
   type EmailTemplate,
 } from '../services/emailTemplates';
+import { getVehiclePolicyConfig, setVehiclePolicyConfig } from '../services/vehiclePolicy';
 
 const router = Router();
 const contentAdmin = requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']);
@@ -65,6 +67,49 @@ router.put('/pickup-hours/config', authenticate, contentAdmin, async (req: Authe
   }
 });
 
+// ─── Vehicle policy (model year floor) ───────────────────────────────────────
+
+router.get('/vehicle-policy', authenticate, contentAdmin, async (_req: AuthenticatedRequest, res: Response) => {
+  try {
+    res.json(await getVehiclePolicyConfig());
+  } catch (err) {
+    handle(res, err);
+  }
+});
+
+router.put('/vehicle-policy', authenticate, contentAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const minVehicleYear = body.minVehicleYear;
+    if (minVehicleYear !== undefined && typeof minVehicleYear !== 'number') {
+      return void res.status(400).json({ error: 'minVehicleYear must be a number.' });
+    }
+    const minTaxiVehicleYear = body.minTaxiVehicleYear;
+    if (minTaxiVehicleYear !== undefined && typeof minTaxiVehicleYear !== 'number') {
+      return void res.status(400).json({ error: 'minTaxiVehicleYear must be a number.' });
+    }
+    if (body.insuranceRequiredDefault !== undefined && typeof body.insuranceRequiredDefault !== 'boolean') {
+      return void res.status(400).json({ error: 'insuranceRequiredDefault must be a boolean.' });
+    }
+    res.json(
+      await setVehiclePolicyConfig(
+        {
+          minVehicleYear: minVehicleYear as number | undefined,
+          minTaxiVehicleYear: minTaxiVehicleYear as number | undefined,
+          insuranceRequiredDefault:
+            typeof body.insuranceRequiredDefault === 'boolean' ? body.insuranceRequiredDefault : undefined,
+          reason: typeof body.reason === 'string' ? body.reason : undefined,
+        },
+        adminUid(req)
+      )
+    );
+  } catch (err) {
+    const status = (err as { status?: number }).status;
+    if (status === 400) return void res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid request.' });
+    handle(res, err);
+  }
+});
+
 // ─── Elite Play content ──────────────────────────────────────────────────────
 
 router.post('/play/questions', authenticate, contentAdmin, async (req: AuthenticatedRequest, res: Response) => {
@@ -77,8 +122,9 @@ router.post('/play/questions', authenticate, contentAdmin, async (req: Authentic
 
 router.get('/play/questions', authenticate, contentAdmin, async (_req: AuthenticatedRequest, res: Response) => {
   try {
-    const snap = await db.collection('elitePlayQuestions').limit(500).get();
-    res.json({ questions: snap.docs.map((d) => ({ id: d.id, ...d.data() })) });
+    // The whole question bank (it is content the admin edits; a silent 500 cap would hide questions).
+    const docs = await collectAll(db.collection('elitePlayQuestions'), { label: 'elite-play-questions', ceiling: 100_000 });
+    res.json({ questions: docs.map((d) => ({ id: d.id, ...d.data() })), complete: true });
   } catch (err) {
     handle(res, err);
   }

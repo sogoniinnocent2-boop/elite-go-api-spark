@@ -24,6 +24,7 @@ import {
   resolvePaystackMode,
 } from '../src/platform/paystackProvider';
 import { LIVE_CHARGING_ENABLED } from '../src/platform/liveGates';
+import { receiptKindOf } from '../src/services/payments/paymentPresentation';
 import { TRIP_COMPANY_LEAK_FIELDS } from '../src/services/companyTripFinancials';
 import {
   resolveEventType,
@@ -180,28 +181,8 @@ describe('M7 financial notification catalogue', () => {
 });
 
 describe('M7 receipt paid-kind pure policy', () => {
-  function receiptKind(paymentMethod: string, paymentStatus: string, paymentSandbox?: boolean) {
-    const method = paymentMethod.toUpperCase();
-    const status = paymentStatus.toUpperCase();
-    const paidStatuses = new Set([
-      'PAID',
-      'CAPTURED',
-      'SANDBOX_CAPTURED',
-      'PAYSTACK_TEST_SUCCESS',
-      'REFUNDED',
-      'SANDBOX_REFUNDED',
-      'PARTIALLY_REFUNDED',
-      'SANDBOX_PARTIALLY_REFUNDED',
-    ]);
-    const isCashSettled = method === 'CASH';
-    const providerConfirmedPaid = paidStatuses.has(status);
-    const isPaidReceipt = isCashSettled || providerConfirmedPaid;
-    if (!isPaidReceipt) return 'UNPAID';
-    if (status.includes('SANDBOX') || status === 'PAYSTACK_TEST_SUCCESS' || paymentSandbox) {
-      return 'SANDBOX_PAID';
-    }
-    return 'PAID';
-  }
+  const receiptKind = (paymentMethod: string, paymentStatus: string, extra: Record<string, unknown> = {}) =>
+    receiptKindOf({ status: 'COMPLETED', paymentMethod, paymentStatus, ...extra });
 
   it('does not mark unpaid electronic as paid receipt', () => {
     expect(receiptKind('ELECTRONIC', 'UNPAID')).toBe('UNPAID');
@@ -212,7 +193,14 @@ describe('M7 receipt paid-kind pure policy', () => {
     expect(receiptKind('ELECTRONIC', 'PAYSTACK_TEST_SUCCESS')).toBe('SANDBOX_PAID');
   });
 
-  it('marks cash completed path as PAID kind', () => {
-    expect(receiptKind('CASH', 'UNPAID')).toBe('PAID');
+  it('keeps a completed cash trip UNPAID until the driver confirms collection', () => {
+    expect(receiptKind('CASH', 'UNPAID')).toBe('UNPAID');
+    expect(receiptKind('CASH', 'CASH_COLLECTED')).toBe('PAID');
+    expect(receiptKind('CASH', 'UNPAID', { cashCollectedAt: 1 })).toBe('PAID');
+  });
+
+  it('marks Elite Pay as SANDBOX_PAID only once captured', () => {
+    expect(receiptKind('TOKENS', 'TOKEN_SHORTFALL')).toBe('UNPAID');
+    expect(receiptKind('TOKENS', 'PAID')).toBe('SANDBOX_PAID');
   });
 });

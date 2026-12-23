@@ -3,12 +3,14 @@
  * Sent once per account (idempotency key per role + uid) and never blocks registration.
  */
 import PDFDocument from 'pdfkit';
+import { renderBrandedEmailHtml } from '../documents/emailLayout';
+import { pdfLogoPath } from '../documents/brandConfig';
+import { stampFooters } from '../documents/pdfBranding';
 import { admin, db } from '../config/firebase';
 import {
   BRAND,
   approvedCompanyStampPath,
   approvedFounderSignaturePath,
-  brandLogoPath,
   founderSignatureLines,
   supportEmail,
   supportPhone,
@@ -21,24 +23,38 @@ import {
   sendEmailWithRetry,
 } from './emailService';
 
-export type WelcomeAudience = 'PASSENGER' | 'DRIVER';
+export type WelcomeAudience = 'PASSENGER' | 'DRIVER' | 'TAXI_DRIVER' | 'FLEET_OWNER';
 
 export const PASSENGER_GUIDE_VERSION = 'Passenger Guide v1.0 · December 2026';
 export const DRIVER_DISC_GUIDE_VERSION = 'Driver Operating Disc Guide v1.0 · December 2026';
+export const TAXI_DRIVER_GUIDE_VERSION = 'Individual Taxi Onboarding v1.0 · December 2026';
+export const FLEET_OWNER_GUIDE_VERSION = 'Fleet Owner Onboarding v1.0 · December 2026';
 
 const GREEN = '#16C995';
 const INK = '#0D1712';
 const MUTED = '#5B6B62';
 
 export function welcomeSubject(audience: WelcomeAudience): string {
-  return audience === 'PASSENGER'
-    ? 'Welcome to Elite Go | Your Journey Starts Here'
-    : 'Welcome to the Elite Go Driver Community';
+  switch (audience) {
+    case 'PASSENGER':
+      return 'Welcome to Elite Go | Your Journey Starts Here';
+    case 'TAXI_DRIVER':
+      return 'Welcome to Elite Taxi | Individual Operator Application Received';
+    case 'FLEET_OWNER':
+      return 'Welcome to Elite Taxi | Fleet Application Received';
+    case 'DRIVER':
+    default:
+      return 'Welcome to the Elite Go Driver Community';
+  }
 }
 
 function greetingName(name: string | null | undefined, audience: WelcomeAudience): string {
   const first = String(name || '').trim().split(/\s+/)[0];
-  return first || (audience === 'PASSENGER' ? 'Passenger' : 'Driver');
+  if (first) return first;
+  if (audience === 'PASSENGER') return 'Passenger';
+  if (audience === 'FLEET_OWNER') return 'Fleet Owner';
+  if (audience === 'TAXI_DRIVER') return 'Taxi Operator';
+  return 'Driver';
 }
 
 /** Approved founder signature (identical for every audience). */
@@ -93,6 +109,8 @@ export function passengerWelcomeText(name?: string | null): string {
     '',
     'Welcome to Elite Go.',
     '',
+    BRAND.passengerTagline,
+    '',
     ...signatureLines(),
     '',
     supportLine(),
@@ -142,77 +160,100 @@ export function driverWelcomeText(name?: string | null): string {
     '',
     'The guide explains how to print, cut, display, and use the Elite Go operating disc. Your official, numbered disc is issued in the app after your account is approved.',
     '',
+    BRAND.driverTagline,
+    '',
     ...signatureLines(),
     '',
     supportLine(),
   ].join('\n');
 }
 
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+export function taxiDriverWelcomeText(name?: string | null): string {
+  return [
+    `Dear ${greetingName(name, 'TAXI_DRIVER')},`,
+    '',
+    'Welcome to Elite Taxi (Individual Operator).',
+    '',
+    `I am ${BRAND.founderName}, Founder of ${BRAND.company}.`,
+    '',
+    'Thank you for submitting your Individual Taxi Driver application.',
+    '',
+    'Your application has been recorded for review. Registration is not approval.',
+    '',
+    'Approved commercial membership for an independent taxi operator is R380 per month once payment and verification gates are satisfied. Membership is not activated merely by submitting this form.',
+    '',
+    'Your next steps:',
+    '1. Keep your licence, PrDP and operating permit documents current.',
+    '2. Complete Taxi Scan / Fresh Taxi inspection when requested.',
+    '3. Await document and membership review.',
+    '4. Do not carry Elite Taxi passengers until your account is authorised.',
+    '',
+    'Shared or unverified phone numbers do not grant ownership of another person\'s identity.',
+    '',
+    ...signatureLines(),
+    '',
+    supportLine(),
+  ].join('\n');
 }
 
-/** Plain-text body rendered as branded HTML; every line is escaped. */
-export function welcomeHtml(text: string, audience: WelcomeAudience): string {
-  const lines = text.split('\n');
-  const body: string[] = [];
-  let list: 'ul' | 'ol' | null = null;
-  const closeList = () => {
-    if (list) body.push(`</${list}>`);
-    list = null;
-  };
-  for (const raw of lines) {
-    const bullet = /^- (.*)$/.exec(raw);
-    const numbered = /^\d+\. (.*)$/.exec(raw);
-    if (bullet || numbered) {
-      const kind = bullet ? 'ul' : 'ol';
-      if (list !== kind) {
-        closeList();
-        body.push(`<${kind} style="margin:4px 0 12px 20px;padding:0">`);
-        list = kind;
-      }
-      body.push(`<li style="margin:2px 0">${escapeHtml((bullet ?? numbered)![1])}</li>`);
-      continue;
-    }
-    closeList();
-    if (raw.trim()) body.push(`<p style="margin:0 0 10px">${escapeHtml(raw)}</p>`);
-  }
-  closeList();
-  const heading = audience === 'PASSENGER' ? 'Your journey starts here' : 'Welcome to the driver community';
+export function fleetOwnerWelcomeText(name?: string | null): string {
   return [
-    '<!doctype html><html><body style="margin:0;background:#F4F7F5;font-family:Arial,Helvetica,sans-serif;color:#0D1712">',
-    '<table role="presentation" width="100%" cellspacing="0" cellpadding="0"><tr><td align="center" style="padding:24px 12px">',
-    '<table role="presentation" width="600" cellspacing="0" cellpadding="0" style="max-width:600px;background:#FFFFFF;border-radius:12px;overflow:hidden">',
-    `<tr><td style="background:${INK};padding:22px 28px;color:${GREEN};font-size:22px;font-weight:bold">ELITE GO`,
-    `<div style="color:#A7B8AE;font-size:12px;font-weight:normal;margin-top:4px">${escapeHtml(BRAND.company)} · ${escapeHtml(heading)}</div></td></tr>`,
-    `<tr><td style="padding:24px 28px;font-size:14px;line-height:1.55">${body.join('')}</td></tr>`,
-    `<tr><td style="background:${INK};padding:14px 28px;color:#A7B8AE;font-size:11px">${escapeHtml(BRAND.shortMark)} · ${escapeHtml(supportEmail())}</td></tr>`,
-    '</table></td></tr></table></body></html>',
-  ].join('');
+    `Dear ${greetingName(name, 'FLEET_OWNER')},`,
+    '',
+    'Welcome to Elite Taxi (Fleet).',
+    '',
+    `I am ${BRAND.founderName}, Founder of ${BRAND.company}.`,
+    '',
+    'Thank you for submitting your Fleet Owner application.',
+    '',
+    'Your fleet application has been recorded for review. It does not approve vehicles or drivers.',
+    '',
+    'Approved commercial membership is R210 per vehicle per month once vehicles are registered and payment gates are satisfied. An empty fleet is not charged for vehicles that do not exist.',
+    '',
+    'After verification you will:',
+    '1. Register each taxi under the fleet.',
+    '2. Complete Taxi Scan for each vehicle.',
+    '3. Invite drivers with their own Elite Taxi sign-in.',
+    '',
+    'A fleet owner is not automatically an authorised driver.',
+    '',
+    ...signatureLines(),
+    '',
+    supportLine(),
+  ].join('\n');
+}
+
+/** Plain-text body rendered in the shared branded layout; every line is escaped. */
+export function welcomeHtml(text: string, audience: WelcomeAudience): string {
+  const heading =
+    audience === 'PASSENGER'
+      ? 'Your journey starts here'
+      : audience === 'TAXI_DRIVER'
+        ? 'Individual taxi application received'
+        : audience === 'FLEET_OWNER'
+          ? 'Fleet application received'
+          : 'Welcome to the driver community';
+  return renderBrandedEmailHtml({ heading, bodyText: text, category: 'TRANSACTIONAL', preheader: 'Welcome to Elite Go' });
 }
 
 type Doc = InstanceType<typeof PDFDocument>;
 
-function renderPdf(draw: (doc: Doc) => void): Promise<Buffer> {
+function renderPdf(draw: (doc: Doc) => void, guideRef = 'EG-GUIDE'): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const doc = new PDFDocument({ size: 'A4', margins: { top: 50, left: 50, right: 50, bottom: 60 } });
+    const doc = new PDFDocument({ size: 'A4', bufferPages: true, margins: { top: 50, left: 50, right: 50, bottom: 80 }, info: { Title: 'Elite Go guide', Author: BRAND.company, Creator: 'Elite Go' }, lang: 'en-ZA' });
     const chunks: Buffer[] = [];
     doc.on('data', (c: Buffer) => chunks.push(c));
     doc.on('end', () => resolve(Buffer.concat(chunks)));
     doc.on('error', reject);
     draw(doc);
+    stampFooters(doc, { reference: guideRef, version: 1, issuedAtMs: Date.now(), confidentiality: 'Elite Go guide. For information only; it is not a contract or a government document.' });
     doc.end();
   });
 }
 
 function header(doc: Doc, title: string, version: string) {
   doc.rect(0, 0, 595, 96).fill(INK);
-  const logo = brandLogoPath();
+  const logo = pdfLogoPath();
   if (logo) {
     try {
       doc.image(logo, 50, 18, { width: 60, height: 60 });
@@ -230,18 +271,18 @@ function header(doc: Doc, title: string, version: string) {
 
 function section(doc: Doc, title: string, lines: string[]) {
   if (doc.y > 700) doc.addPage();
-  doc.moveDown(0.6);
+  doc.moveDown(0.4);
   doc.fillColor(GREEN).font('Helvetica-Bold').fontSize(12).text(title, 50);
   doc.moveDown(0.25);
-  doc.fillColor(INK).font('Helvetica').fontSize(10);
+  doc.fillColor(INK).font('Helvetica').fontSize(9.5);
   for (const line of lines) {
-    doc.text(line.startsWith('- ') ? `•  ${line.slice(2)}` : line, 58, doc.y, { width: 480, lineGap: 2 });
+    doc.text(line.startsWith('- ') ? `•  ${line.slice(2)}` : line, 58, doc.y, { width: 480, lineGap: 1 });
   }
 }
 
 function signOff(doc: Doc, tagline: string) {
-  if (doc.y > 640) doc.addPage();
-  doc.moveDown(1.2);
+  if (doc.y > 662) doc.addPage();
+  doc.moveDown(0.8);
   const top = doc.y;
   const signature = approvedFounderSignaturePath();
   if (signature) {
@@ -259,6 +300,7 @@ function signOff(doc: Doc, tagline: string) {
   if (stamp) {
     try {
       doc.image(stamp, 430, top, { width: 110 });
+      doc.fillColor(MUTED).font('Helvetica').fontSize(6.5).text('Elite Go company stamp. Not a government or regulatory approval.', 405, top + 114, { width: 140, align: 'right' });
     } catch {
       /* unreadable stamp file: omit rather than imitate */
     }
@@ -308,7 +350,7 @@ export function generatePassengerGuidePdf(): Promise<Buffer> {
       `Open Profile → Help & Support in the app, or contact ${supportEmail()}${supportPhone() ? ` / ${supportPhone()}` : ''}. Include your trip reference (for example EG-1A2B3C4D) so we can help faster.`,
     ]);
     signOff(doc, BRAND.passengerTagline);
-  });
+  }, 'EG-GUIDE-PASSENGER-V1.0');
 }
 
 /** Specimen disc: printable artwork with no disc number. The numbered disc is issued after approval. */
@@ -370,7 +412,7 @@ export function generateDriverDiscGuidePdf(): Promise<Buffer> {
       '- Report any incident through the Safety Centre straight away.',
     ]);
     signOff(doc, BRAND.driverTagline);
-  });
+  }, 'EG-GUIDE-DRIVER-DISC-V1.0');
 }
 
 export interface WelcomeRecipient {
@@ -389,11 +431,25 @@ export async function buildWelcomeMessage(
 ): Promise<EmailMessage | null> {
   const to = String(recipient.email || '').trim();
   if (!to || !to.includes('@')) return null;
-  const text = audience === 'PASSENGER' ? passengerWelcomeText(recipient.name) : driverWelcomeText(recipient.name);
+  const text =
+    audience === 'PASSENGER'
+      ? passengerWelcomeText(recipient.name)
+      : audience === 'TAXI_DRIVER'
+        ? taxiDriverWelcomeText(recipient.name)
+        : audience === 'FLEET_OWNER'
+          ? fleetOwnerWelcomeText(recipient.name)
+          : driverWelcomeText(recipient.name);
   const attachment: EmailAttachment =
     audience === 'PASSENGER'
       ? { filename: 'Elite-Go-Passenger-Guide.pdf', contentType: 'application/pdf', content: await generatePassengerGuidePdf() }
-      : { filename: 'Elite-Go-Driver-Operating-Disc-Guide.pdf', contentType: 'application/pdf', content: await generateDriverDiscGuidePdf() };
+      : audience === 'TAXI_DRIVER' || audience === 'FLEET_OWNER'
+        ? {
+            filename:
+              audience === 'TAXI_DRIVER' ? 'Elite-Go-Individual-Taxi-Onboarding.pdf' : 'Elite-Go-Fleet-Owner-Onboarding.pdf',
+            contentType: 'application/pdf',
+            content: await generateTaxiAudienceGuidePdf(audience),
+          }
+        : { filename: 'Elite-Go-Driver-Operating-Disc-Guide.pdf', contentType: 'application/pdf', content: await generateDriverDiscGuidePdf() };
   return {
     to,
     subject: welcomeSubject(audience),
@@ -403,6 +459,30 @@ export async function buildWelcomeMessage(
     idempotencyKey: welcomeIdempotencyKey(audience, recipient.uid),
     metadata: { category: 'TRANSACTIONAL_WELCOME', audience, uid: recipient.uid },
   };
+}
+
+export function generateTaxiAudienceGuidePdf(audience: 'TAXI_DRIVER' | 'FLEET_OWNER'): Promise<Buffer> {
+  const isFleet = audience === 'FLEET_OWNER';
+  return renderPdf((doc) => {
+    header(
+      doc,
+      isFleet ? 'Fleet Owner Onboarding' : 'Individual Taxi Onboarding',
+      isFleet ? FLEET_OWNER_GUIDE_VERSION : TAXI_DRIVER_GUIDE_VERSION
+    );
+    section(doc, 'What your submission means', [
+      'Submitting an application records your details for review. It is not approval to operate.',
+      isFleet
+        ? 'Fleet membership is priced at R210 per vehicle per month once vehicles exist and payment gates are satisfied.'
+        : 'Independent taxi membership is priced at R380 per month once payment and verification gates are satisfied.',
+    ]);
+    section(doc, 'Next steps', [
+      isFleet
+        ? 'Register vehicles, complete Taxi Scan per vehicle, then invite drivers with their own sign-in.'
+        : 'Keep licence, PrDP and permit documents ready. Complete Taxi Scan when requested. Wait for review.',
+      'Do not invent vehicles or mark membership paid without a real payment recording path.',
+    ]);
+    signOff(doc, isFleet ? 'Built for fleet excellence.' : 'Built for professional taxi operators.');
+  }, isFleet ? 'EG-GUIDE-FLEET-V1.0' : 'EG-GUIDE-TAXI-V1.0');
 }
 
 async function resolveRecipient(uid: string): Promise<WelcomeRecipient> {
@@ -453,6 +533,21 @@ export async function welcomeAfterIdentity(uid: string, purpose: unknown): Promi
     return await sendWelcomeEmail(uid, audience);
   } catch (error) {
     console.error('[welcome-email] Could not send welcome email:', error instanceof Error ? error.message : error);
+    return 'ERROR';
+  }
+}
+
+/** Hook after an explicit taxi/fleet operator application. Never blocks registration. */
+export async function welcomeAfterTaxiApplication(uid: string, accountKind: unknown): Promise<string> {
+  if (!welcomeOnIdentityEnabled()) return 'DISABLED';
+  const kind = String(accountKind || '').toUpperCase();
+  const audience: WelcomeAudience | null =
+    kind === 'FLEET_OWNER' ? 'FLEET_OWNER' : kind === 'INDEPENDENT_DRIVER' || kind === 'TAXI_DRIVER' ? 'TAXI_DRIVER' : null;
+  if (!audience) return 'SKIPPED_UNKNOWN_PURPOSE';
+  try {
+    return await sendWelcomeEmail(uid, audience);
+  } catch (error) {
+    console.error('[welcome-email] Could not send taxi welcome email:', error instanceof Error ? error.message : error);
     return 'ERROR';
   }
 }

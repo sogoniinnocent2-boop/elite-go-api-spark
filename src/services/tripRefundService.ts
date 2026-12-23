@@ -99,6 +99,26 @@ export async function sumSucceededRefundsCents(
   return sum;
 }
 
+/** Counts SUCCEEDED, PARTIAL, REQUESTED and PENDING_PROVIDER refunds so concurrent requests cannot over-allocate the refundable residual. */
+export async function sumReservedRefundsCents(
+  tripId: string,
+  originalReference: string
+): Promise<number> {
+  const snap = await db
+    .collection(COL)
+    .where('tripId', '==', tripId)
+    .where('originalReference', '==', originalReference)
+    .get();
+  let sum = 0;
+  for (const d of snap.docs) {
+    const s = d.data().status as TripRefundStatus;
+    if (s === 'SUCCEEDED' || s === 'PARTIAL' || s === 'REQUESTED' || s === 'PENDING_PROVIDER') {
+      sum += Number(d.data().refundAmountCents) || 0;
+    }
+  }
+  return sum;
+}
+
 /**
  * Request a trip refund. Does not mark SUCCEEDED without provider / admin confirm evidence.
  */
@@ -150,7 +170,7 @@ export async function requestTripRefund(input: {
   }
 
   const originalAmountCents = Number(pay.amountCents) || 0;
-  const already = await sumSucceededRefundsCents(input.tripId, reference);
+  const already = await sumReservedRefundsCents(input.tripId, reference);
   const refundable = computeRefundableCents(originalAmountCents, already);
   validateRefundAmount(input.amountCents, refundable);
 
@@ -220,7 +240,7 @@ async function requestEliteTripRefund(
     throw new Error('FAILED_PRECONDITION: Nothing was paid from Elite Pay for this trip, so there is nothing to refund.');
   }
   const syntheticReference = `ELITE_PAY:${input.tripId}`;
-  const already = await sumSucceededRefundsCents(input.tripId, syntheticReference);
+  const already = await sumReservedRefundsCents(input.tripId, syntheticReference);
   const refundable = computeRefundableCents(capturedCents, already);
   validateRefundAmount(input.amountCents, refundable);
 
@@ -377,6 +397,8 @@ async function finalizeTripRefundSuccess(params: {
   if (refund.status === 'SUCCEEDED' || refund.status === 'PARTIAL') return refund;
 
   const already = await sumSucceededRefundsCents(refund.tripId, refund.originalReference);
+  const remainingBefore = computeRefundableCents(refund.originalAmountCents, already);
+  validateRefundAmount(refund.refundAmountCents, remainingBefore);
   const remainingAfter = computeRefundableCents(refund.originalAmountCents, already + refund.refundAmountCents);
   const status: TripRefundStatus =
     remainingAfter === 0 && already === 0 && refund.refundAmountCents === refund.originalAmountCents

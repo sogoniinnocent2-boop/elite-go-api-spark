@@ -88,22 +88,23 @@ export async function applyPaystackVerification(input: {
 }): Promise<{ applied: boolean; replayed: boolean; status: PaystackTxStatus; reason?: string }> {
   const ref = db.collection(COL).doc(input.reference);
 
-  if (input.eventId) {
-    const eventRef = db.collection(EVENTS).doc(String(input.eventId).slice(0, 128));
-    const prior = await eventRef.get();
-    if (prior.exists) {
-      const snap = await ref.get();
-      return {
-        applied: false,
-        replayed: true,
-        status: (snap.data()?.status as PaystackTxStatus) || 'PENDING',
-        reason: 'EVENT_ALREADY_PROCESSED',
-      };
-    }
-  }
+  const eventRef = input.eventId
+    ? db.collection(EVENTS).doc(String(input.eventId).slice(0, 128))
+    : null;
 
   return db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
+    if (eventRef) {
+      const prior = await tx.get(eventRef);
+      if (prior.exists) {
+        return {
+          applied: false,
+          replayed: true,
+          status: (snap.data()?.status as PaystackTxStatus) || 'PENDING',
+          reason: 'EVENT_ALREADY_PROCESSED',
+        };
+      }
+    }
     if (!snap.exists) {
       // Persist orphan verify for audit — do not invent trip settlement.
       tx.set(ref, {

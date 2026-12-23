@@ -1,3 +1,16 @@
+export interface TaxiWhere {
+  field: string;
+  value: unknown;
+}
+
+/** Hard ceiling for one list() call. Exceeding it is an error, never a silent truncation. */
+export const TAXI_LIST_CEILING = 20000;
+
+export function taxiWhereList(where?: TaxiWhere | TaxiWhere[]): TaxiWhere[] {
+  if (!where) return [];
+  return Array.isArray(where) ? where : [where];
+}
+
 export interface TaxiTx {
   get(col: string, id: string): Promise<Record<string, any> | null>;
   set(col: string, id: string, data: Record<string, any>): void;
@@ -6,7 +19,12 @@ export interface TaxiTx {
 export interface TaxiDb {
   get(col: string, id: string): Promise<Record<string, any> | null>;
   set(col: string, id: string, data: Record<string, any>): Promise<void>;
-  list(col: string): Promise<Array<{ id: string; data: Record<string, any> }>>;
+  /**
+   * Returns EVERY matching document (cursor-paginated by the Firestore adapter), never a silently truncated page.
+   * Pass `where` (equality; one condition or several) so owner/key-scoped lookups read only their own rows.
+   * If a result would exceed `TAXI_LIST_CEILING` rows the adapter throws instead of returning a partial answer.
+   */
+  list(col: string, where?: TaxiWhere | TaxiWhere[]): Promise<Array<{ id: string; data: Record<string, any> }>>;
   transact<T>(fn: (tx: TaxiTx) => Promise<T>): Promise<T>;
 }
 
@@ -24,11 +42,15 @@ export function createMemoryDb(): TaxiDb {
     async set(col, id, doc) {
       data.set(key(col, id), clone(doc));
     },
-    async list(col) {
+    async list(col, where) {
       const prefix = `${col}/`;
+      const conditions = taxiWhereList(where);
+      if (conditions.some((c) => c.value === undefined)) return [];
       const rows: Array<{ id: string; data: Record<string, any> }> = [];
       for (const [k, v] of data) {
-        if (k.startsWith(prefix)) rows.push({ id: k.slice(prefix.length), data: clone(v) });
+        if (!k.startsWith(prefix)) continue;
+        if (conditions.some((c) => v[c.field] !== c.value)) continue;
+        rows.push({ id: k.slice(prefix.length), data: clone(v) });
       }
       return rows;
     },

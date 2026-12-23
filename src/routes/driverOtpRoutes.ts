@@ -6,6 +6,7 @@ import {
   adminOtpEventsHandler,
   adminOtpReadinessHandler,
   adminOtpRevokeHandler,
+  otpLogoutHandler,
   otpResendHandler,
   otpStartHandler,
   otpStatusHandler,
@@ -19,6 +20,7 @@ router.get('/status', authenticate, otpStatusHandler);
 router.post('/start', authenticate, driverOtpLimiter, otpStartHandler);
 router.post('/resend', authenticate, driverOtpLimiter, otpResendHandler);
 router.post('/verify', authenticate, driverOtpLimiter, otpVerifyHandler);
+router.post('/logout', authenticate, otpLogoutHandler);
 
 router.get('/admin/events', authenticate, otpAdmin, adminOtpEventsHandler);
 router.get('/admin/readiness', authenticate, otpAdmin, adminOtpReadinessHandler);

@@ -326,6 +326,20 @@ export function computeDriverLoyaltyTier(
 
 export type MidMonthMomentumLevel = 'NONE' | 'BRONZE' | 'SILVER' | 'GOLD';
 
+const MID_MONTH_LEVEL_ORDER: MidMonthMomentumLevel[] = ['NONE', 'BRONZE', 'SILVER', 'GOLD'];
+
+/** Calendar month key in Africa/Johannesburg (YYYY-MM) for Mid-Month Momentum windows. */
+export function midMonthWindowKey(nowMs: number): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Johannesburg',
+    year: 'numeric',
+    month: '2-digit',
+  }).formatToParts(new Date(nowMs));
+  const y = parts.find((p) => p.type === 'year')?.value ?? '0000';
+  const m = parts.find((p) => p.type === 'month')?.value ?? '00';
+  return `${y}-${m}`;
+}
+
 export function computeMidMonthMomentumLevel(
   tripsInWindow: number,
   tiers: MidMonthMomentumTiers = DEFAULT_MID_MONTH_MOMENTUM
@@ -356,6 +370,35 @@ export function computeMidMonthMomentumLevel(
     nextLevel: 'BRONZE',
     tripsToNext: Math.max(0, tiers.bronzeTrips - t),
   };
+}
+
+/** Newly unlocked tiers between previous and next levels (exclusive of prev). */
+export function midMonthNewlyUnlockedLevels(
+  prevLevel: MidMonthMomentumLevel,
+  nextLevel: MidMonthMomentumLevel
+): Exclude<MidMonthMomentumLevel, 'NONE'>[] {
+  const prevIdx = MID_MONTH_LEVEL_ORDER.indexOf(prevLevel);
+  const nextIdx = MID_MONTH_LEVEL_ORDER.indexOf(nextLevel);
+  if (nextIdx <= prevIdx) return [];
+  return MID_MONTH_LEVEL_ORDER.slice(prevIdx + 1, nextIdx + 1).filter(
+    (l): l is Exclude<MidMonthMomentumLevel, 'NONE'> => l !== 'NONE'
+  );
+}
+
+export function midMonthRewardCentsForLevel(
+  level: MidMonthMomentumLevel,
+  tiers: MidMonthMomentumTiers = DEFAULT_MID_MONTH_MOMENTUM
+): number {
+  switch (level) {
+    case 'BRONZE':
+      return Math.max(0, Math.floor(tiers.bronzeRewardCents));
+    case 'SILVER':
+      return Math.max(0, Math.floor(tiers.silverRewardCents));
+    case 'GOLD':
+      return Math.max(0, Math.floor(tiers.goldRewardCents));
+    default:
+      return 0;
+  }
 }
 
 /** Cash welcome may only be active when explicitly enabled AND conflict flag is resolved. */
@@ -652,15 +695,15 @@ export const GROWTH_CAMPAIGN_TEMPLATES: GrowthCampaignTemplate[] = [
   {
     templateId: 'tpl_mid_month_momentum',
     name: 'Mid-Month Momentum',
-    description: 'Bronze 20 / Silver 35 / Gold 50 trip tiers with fixed rewards.',
+    description: 'Bronze 20 / Silver 35 / Gold 50 trip tiers with fixed rewards. Driver campaigns exclude cash and PayShap.',
     audience: 'DRIVER',
     kind: 'MID_MONTH_MOMENTUM',
     defaultTargetTripCount: 50,
     defaultRewardPercent: null,
     defaultFixedRewardCents: 20_000,
-    defaultEligiblePaymentMethods: ['CARD', 'CASH', 'PAYSHAP', 'ELITE_PAY'],
+    defaultEligiblePaymentMethods: ['CARD', 'ELITE_PAY'],
     bannerHeadline: 'Mid-Month Momentum',
-    bannerBody: 'Hit Bronze 20, Silver 35 or Gold 50 trips this window for momentum rewards.',
+    bannerBody: 'Hit Bronze 20, Silver 35 or Gold 50 card/Elite Pay trips this window for momentum rewards.',
   },
   {
     templateId: 'tpl_passenger_welcome',

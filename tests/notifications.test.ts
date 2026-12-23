@@ -18,24 +18,9 @@ import {
   notifyTripAccepted,
   notifyTripCancelled,
 } from '../src/services/notificationService';
+import { requireAuthEmulator, requireFirestoreEmulator } from './helpers/requireEmulator';
 
 const request = supertest(app);
-
-async function canReach(url: string, timeoutMs = 2500): Promise<boolean> {
-  const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, { method: 'GET', signal: ctl.signal });
-    return res.status > 0;
-  } catch {
-    return false;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-let authEmulatorReady = false;
-let firestoreReady = false;
 
 // ─── Auth helpers ─────────────────────────────────────────────────────────────
 
@@ -116,20 +101,8 @@ const FAKE_TOKEN_A = 'fcm-fake-token-alpha-' + Date.now();
 const FAKE_TOKEN_B = 'fcm-fake-token-beta-' + Date.now();
 
 beforeAll(async () => {
-  authEmulatorReady = await canReach(`${AUTH_EMULATOR}/`);
-  try {
-    await Promise.race([
-      db.collection('_health').doc('ping').set({ at: Date.now() }, { merge: true }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('firestore-timeout')), 4000)),
-    ]);
-    firestoreReady = true;
-  } catch {
-    firestoreReady = false;
-  }
-  if (!firestoreReady) {
-    console.warn('[notifications.test] Firestore emulator unavailable; emulator-dependent tests will be skipped.');
-    return;
-  }
+  await requireFirestoreEmulator('notifications.test.ts');
+  await requireAuthEmulator('notifications.test.ts');
   await ensureUserProfile(TEST_UID_1, 'PASSENGER');
   await ensureUserProfile(TEST_UID_2, 'DRIVER');
   await cleanupTokens(TEST_UID_1);
@@ -138,7 +111,6 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  if (!firestoreReady) return;
   await cleanupTokens(TEST_UID_1);
   await cleanupTokens(TEST_UID_2);
   await cleanupLogs();
@@ -148,7 +120,6 @@ afterAll(async () => {
 
 describe('Device token registration', () => {
   it('registers a token for an authenticated user', async () => {
-    if (!firestoreReady) return;
     await registerDeviceToken(TEST_UID_1, FAKE_TOKEN_A, 'ANDROID');
 
     const snap = await db
@@ -165,7 +136,6 @@ describe('Device token registration', () => {
   });
 
   it('registers a second token without removing the first', async () => {
-    if (!firestoreReady) return;
     await registerDeviceToken(TEST_UID_1, FAKE_TOKEN_B, 'ANDROID');
 
     const snap = await db
@@ -178,13 +148,11 @@ describe('Device token registration', () => {
   });
 
   it('rejects an empty token via service layer', async () => {
-    if (!firestoreReady) return;
     await expect(registerDeviceToken(TEST_UID_1, '', 'ANDROID')).rejects.toThrow('Invalid FCM token');
     await expect(registerDeviceToken(TEST_UID_1, 'short', 'ANDROID')).rejects.toThrow('Invalid FCM token');
   });
 
   it('deactivates replacedToken for this user when a refreshed token is registered', async () => {
-    if (!firestoreReady) return;
     const oldToken = `fcm-replaced-old-${Date.now()}`;
     const newToken = `fcm-replaced-new-${Date.now()}`;
     await registerDeviceToken(TEST_UID_1, oldToken, 'ANDROID');
@@ -203,7 +171,6 @@ describe('Device token registration', () => {
 
 describe('Device token deregistration', () => {
   it('marks a token as inactive on logout', async () => {
-    if (!firestoreReady) return;
     await deregisterDeviceToken(TEST_UID_1, FAKE_TOKEN_A);
 
     const snap = await db
@@ -218,7 +185,6 @@ describe('Device token deregistration', () => {
   });
 
   it('deregistering a non-existent token is a no-op (no throw)', async () => {
-    if (!firestoreReady) return;
     await expect(deregisterDeviceToken(TEST_UID_1, 'token-that-does-not-exist-abc123')).resolves.not.toThrow();
   });
 });
@@ -229,13 +195,11 @@ describe('POST /api/v1/users/device-token', () => {
   let token1: string;
 
   beforeAll(async () => {
-    if (!authEmulatorReady || !firestoreReady) return;
     token1 = await getEmulatorToken(TEST_UID_1);
     await cleanupTokens(TEST_UID_1);
   });
 
   it('returns 200 and registers token when authenticated', async () => {
-    if (!authEmulatorReady || !firestoreReady) return;
     const res = await request
       .post('/api/v1/users/device-token')
       .set('Authorization', `Bearer ${token1}`)
@@ -246,7 +210,6 @@ describe('POST /api/v1/users/device-token', () => {
   });
 
   it('returns 401 without auth', async () => {
-    if (!authEmulatorReady) return;
     const res = await request
       .post('/api/v1/users/device-token')
       .send({ token: FAKE_TOKEN_A, platform: 'ANDROID' });
@@ -255,7 +218,6 @@ describe('POST /api/v1/users/device-token', () => {
   });
 
   it('returns 400 for too-short token', async () => {
-    if (!authEmulatorReady || !firestoreReady) return;
     const res = await request
       .post('/api/v1/users/device-token')
       .set('Authorization', `Bearer ${token1}`)
@@ -265,7 +227,6 @@ describe('POST /api/v1/users/device-token', () => {
   });
 
   it('returns 400 for missing token field', async () => {
-    if (!authEmulatorReady || !firestoreReady) return;
     const res = await request
       .post('/api/v1/users/device-token')
       .set('Authorization', `Bearer ${token1}`)
@@ -281,14 +242,12 @@ describe('DELETE /api/v1/users/device-token', () => {
   let token1: string;
 
   beforeAll(async () => {
-    if (!authEmulatorReady || !firestoreReady) return;
     token1 = await getEmulatorToken(TEST_UID_1);
     // Ensure a token is registered first
     await registerDeviceToken(TEST_UID_1, FAKE_TOKEN_A, 'ANDROID');
   });
 
   it('returns 200 and deactivates token when authenticated', async () => {
-    if (!authEmulatorReady || !firestoreReady) return;
     const res = await request
       .delete('/api/v1/users/device-token')
       .set('Authorization', `Bearer ${token1}`)
@@ -299,7 +258,6 @@ describe('DELETE /api/v1/users/device-token', () => {
   });
 
   it('returns 401 without auth', async () => {
-    if (!authEmulatorReady) return;
     const res = await request
       .delete('/api/v1/users/device-token')
       .send({ token: FAKE_TOKEN_A });
@@ -314,13 +272,11 @@ describe('Notification delivery logging', () => {
   const TRIP_ID = 'notif-test-trip-' + Date.now();
 
   beforeAll(async () => {
-    if (!firestoreReady) return;
     await cleanupLogs();
     await cleanupTokens(TEST_UID_1);
   });
 
   it('logs EMULATOR_SKIP when running in emulator mode', async () => {
-    if (!firestoreReady) return;
     // In test environment USE_EMULATOR=true, so FCM send is skipped
     await sendNotificationToUser(
       TEST_UID_1,
@@ -341,7 +297,6 @@ describe('Notification delivery logging', () => {
   });
 
   it('deduplicates by idempotency key — second call with same key is a no-op', async () => {
-    if (!firestoreReady) return;
     const KEY = `test-dedup-${TRIP_ID}`;
 
     await sendNotificationToUser(
@@ -371,7 +326,6 @@ describe('Notification delivery logging', () => {
   });
 
   it('logs NO_TOKENS when user has no registered device tokens (non-emulator path simulated)', async () => {
-    if (!firestoreReady) return;
     // We can verify NO_TOKENS path by checking that when tokens list is empty
     // the function writes NO_TOKENS — this only fires when USE_EMULATOR=false.
     // In test mode it always hits EMULATOR_SKIP first. We verify the token fetch
@@ -390,7 +344,6 @@ describe('Notification delivery logging', () => {
 
 describe('Cross-user notification isolation', () => {
   it('sendNotificationToUser only reads tokens for the specified uid', async () => {
-    if (!firestoreReady) return;
     // Register token for USER_2 only
     await cleanupTokens(TEST_UID_1);
     await cleanupTokens(TEST_UID_2);
@@ -420,12 +373,10 @@ describe('Trip lifecycle notification helpers', () => {
   const TRIP_ID = 'notif-lifecycle-' + Date.now();
 
   beforeAll(async () => {
-    if (!firestoreReady) return;
     await cleanupLogs();
   });
 
   it('notifyTripAccepted writes EMULATOR_SKIP log for passenger', async () => {
-    if (!firestoreReady) return;
     await notifyTripAccepted(TRIP_ID, TEST_UID_1);
 
     const snap = await db
@@ -440,7 +391,6 @@ describe('Trip lifecycle notification helpers', () => {
   });
 
   it('notifyTripCancelled by driver writes EMULATOR_SKIP log for passenger', async () => {
-    if (!firestoreReady) return;
     await notifyTripCancelled(TRIP_ID, 'DRIVER', TEST_UID_1, TEST_UID_2);
 
     const snap = await db
@@ -454,7 +404,6 @@ describe('Trip lifecycle notification helpers', () => {
   });
 
   it('notifyTripCancelled by passenger writes EMULATOR_SKIP log for driver', async () => {
-    if (!firestoreReady) return;
     await notifyTripCancelled(TRIP_ID + '-p', 'PASSENGER', TEST_UID_1, TEST_UID_2);
 
     const snap = await db
@@ -468,7 +417,6 @@ describe('Trip lifecycle notification helpers', () => {
   });
 
   it('notifyTripCancelled with null driverUid for driver-cancel does not throw', async () => {
-    if (!firestoreReady) return;
     await expect(
       notifyTripCancelled(TRIP_ID + '-null', 'DRIVER', TEST_UID_1, null)
     ).resolves.not.toThrow();
@@ -479,7 +427,6 @@ describe('Trip lifecycle notification helpers', () => {
 
 describe('Admin API: notification broadcast', () => {
   it('returns 401 without auth token', async () => {
-    if (!authEmulatorReady) return;
     const res = await request
       .post('/api/v1/admin/notifications/broadcast')
       .send({ title: 'Test', body: 'Test', targetAudience: 'ALL' });
@@ -488,7 +435,6 @@ describe('Admin API: notification broadcast', () => {
   });
 
   it('returns 403 for non-admin user', async () => {
-    if (!authEmulatorReady) return;
     const userToken = await getEmulatorToken(TEST_UID_1);
     const res = await request
       .post('/api/v1/admin/notifications/broadcast')

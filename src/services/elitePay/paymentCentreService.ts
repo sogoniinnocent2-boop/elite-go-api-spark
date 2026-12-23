@@ -5,6 +5,7 @@
  * offered to admins is the audited adjustEliteWalletByAdmin in elitePayService.
  */
 import { db } from '../../config/firebase';
+import { collectAll, ScanCeilingExceeded } from '../firestoreScan';
 import { TOKEN_VALUE_CENTS } from '../pricing/tokenEconomics';
 import { paymentConfirmationOf, paymentRailLabel, paymentRailOf, type PaymentRail } from '../payments/paymentPresentation';
 import { ELITE_PAY_DAILY_TOPUP_CAP_CENTS, ELITE_PAY_TOPUP_PURPOSE, getEliteWallet, listEliteLedger } from './elitePayService';
@@ -47,16 +48,30 @@ const PAYMENT_CATEGORY_RAIL: Record<string, PaymentRail> = {
   TOKEN_RIDE_DEBIT: 'ELITE_PAY',
 };
 
+/** Whole result of one summary query: complete unless it passes the scan ceiling (then the first SCAN_LIMIT rows, flagged). */
+async function readWindow(query: FirebaseFirestore.Query, label: string) {
+  try {
+    const docs = await collectAll(query, { label, ceiling: 50_000 });
+    return { docs, size: docs.length, capped: false };
+  } catch (err) {
+    if (!(err instanceof ScanCeilingExceeded)) throw err;
+    const snap = await query.limit(SCAN_LIMIT).get();
+    return { docs: snap.docs, size: snap.size, capped: true };
+  }
+}
+
 /** Dashboard totals for a period, from the immutable ledgers. */
 export async function paymentCentreSummary(range: DateRange) {
+  // Every row of the period is read (cursor-paginated). Only if a single read passes the ceiling (50 000 rows) does it
+  // fall back to the first ${SCAN_LIMIT} rows and say so through `truncated` — totals are never silently partial.
   const [ledgerSnap, eliteSnap, walletSnap, paystackSnap, refundSnap, withdrawalSnap, shortfallSnap] = await Promise.all([
-    db.collection(LEDGER).where('createdAt', '>=', range.fromMs).where('createdAt', '<=', range.toMs).limit(SCAN_LIMIT).get(),
-    db.collection('elitePayLedger').where('createdAtMs', '>=', range.fromMs).where('createdAtMs', '<=', range.toMs).limit(SCAN_LIMIT).get(),
-    db.collection('elitePayWallets').limit(SCAN_LIMIT).get(),
-    db.collection('paystack_transactions').where('createdAtMs', '>=', range.fromMs).where('createdAtMs', '<=', range.toMs).limit(SCAN_LIMIT).get(),
-    db.collection('trip_refunds').where('createdAt', '>=', range.fromMs).where('createdAt', '<=', range.toMs).limit(SCAN_LIMIT).get(),
-    db.collection('withdrawals').where('requestedAt', '>=', range.fromMs).where('requestedAt', '<=', range.toMs).limit(SCAN_LIMIT).get(),
-    db.collection('trips').where('elitePayShortfallCents', '>', 0).limit(200).get(),
+    readWindow(db.collection(LEDGER).where('createdAt', '>=', range.fromMs).where('createdAt', '<=', range.toMs), 'pc-ledger'),
+    readWindow(db.collection('elitePayLedger').where('createdAtMs', '>=', range.fromMs).where('createdAtMs', '<=', range.toMs), 'pc-elite-ledger'),
+    readWindow(db.collection('elitePayWallets'), 'pc-wallets'),
+    readWindow(db.collection('paystack_transactions').where('createdAtMs', '>=', range.fromMs).where('createdAtMs', '<=', range.toMs), 'pc-paystack'),
+    readWindow(db.collection('trip_refunds').where('createdAt', '>=', range.fromMs).where('createdAt', '<=', range.toMs), 'pc-refunds'),
+    readWindow(db.collection('withdrawals').where('requestedAt', '>=', range.fromMs).where('requestedAt', '<=', range.toMs), 'pc-withdrawals'),
+    readWindow(db.collection('trips').where('elitePayShortfallCents', '>', 0), 'pc-shortfall'),
   ]);
 
   const byRail: Record<PaymentRail, { amountCents: number; count: number }> = {
@@ -139,7 +154,7 @@ export async function paymentCentreSummary(range: DateRange) {
     payouts[key].amountCents += int(w.requestedAmountCents ?? w.amountCents);
   }
 
-  const truncated = [ledgerSnap, eliteSnap, walletSnap, paystackSnap, refundSnap, withdrawalSnap].some((s) => s.size >= SCAN_LIMIT);
+  const truncated = [ledgerSnap, eliteSnap, walletSnap, paystackSnap, refundSnap, withdrawalSnap, shortfallSnap].some((s) => s.capped);
 
   return {
     range,
@@ -344,12 +359,14 @@ async function loadTripRecords(tripId: string) {
   }
   const trip: Doc = { tripId, ...tripSnap.data()! };
   const reference = typeof trip.paymentReference === 'string' ? trip.paymentReference : '';
+  // Trip-scoped ledgers are small; still hard-cap to avoid accidental full scans.
+  const TRIP_LEDGER_MAX = 50;
   const [finSnap, ledgerSnap, eliteSnap, holdSnap, refundSnap, providerSnap] = await Promise.all([
     db.collection('company_trip_financials').doc(tripId).get(),
-    db.collection(LEDGER).where('tripId', '==', tripId).get(),
-    db.collection('elitePayLedger').where('tripId', '==', tripId).get(),
+    db.collection(LEDGER).where('tripId', '==', tripId).limit(TRIP_LEDGER_MAX).get(),
+    db.collection('elitePayLedger').where('tripId', '==', tripId).limit(TRIP_LEDGER_MAX).get(),
     db.collection('elitePayHolds').doc(tripId).get(),
-    db.collection('trip_refunds').where('tripId', '==', tripId).get(),
+    db.collection('trip_refunds').where('tripId', '==', tripId).limit(TRIP_LEDGER_MAX).get(),
     reference ? db.collection('paystack_transactions').doc(reference).get() : Promise.resolve(null),
   ]);
   return {
@@ -407,14 +424,12 @@ export async function getPaymentDetail(tripId: string) {
 /** Per-ride reconciliation for completed rides in a period (newest first). */
 export async function reconciliationReport(range: DateRange, limit = 100) {
   const capped = Math.max(1, Math.min(200, limit));
-  const snap = await db.collection('trips').where('status', '==', 'COMPLETED').orderBy('createdAt', 'desc').limit(capped * 3).get();
-  const ids = snap.docs
-    .filter((d) => {
-      const at = int(d.data().completedAt);
-      return at >= range.fromMs && at <= range.toMs;
-    })
-    .slice(0, capped)
-    .map((d) => d.id);
+  // Every ride completed inside the period (was: newest 3x-limit rides by createdAt, THEN date-filtered, which silently
+  // omitted rides of an older period). Newest first, cut to the requested page.
+  const inRange = (await collectAll(db.collection('trips').where('completedAt', '>=', range.fromMs).where('completedAt', '<=', range.toMs), { label: 'reconciliation-report-trips', ceiling: 50000 }))
+    .filter((d) => d.data().status === 'COMPLETED')
+    .sort((a, b) => int(b.data().completedAt) - int(a.data().completedAt));
+  const ids = inRange.slice(0, capped).map((d) => d.id);
   const rows = [] as Array<Record<string, unknown>>;
   const totals: Record<ReconciliationStatus, number> = { RECONCILED: 0, MISMATCH: 0, PENDING: 0, SHORTFALL: 0, NOT_COMPLETED: 0 };
   for (const id of ids) {
@@ -439,7 +454,7 @@ export async function reconciliationReport(range: DateRange, limit = 100) {
       issues: rec.issues,
     });
   }
-  return { range, rows, totals, count: rows.length };
+  return { range, rows, totals, count: rows.length, totalInRange: inRange.length, truncated: inRange.length > rows.length };
 }
 
 export interface WalletFlag {
@@ -450,11 +465,12 @@ export interface WalletFlag {
 
 /** Wallet detail with activity, top-ups, ride deductions, refunds and integrity / suspicious-activity flags. */
 export async function getWalletDetail(uid: string) {
-  const [wallet, ledger, holdsSnap, topUpSnap, userSnap] = await Promise.all([
+  // Holds and top-ups are read in full (was: arbitrary 100 / 200), because the integrity flags below are computed from them.
+  const [wallet, ledger, holdsDocs, topUpDocs, userSnap] = await Promise.all([
     getEliteWallet(uid),
     listEliteLedger(uid, 200),
-    db.collection('elitePayHolds').where('uid', '==', uid).limit(100).get(),
-    db.collection('paystack_transactions').where('uid', '==', uid).where('purpose', '==', ELITE_PAY_TOPUP_PURPOSE).limit(200).get(),
+    collectAll(db.collection('elitePayHolds').where('uid', '==', uid), { label: 'wallet-detail-holds', ceiling: 50_000 }),
+    collectAll(db.collection('paystack_transactions').where('uid', '==', uid).where('purpose', '==', ELITE_PAY_TOPUP_PURPOSE), { label: 'wallet-detail-topups', ceiling: 50_000 }),
     db.collection('users').doc(uid).get(),
   ]);
   const now = Date.now();
@@ -473,7 +489,7 @@ export async function getWalletDetail(uid: string) {
   }
   if (wallet.availableCents < 0) flags.push({ code: 'NEGATIVE_AVAILABLE', severity: 'CRITICAL', message: 'Available balance is negative.' });
 
-  const topUps = topUpSnap.docs
+  const topUps = topUpDocs
     .map((d): Doc => ({ reference: d.id, ...d.data() }))
     .sort((a, b) => int(b.createdAtMs) - int(a.createdAtMs));
   const recent = topUps.filter((t) => int(t.createdAtMs) >= now - day);
@@ -487,7 +503,7 @@ export async function getWalletDetail(uid: string) {
     flags.push({ code: 'PROVIDER_AMOUNT_MISMATCH', severity: 'WARN', message: 'A top-up was refused because the provider amount did not match the price.' });
   }
 
-  const holds = holdsSnap.docs.map((d): Doc => ({ tripId: d.id, ...d.data() }));
+  const holds = holdsDocs.map((d): Doc => ({ tripId: d.id, ...d.data() }));
   const staleHolds = holds.filter((h) => h.status === 'HELD' && int(h.createdAtMs) > 0 && now - int(h.createdAtMs) > 6 * 60 * 60 * 1000);
   if (staleHolds.length) flags.push({ code: 'LONG_RUNNING_HOLD', severity: 'INFO', message: `${staleHolds.length} hold(s) older than 6 hours.` });
   const shortfalls = holds.filter((h) => int(h.shortfallCents) > 0);

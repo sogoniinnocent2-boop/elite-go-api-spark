@@ -7,6 +7,9 @@ import * as ctrl from '../controllers/growthRewardsController';
 
 const router = Router();
 const growthAdmin = requireRole(['SUPER_ADMIN', 'FOUNDER', 'FINANCE_ADMIN', 'OPERATIONS_ADMIN']);
+// Switching a code off/on or changing its dates is an operations decision; the CSV is a report, so finance may pull it too.
+const referralCodeEditor = requireRole(['SUPER_ADMIN', 'FOUNDER', 'OPERATIONS_ADMIN']);
+const referralCodeReporter = requireRole(['SUPER_ADMIN', 'FOUNDER', 'FINANCE_ADMIN']);
 
 // Driver Growth & Month-End Care
 router.get('/driver/dashboard', authenticate, requireDriver(), ctrl.getDriverDashboard);
@@ -39,6 +42,11 @@ router.get('/admin/campaign-templates', authenticate, growthAdmin, ctrl.adminGet
 router.get('/admin/campaigns', authenticate, growthAdmin, ctrl.adminGetGrowthCampaigns);
 router.post('/admin/campaigns', authenticate, growthAdmin, growthMutationLimiter, ctrl.adminPostGrowthCampaign);
 router.patch('/admin/campaigns/:campaignId', authenticate, growthAdmin, growthMutationLimiter, ctrl.adminPatchGrowthCampaign);
+router.get('/admin/referral-codes', authenticate, growthAdmin, ctrl.adminListReferralCodes);
+router.get('/admin/referral-codes/export.csv', authenticate, referralCodeReporter, ctrl.adminExportReferralCodes);
+router.get('/admin/referral-codes/:code', authenticate, growthAdmin, ctrl.adminGetReferralCode);
+router.post('/admin/referral-codes', authenticate, referralCodeEditor, growthMutationLimiter, ctrl.adminCreateReferralCode);
+router.post('/admin/referral-codes/:code/change', authenticate, referralCodeEditor, growthMutationLimiter, ctrl.adminChangeReferralCode);
 router.get('/admin/liabilities', authenticate, growthAdmin, ctrl.adminGetGrowthLiabilities);
 router.get('/admin/export.csv', authenticate, growthAdmin, ctrl.adminExportGrowthCsv);
 router.post('/admin/transactions/:transactionId/reverse', authenticate, growthAdmin, growthMutationLimiter, ctrl.adminPostReverseTransaction);

@@ -10,11 +10,15 @@
  * Statements are IMMUTABLE. Corrections create a new revised version with an audit trail.
  */
 
-import PDFDocument from 'pdfkit';
+import { scanAll } from './firestoreScan';
+import { renderBrandedPdf, drawAuthenticityBlock, PAGE, CONTENT_WIDTH, formatZAR as pdfZar, fmtDate as pdfDate, fmtDateTime as pdfDateTime } from '../documents/pdfBranding';
+import { BRAND_COLOURS } from '../documents/brandConfig';
+import { reserveDocument, finaliseDocument } from '../documents/documentRegistry';
 import { db } from '../config/firebase';
 import crypto from 'crypto';
-import { getDriverTransactions, LedgerTransaction } from './ledgerService';
+import { getDriverTransactionsInPeriod, LedgerTransaction } from './ledgerService';
 import { sendEmailWithRetry, EmailDeliveryStatus } from './emailService';
+import { renderBrandedEmailHtml } from '../documents/emailLayout';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -247,147 +251,111 @@ function formatDate(ms: number): string {
   });
 }
 
-export async function generateStatementPDF(stmt: DriverStatement, driverName: string): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const doc = new PDFDocument({ size: 'A4', margins: { top: 50, left: 50, right: 50, bottom: 50 } });
-    const chunks: Buffer[] = [];
-    doc.on('data', (c: Buffer) => chunks.push(c));
-    doc.on('end', () => resolve(Buffer.concat(chunks)));
-    doc.on('error', reject);
+export interface PdfIssueInfo {
+  reference: string;
+  version: number;
+  verifyUrl: string | null;
+  issuedAtMs: number;
+}
 
-    const EG_GREEN = '#00E676';
-    const EG_BLACK = '#0A0E0C';
-    const EG_DARK = '#141C17';
+const STATEMENT_TITLES: Record<string, string> = {
+  DAILY: 'Driver daily earnings summary',
+  WEEKLY: 'Driver weekly earnings statement',
+  MONTHLY: 'Driver monthly remittance statement',
+  ANNUAL: 'Driver annual earnings summary',
+};
 
-    // ── Header band ──
-    doc.rect(0, 0, 595, 100).fill(EG_BLACK);
-    doc.fillColor(EG_GREEN).fontSize(22).font('Helvetica-Bold')
-       .text('ELITE GO', 50, 28, { align: 'left' });
-    doc.fillColor('#9DB0A5').fontSize(9).font('Helvetica')
-       .text('THE ELITE CREW (PTY) LTD', 50, 54);
-    doc.fillColor(EG_GREEN).fontSize(9).font('Helvetica-Bold')
-       .text('TEC.EG', 490, 28, { align: 'right', width: 50 });
-    doc.fillColor('#687C70').fontSize(7).font('Helvetica')
-       .text('AUTHORISED PLATFORM', 460, 42, { align: 'right', width: 80 });
+export async function generateStatementPDF(stmt: DriverStatement, driverName: string, issue?: PdfIssueInfo): Promise<Buffer> {
+  const info: PdfIssueInfo = issue ?? { reference: stmt.statementNumber, version: 1, verifyUrl: null, issuedAtMs: stmt.createdAt };
+  const title = STATEMENT_TITLES[stmt.type] ?? 'Driver custom statement';
+  return renderBrandedPdf(
+    { title, kindLabel: 'Earnings statement', reference: info.reference, version: info.version, issuedAtMs: info.issuedAtMs, verifyUrl: info.verifyUrl, approval: 'NOT_APPLICABLE' },
+    (doc) => {
+      const INK = BRAND_COLOURS.ink;
+      const MUTED = BRAND_COLOURS.mutedOnLight;
+      const X = PAGE.marginX;
+      const W = CONTENT_WIDTH;
+      const ensure = (h: number) => {
+        if (doc.y > PAGE.height - PAGE.bottom - h) doc.addPage();
+      };
+      const kv = (label: string, value: string) => {
+        ensure(18);
+        const y = doc.y;
+        doc.fillColor(MUTED).font('Helvetica').fontSize(9).text(label, X, y, { width: 150, lineBreak: false });
+        doc.fillColor(INK).font('Helvetica-Bold').fontSize(9).text(value, X + 155, y, { width: W - 155 });
+        doc.y = Math.max(doc.y, y + 14);
+      };
+      const rule = (colour: string = BRAND_COLOURS.divider) => {
+        doc.moveDown(0.3);
+        doc.strokeColor(colour).lineWidth(0.5).moveTo(X, doc.y).lineTo(X + W, doc.y).stroke();
+        doc.moveDown(0.5);
+      };
+      const heading = (t: string, colour: string = INK) => {
+        ensure(40);
+        doc.fillColor(colour).font('Helvetica-Bold').fontSize(10).text(t, X, doc.y, { width: W });
+        doc.moveDown(0.4);
+      };
+      const money = (label: string, cents: number, negative = false) => {
+        ensure(18);
+        const y = doc.y;
+        const val = negative ? -Math.abs(cents) : cents;
+        doc.fillColor(MUTED).font('Helvetica').fontSize(9).text(label, X, y, { width: W - 130, lineBreak: false });
+        doc.fillColor(val < 0 ? BRAND_COLOURS.danger : INK).font('Helvetica-Bold').text(pdfZar(val), X + W - 120, y, { width: 120, align: 'right', lineBreak: false });
+        doc.y = y + 15;
+      };
 
-    // ── Title ──
-    const title =
-      stmt.type === 'DAILY'
-        ? 'DRIVER DAILY EARNINGS SUMMARY'
-        : stmt.type === 'WEEKLY'
-          ? 'DRIVER WEEKLY EARNINGS STATEMENT'
-          : stmt.type === 'MONTHLY'
-            ? 'DRIVER MONTHLY REMITTANCE STATEMENT'
-            : stmt.type === 'ANNUAL'
-              ? 'DRIVER ANNUAL EARNINGS SUMMARY'
-              : 'DRIVER CUSTOM STATEMENT';
-    doc.fillColor(EG_BLACK).rect(0, 100, 595, 36).fill(EG_GREEN);
-    doc.fillColor(EG_BLACK).fontSize(12).font('Helvetica-Bold')
-       .text(title, 50, 112, { align: 'center', width: 495 });
+      doc.fillColor(INK).font('Helvetica-Bold').fontSize(14).text(title.charAt(0).toUpperCase() + title.slice(1), X, doc.y, { width: W });
+      doc.moveDown(0.6);
+      kv('Statement number', stmt.statementNumber);
+      kv('Driver', driverName);
+      kv('Period', `${pdfDate(stmt.periodStart)} to ${pdfDate(stmt.periodEnd)}`);
+      kv('Generated', pdfDateTime(stmt.createdAt));
+      if (stmt.isRevised) {
+        doc.fillColor(BRAND_COLOURS.warning).font('Helvetica-Bold').fontSize(9).text('REVISED STATEMENT: replaces an earlier version for this period.', X, doc.y + 2, { width: W });
+        doc.moveDown(0.5);
+      }
+      rule(BRAND_COLOURS.primaryGreen);
 
-    // ── Statement meta ──
-    doc.fillColor(EG_BLACK).fontSize(9).font('Helvetica');
-    let y = 150;
-    const col1 = 50, col2 = 300;
+      heading('Earnings summary');
+      money(`Gross trip earnings (${stmt.tripCount} trip${stmt.tripCount !== 1 ? 's' : ''})`, stmt.grossEarningsCents);
+      money('Platform commission deducted', stmt.commissionCents, true);
+      money('Tips received', stmt.tipsCents);
+      if (stmt.adjustmentsCents !== 0) money('Adjustments', stmt.adjustmentsCents);
+      if (stmt.reversalsCents !== 0) money('Reversals', stmt.reversalsCents);
+      rule();
+      ensure(24);
+      const ny = doc.y;
+      doc.fillColor(INK).font('Helvetica-Bold').fontSize(10).text('Net earnings', X, ny, { width: 200, lineBreak: false });
+      doc.fillColor(BRAND_COLOURS.greenOnLight).text(pdfZar(stmt.netEarningsCents), X + W - 150, ny, { width: 150, align: 'right', lineBreak: false });
+      doc.y = ny + 22;
 
-    function row(label: string, value: string, indent = col1) {
-      doc.fillColor('#687C70').font('Helvetica').text(label, indent, y, { width: 180 });
-      doc.fillColor(EG_BLACK).font('Helvetica-Bold').text(value, indent + 185, y);
-      y += 16;
+      if (stmt.cashCommissionOwedCents > 0) {
+        rule();
+        heading('Cash trip obligations', BRAND_COLOURS.warning);
+        money('Cash commission owed to Elite Go', stmt.cashCommissionOwedCents);
+      }
+
+      rule();
+      heading('Withdrawals');
+      money('Cash-out withdrawals', stmt.withdrawalsCents, true);
+      if (stmt.withdrawalFeesCents > 0) money('Early cash-out fees', stmt.withdrawalFeesCents, true);
+
+      rule(BRAND_COLOURS.primaryGreen);
+      ensure(60);
+      heading('Balance');
+      money('Opening balance (period start, no wallet snapshot)', stmt.openingBalanceCents);
+      money('Closing balance (period activity only)', stmt.closingBalanceCents);
+
+      rule();
+      ensure(70);
+      doc.fillColor(MUTED).font('Helvetica').fontSize(7.5).text(
+        'This is a Driver Earnings Statement, not an employee payslip. It does not establish the driver’s legal employment classification. ' +
+          'The Elite Go operating disc is platform identification only and does not replace any government-issued operating licence.',
+        X, doc.y, { width: W }
+      );
+      drawAuthenticityBlock(doc, { title, kindLabel: 'Earnings statement', reference: info.reference, version: info.version, issuedAtMs: info.issuedAtMs, verifyUrl: info.verifyUrl, approval: 'NOT_APPLICABLE' });
     }
-
-    row('Statement Number:', stmt.statementNumber);
-    row('Driver:', driverName);
-    row('Period:', `${formatDate(stmt.periodStart)} – ${formatDate(stmt.periodEnd)}`);
-    row('Generated:', formatDate(stmt.createdAt) + ` (${new Date(stmt.createdAt).toISOString()})`);
-    if (stmt.isRevised) {
-      doc.fillColor('#F59E0B').fontSize(9).font('Helvetica-Bold')
-         .text('★ REVISED STATEMENT', 50, y);
-      y += 16;
-    }
-
-    // ── Divider ──
-    y += 4;
-    doc.strokeColor(EG_GREEN).lineWidth(0.5).moveTo(50, y).lineTo(545, y).stroke();
-    y += 12;
-
-    // ── Earnings summary ──
-    doc.fillColor(EG_BLACK).fontSize(10).font('Helvetica-Bold').text('EARNINGS SUMMARY', 50, y);
-    y += 16;
-
-    function moneyRow(label: string, cents: number, isNegative = false) {
-      doc.fillColor('#687C70').fontSize(9).font('Helvetica').text(label, 50, y, { width: 320 });
-      const val = isNegative ? -Math.abs(cents) : cents;
-      doc.fillColor(val < 0 ? '#EF4444' : EG_BLACK).font('Helvetica-Bold')
-         .text(formatZAR(val), 370, y, { align: 'right', width: 175 });
-      y += 14;
-    }
-
-    moneyRow(`Gross Trip Earnings (${stmt.tripCount} trip${stmt.tripCount !== 1 ? 's' : ''})`, stmt.grossEarningsCents);
-    moneyRow('Platform Commission Deducted', stmt.commissionCents, true);
-    moneyRow('Tips Received', stmt.tipsCents);
-    if (stmt.adjustmentsCents !== 0) moneyRow('Adjustments', stmt.adjustmentsCents);
-    if (stmt.reversalsCents !== 0) moneyRow('Reversals', stmt.reversalsCents);
-
-    y += 4;
-    doc.strokeColor('#2A3C31').lineWidth(0.3).moveTo(50, y).lineTo(545, y).stroke();
-    y += 6;
-    doc.fillColor(EG_BLACK).fontSize(10).font('Helvetica-Bold').text('Net Earnings', 50, y);
-    doc.fillColor(EG_GREEN).fontSize(10).font('Helvetica-Bold')
-       .text(formatZAR(stmt.netEarningsCents), 370, y, { align: 'right', width: 175 });
-    y += 20;
-
-    // ── Cash obligations ──
-    if (stmt.cashCommissionOwedCents > 0) {
-      doc.strokeColor(EG_GREEN).lineWidth(0.5).moveTo(50, y).lineTo(545, y).stroke();
-      y += 10;
-      doc.fillColor('#F59E0B').fontSize(10).font('Helvetica-Bold').text('CASH TRIP OBLIGATIONS', 50, y);
-      y += 14;
-      moneyRow('Cash Commission Owed to Elite Go', stmt.cashCommissionOwedCents);
-      y += 4;
-    }
-
-    // ── Withdrawals ──
-    doc.strokeColor('#2A3C31').lineWidth(0.3).moveTo(50, y).lineTo(545, y).stroke();
-    y += 10;
-    doc.fillColor(EG_BLACK).fontSize(10).font('Helvetica-Bold').text('WITHDRAWALS', 50, y);
-    y += 14;
-    moneyRow('Cash-Out Withdrawals', stmt.withdrawalsCents, true);
-    if (stmt.withdrawalFeesCents > 0) moneyRow('Early Cash-Out Fees', stmt.withdrawalFeesCents, true);
-
-    // ── Balance ──
-    y += 8;
-    doc.strokeColor(EG_GREEN).lineWidth(0.5).moveTo(50, y).lineTo(545, y).stroke();
-    y += 10;
-    doc.rect(50, y, 495, 40).fill(EG_DARK);
-    doc.fillColor('#9DB0A5').fontSize(9).font('Helvetica').text('Opening (period start — no wallet snapshot)', 60, y + 6);
-    doc.fillColor('#F0F5F2').font('Helvetica-Bold').text(formatZAR(stmt.openingBalanceCents), 170, y + 6, { align: 'right', width: 110 });
-    doc.fillColor('#9DB0A5').font('Helvetica').text('Closing (period activity only)', 310, y + 6);
-    const closing = stmt.closingBalanceCents;
-    doc.fillColor(closing >= 0 ? EG_GREEN : '#EF4444').font('Helvetica-Bold')
-       .text(formatZAR(closing), 420, y + 6, { align: 'right', width: 110 });
-    y += 60;
-
-    // ── Legal disclaimer ──
-    doc.strokeColor('#2A3C31').lineWidth(0.3).moveTo(50, y).lineTo(545, y).stroke();
-    y += 10;
-    doc.fillColor('#687C70').fontSize(7).font('Helvetica')
-       .text(
-         'This is a Driver Earnings Statement, not an employee payslip. The driver\'s legal employment ' +
-         'classification has not been established by this document. Elite Go operating disc is platform ' +
-         'identification only and does not substitute for government-issued operating licences.',
-         50, y, { width: 495, align: 'left' }
-       );
-
-    // ── Footer ──
-    doc.fillColor(EG_BLACK).rect(0, 780, 595, 62).fill(EG_BLACK);
-    doc.fillColor('#687C70').fontSize(7).font('Helvetica')
-       .text('Elite Go — The Elite Crew (Pty) Ltd  |  TEC.EG  |  Authorised Platform', 50, 788, { align: 'center', width: 495 });
-    doc.fillColor('#2A3C31').fontSize(7).font('Helvetica')
-       .text(`Statement ID: ${stmt.statementId}  |  Generated: ${new Date(stmt.createdAt).toISOString()}`, 50, 800, { align: 'center', width: 495 });
-
-    doc.end();
-  });
+  );
 }
 
 // ─── Generate and persist statement ──────────────────────────────────────────
@@ -413,7 +381,8 @@ export async function generateStatement(
     .filter((s) => !s.supersededBy)
     .sort((a, b) => b.createdAt - a.createdAt)[0];
 
-  const allTransactions = await getDriverTransactions(driverUid, 500);
+  // EVERY ledger row of the period (was: newest 500 rows of all time, so a busy driver's statement silently under-reported).
+  const allTransactions = await getDriverTransactionsInPeriod(driverUid, periodStart, periodEnd);
   const figures = calculateStatementFigures(allTransactions, periodStart, periodEnd);
   if (current && !needsOpenPeriodRevision(current, figures)) return current;
 
@@ -440,8 +409,25 @@ export async function generateStatement(
     auditRef: `STMT-${statementId.slice(0, 8).toUpperCase()}`,
   };
 
+  // Reserve the document reference + verification token first: the QR inside the PDF carries the token.
+  const reservation = await reserveDocument({
+    kind: 'STATEMENT',
+    title: stmt.statementNumber,
+    ownerUid: driverUid,
+    supersedesDocId: (current as (DriverStatement & { documentId?: string }) | undefined)?.documentId ?? null,
+    source: { collection: 'driverStatements', id: statementId, field: 'pdfBase64' },
+    nowMs: stmt.createdAt,
+  });
+  (stmt as DriverStatement & { documentId?: string; documentReference?: string }).documentId = reservation.docId;
+  (stmt as DriverStatement & { documentId?: string; documentReference?: string }).documentReference = reservation.reference;
+
   // Generate PDF
-  const pdfBuffer = await generateStatementPDF(stmt, driverName);
+  const pdfBuffer = await generateStatementPDF(stmt, driverName, {
+    reference: reservation.reference,
+    version: reservation.version,
+    verifyUrl: reservation.verifyUrl,
+    issuedAtMs: reservation.issuedAtMs,
+  });
   stmt.pdfBase64 = pdfBuffer.toString('base64');
 
   const batch = db.batch();
@@ -453,6 +439,8 @@ export async function generateStatement(
     });
   }
   await batch.commit();
+  // Bind the final bytes (hash). If this fails the document stays "awaiting verification", which is the truth.
+  await finaliseDocument(reservation.docId, pdfBuffer).catch((e) => console.error('[statement] document finalise failed', reservation.reference, e?.message));
 
   if (driverEmail) {
     await emailStatementToDriver(stmt, driverEmail, driverName, pdfBuffer);
@@ -503,6 +491,17 @@ export async function emailStatementToDriver(
       `(${stmt.statementNumber}) for ${periodLabel}.\n\n` +
       `This is a driver earnings statement, not an employee payslip.\n\n` +
       `— Elite Go / The Elite Crew (Pty) Ltd`,
+    category: 'TRANSACTIONAL',
+    htmlBody: renderBrandedEmailHtml({
+      heading: `Your ${stmt.type === 'WEEKLY' ? 'weekly' : 'monthly'} earnings statement`,
+      category: 'TRANSACTIONAL',
+      preheader: `Statement ${stmt.statementNumber} is attached`,
+      reference: `Statement ${stmt.statementNumber}`,
+      bodyText:
+        `Dear ${driverName},\n\n` +
+        `Your Elite Go ${stmt.type.toLowerCase()} earnings statement (${stmt.statementNumber}) for ${periodLabel} is attached as a PDF.\n\n` +
+        `This is a driver earnings statement, not an employee payslip.`,
+    }),
     attachments: [
       {
         filename: `statement-${stmt.statementNumber}.pdf`,
@@ -555,20 +554,39 @@ export async function getDriverStatements(
   type?: StatementType,
   limitN = 24
 ): Promise<DriverStatement[]> {
-  let q = db
-    .collection('driverStatements')
-    .where('driverUid', '==', driverUid)
-    .orderBy('periodStart', 'desc')
-    .limit(limitN);
-
-  if (type) {
-    // Firestore doesn't allow combining where() after orderBy on different fields without an index
-    // so we filter client-side for type
+  // Walk the driver's statements newest-first until `limitN` matching ones are found. (Was: newest limitN of ALL types, then
+  // filtered by type client-side, so asking for MONTHLY could return fewer than exist, or none, when weekly ones crowd the page.)
+  const pageSize = Math.max(limitN, 50);
+  try {
+    const base = db.collection('driverStatements').where('driverUid', '==', driverUid).orderBy('periodStart', 'desc');
+    const out: DriverStatement[] = [];
+    let cursor: FirebaseFirestore.QueryDocumentSnapshot | undefined;
+    for (;;) {
+      const page = await (cursor ? base.startAfter(cursor) : base).limit(pageSize).get();
+      for (const d of page.docs) {
+        const s = d.data() as DriverStatement;
+        if (s.supersededBy) continue;
+        if (type && s.type !== type) continue;
+        out.push(s);
+        if (out.length >= limitN) return out;
+      }
+      if (page.docs.length < pageSize) return out;
+      cursor = page.docs[page.docs.length - 1];
+    }
+  } catch (err: any) {
+    // Staging/prod can briefly miss the composite index (driverUid + periodStart). Fall back to
+    // equality-only fetch + in-memory sort so the driver app is not blank ("No statements available").
+    const code = String(err?.code || '');
+    const msg = String(err?.message || '');
+    if (code !== '9' && !/FAILED_PRECONDITION|requires an index/i.test(msg)) throw err;
+    console.warn('[statements] composite index missing; using in-memory periodStart sort', { driverUid, type });
+    const snap = await db.collection('driverStatements').where('driverUid', '==', driverUid).limit(200).get();
+    return snap.docs
+      .map((d) => d.data() as DriverStatement)
+      .filter((s) => !s.supersededBy && (!type || s.type === type))
+      .sort((a, b) => Number(b.periodStart || 0) - Number(a.periodStart || 0))
+      .slice(0, limitN);
   }
-
-  const snap = await q.get();
-  const stmts = snap.docs.map((d) => d.data() as DriverStatement).filter((s) => !s.supersededBy);
-  return type ? stmts.filter((s) => s.type === type) : stmts;
 }
 
 /**
@@ -580,13 +598,15 @@ export async function runAutomatedStatementsTick(nowMs = Date.now()): Promise<{
   driversChecked: number;
   weeklyGenerated: number;
   monthlyGenerated: number;
+  /** Drivers whose statement could not be produced this tick (they are retried on the next tick). */
+  failed: number;
 }> {
   const offset = 2 * 60 * 60 * 1000;
   const jozi = new Date(nowMs + offset);
   const runWeekly = jozi.getUTCDay() === 4; // Thursday
   const runMonthly = jozi.getUTCDate() === 1; // 1st of month
   if (!runWeekly && !runMonthly) {
-    return { driversChecked: 0, weeklyGenerated: 0, monthlyGenerated: 0 };
+    return { driversChecked: 0, weeklyGenerated: 0, monthlyGenerated: 0, failed: 0 };
   }
 
   const todayMidnightMs =
@@ -599,30 +619,42 @@ export async function runAutomatedStatementsTick(nowMs = Date.now()): Promise<{
   const prevMonthEnd =
     Date.UTC(jozi.getUTCFullYear(), jozi.getUTCMonth(), 1, 0, 0, 0) - offset;
 
-  const driversSnap = await db.collection('users').where('role', '==', 'DRIVER').limit(500).get();
   let driversChecked = 0;
   let weeklyGenerated = 0;
   let monthlyGenerated = 0;
+  let failed = 0;
 
-  for (let i = 0; i < driversSnap.docs.length; i += 10) {
-    await Promise.all(
-      driversSnap.docs.slice(i, i + 10).map(async (doc) => {
-        const u = doc.data() ?? {};
-        if (u.verificationStatus !== 'APPROVED' || u.status === 'SUSPENDED') return;
-        driversChecked += 1;
-        const name = String(u.fullName || u.displayName || 'Elite Driver');
-        const email = typeof u.email === 'string' && u.email.includes('@') ? u.email : null;
-        if (runWeekly) {
-          await generateStatement(doc.id, 'WEEKLY', weeklyStart, weeklyEnd, name, email).catch(() => {});
-          weeklyGenerated += 1;
-        }
-        if (runMonthly) {
-          await generateStatement(doc.id, 'MONTHLY', prevMonthStart, prevMonthEnd, name, email).catch(() => {});
-          monthlyGenerated += 1;
-        }
-      })
-    );
-  }
+  const handleDriver = async (doc: FirebaseFirestore.QueryDocumentSnapshot) => {
+    const u = doc.data() ?? {};
+    if (u.verificationStatus !== 'APPROVED' || u.status === 'SUSPENDED') return;
+    driversChecked += 1;
+    const name = String(u.fullName || u.displayName || 'Elite Driver');
+    const email = typeof u.email === 'string' && u.email.includes('@') ? u.email : null;
+    if (runWeekly) {
+      // A failed statement is COUNTED as failed (it used to be counted as generated).
+      const ok = await generateStatement(doc.id, 'WEEKLY', weeklyStart, weeklyEnd, name, email).then(() => true, (e) => { console.error('[statements] weekly failed', doc.id, e?.message); return false; });
+      if (ok) weeklyGenerated += 1; else failed += 1;
+    }
+    if (runMonthly) {
+      const ok = await generateStatement(doc.id, 'MONTHLY', prevMonthStart, prevMonthEnd, name, email).then(() => true, (e) => { console.error('[statements] monthly failed', doc.id, e?.message); return false; });
+      if (ok) monthlyGenerated += 1; else failed += 1;
+    }
+  };
 
-  return { driversChecked, weeklyGenerated, monthlyGenerated };
+  // EVERY driver is considered (cursor-paginated). A fixed cap here would silently leave later drivers without statements.
+  let pending: FirebaseFirestore.QueryDocumentSnapshot[] = [];
+  await scanAll(
+    db.collection('users').where('role', '==', 'DRIVER'),
+    async (doc) => {
+      pending.push(doc);
+      if (pending.length >= 10) {
+        const run = pending;
+        pending = [];
+        await Promise.all(run.map(handleDriver));
+      }
+    },
+    { label: 'statements:drivers' }
+  );
+  await Promise.all(pending.map(handleDriver));
+  return { driversChecked, weeklyGenerated, monthlyGenerated, failed };
 }

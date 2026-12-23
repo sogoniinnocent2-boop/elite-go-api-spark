@@ -6,6 +6,7 @@ import {
   validateCardEligibilityForTrip,
 } from '../src/services/cardPaymentEligibilityService';
 import { createTripRequest, cancelTripTrusted } from '../src/services/tripLifecycle';
+import { requireFirestoreEmulator } from './helpers/requireEmulator';
 
 const PREFIX = `card_drv_${Date.now()}`;
 const passenger = `${PREFIX}_pax`;
@@ -29,6 +30,7 @@ async function createQuoteForPassenger(uid: string) {
 
 describe('Card payment zero-balance prevention & Driver passenger card', () => {
   beforeAll(async () => {
+    await requireFirestoreEmulator('cardPaymentAndDriverCard.test.ts');
     await db.collection('users').doc(passenger).set({
       role: 'PASSENGER',
       accountStatus: 'ACTIVE',
@@ -159,11 +161,6 @@ describe('Card payment zero-balance prevention & Driver passenger card', () => {
       .get('/api/v1/payments/cards?fareCents=5000')
       .set('Authorization', `Bearer mock-token-${passenger}`);
 
-    if (res.status === 500) {
-      console.warn('Skipping; emulator offline');
-      return;
-    }
-
     expect(res.status).toBe(200);
     expect(res.body.balanceCheckMode).toBe('PROVIDER_AUTHORIZATION');
     expect(res.body.canReadLiveBankBalance).toBe(false);
@@ -178,10 +175,6 @@ describe('Card payment zero-balance prevention & Driver passenger card', () => {
 
   test('blocks R0.00 card, low-balance card, expired card, declined card, and cross-user card on both validate and POST /trips', async () => {
     const quote = await createQuoteForPassenger(passenger);
-    if (quote.status === 500) {
-      console.warn('Skipping; emulator offline');
-      return;
-    }
     expect(quote.status).toBe(201);
     const fareQuoteId = quote.body.quoteId as string;
 
@@ -334,10 +327,7 @@ describe('Card payment zero-balance prevention & Driver passenger card', () => {
     expect(elig.paymentStatus).toBe('PAYSTACK_AUTHORIZED');
 
     const quote = await createQuoteForPassenger(passenger);
-    if (quote.status === 500) {
-      console.warn('Skipping; emulator offline');
-      return;
-    }
+    expect(quote.status).toBe(201);
     const idem = `${PREFIX}_auth_trip_${Date.now()}`;
     const created = await createTripRequest({
       passengerUid: passenger,

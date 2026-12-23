@@ -1,15 +1,25 @@
 import { createHmac } from 'crypto';
-import { verifyPaystackSignature, resolvePaystackMode } from '../src/platform/paystackProvider';
+import {
+  verifyPaystackSignature,
+  verifyPaystackWebhookRequest,
+  resolvePaystackMode,
+} from '../src/platform/paystackProvider';
 
-/** Pure semantics for webhook success / fail / cancel / duplicate without Firestore. */
+/**
+ * Pure semantics for webhook success / fail / cancel / duplicate without Firestore.
+ * Mirror paymentWebhookController: a success *claim* still requires Paystack verify API
+ * before paid=true is persisted — never trust redirect or unsigned payload alone.
+ */
 
 function classifyPaystackEvent(payload: {
   event?: string;
   data?: { status?: string; reference?: string; amount?: number; id?: string };
 }): {
-  paid: boolean;
+  claimsSuccess: boolean;
+  requiresProviderVerify: boolean;
   abandoned: boolean;
   failed: boolean;
+  pending: boolean;
   reference: string | null;
   eventId: string;
 } {
@@ -17,11 +27,24 @@ function classifyPaystackEvent(payload: {
   const data = payload.data || {};
   const reference = String(data.reference || '').trim() || null;
   const providerStatus = String(data.status || '').toLowerCase();
-  const paid = event === 'charge.success' || providerStatus === 'success';
+  const claimsSuccess = event === 'charge.success' || providerStatus === 'success';
   const abandoned = providerStatus === 'abandoned' || event === 'charge.abandoned';
-  const failed = !paid && !abandoned && (providerStatus === 'failed' || event === 'charge.failed');
+  const pending =
+    !claimsSuccess &&
+    !abandoned &&
+    (providerStatus === 'pending' || providerStatus === 'ongoing' || providerStatus === 'processing');
+  const failed =
+    !claimsSuccess && !abandoned && !pending && (providerStatus === 'failed' || event === 'charge.failed');
   const eventId = String(payload.data?.id || `${event}:${reference || 'none'}`);
-  return { paid, abandoned, failed, reference, eventId };
+  return {
+    claimsSuccess,
+    requiresProviderVerify: claimsSuccess,
+    abandoned,
+    failed,
+    pending,
+    reference,
+    eventId,
+  };
 }
 
 describe('paystack webhook semantics', () => {
@@ -30,12 +53,13 @@ describe('paystack webhook semantics', () => {
     process.env = { ...prev };
   });
 
-  it('classifies charge.success as paid', () => {
+  it('classifies charge.success as success-claim requiring provider verify (not auto-paid)', () => {
     const c = classifyPaystackEvent({
       event: 'charge.success',
       data: { status: 'success', reference: 'EG_1', amount: 15000, id: 'evt_1' },
     });
-    expect(c.paid).toBe(true);
+    expect(c.claimsSuccess).toBe(true);
+    expect(c.requiresProviderVerify).toBe(true);
     expect(c.abandoned).toBe(false);
     expect(c.failed).toBe(false);
     expect(c.reference).toBe('EG_1');
@@ -46,7 +70,7 @@ describe('paystack webhook semantics', () => {
       event: 'charge.abandoned',
       data: { status: 'abandoned', reference: 'EG_2' },
     });
-    expect(c.paid).toBe(false);
+    expect(c.claimsSuccess).toBe(false);
     expect(c.abandoned).toBe(true);
   });
 
@@ -55,8 +79,17 @@ describe('paystack webhook semantics', () => {
       event: 'charge.failed',
       data: { status: 'failed', reference: 'EG_3' },
     });
-    expect(c.paid).toBe(false);
+    expect(c.claimsSuccess).toBe(false);
     expect(c.failed).toBe(true);
+  });
+
+  it('classifies pending / ongoing', () => {
+    const c = classifyPaystackEvent({
+      event: 'charge.pending',
+      data: { status: 'ongoing', reference: 'EG_P' },
+    });
+    expect(c.pending).toBe(true);
+    expect(c.claimsSuccess).toBe(false);
   });
 
   it('duplicate event ids are stable for idempotency keys', () => {
@@ -71,13 +104,16 @@ describe('paystack webhook semantics', () => {
     expect(a.eventId).toBe(b.eventId);
   });
 
-  it('rejects unsigned webhook bodies', () => {
+  it('rejects unsigned webhook bodies (legacy + unified)', () => {
     process.env.PAYSTACK_SECRET_KEY = 'sk_test_unit';
+    delete process.env.PAYSTACK_WEBHOOK_SECRET;
     const body = JSON.stringify({ event: 'charge.success' });
     expect(verifyPaystackSignature(body, undefined).ok).toBe(false);
     expect(verifyPaystackSignature(body, 'nope').ok).toBe(false);
+    expect(verifyPaystackWebhookRequest(body, {}).ok).toBe(false);
     const sig = createHmac('sha512', 'sk_test_unit').update(body).digest('hex');
     expect(verifyPaystackSignature(body, sig).ok).toBe(true);
+    expect(verifyPaystackWebhookRequest(body, { 'x-paystack-signature': sig }).ok).toBe(true);
   });
 
   it('never treats sk_live as callable while LIVE gate is false', () => {

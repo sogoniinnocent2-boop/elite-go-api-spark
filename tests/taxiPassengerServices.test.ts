@@ -1,12 +1,16 @@
 import { createMemoryDb } from '../src/taxi/db';
+import { seedCompliantTaxiOperator } from './helpers/taxiCompliant';
 import { COL } from '../src/taxi/engine';
 import { paymentLabel } from '../src/taxi/domain';
 import * as passenger from '../src/taxi/passengerServices';
+import * as schoolSafe from '../src/taxi/schoolSafeguarding';
+import { employerConsentBody, guardianConsentBody } from './helpers/schoolConsent';
 
 const TRAVEL_DATE = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
-function departure(operatorUid: string) {
+function departure(operatorUid: string, vehicleId = `veh-${operatorUid}`) {
   return {
+    vehicleId,
     departureId: 'dep_local',
     serviceType: 'LOCAL',
     status: 'PUBLISHED',
@@ -28,6 +32,7 @@ function departure(operatorUid: string) {
 describe('local taxi requests', () => {
   it('keeps a request unconfirmed until the driver accepts, then blocks extra seats', async () => {
     const db = createMemoryDb();
+    await seedCompliantTaxiOperator(db, 'driver-1', { services: ['LOCAL'] });
     await db.set(COL.departures, 'dep_local', departure('driver-1'));
     const first = await passenger.createLocalRequest(db, 'passenger-a', {
       departureId: 'dep_local',
@@ -74,6 +79,7 @@ describe('school and work contracts', () => {
       grade: 'Grade 4',
       pickupArea: 'Boitekong',
       dropoffArea: 'Boitekong Primary',
+      ...guardianConsentBody,
     });
     expect(await passenger.myLearners(db, 'parent-2')).toHaveLength(0);
     await expect(passenger.createSchoolRequest(db, 'parent-1', { plan: 'WEEKLY' })).rejects.toMatchObject({
@@ -115,17 +121,21 @@ describe('school and work contracts', () => {
     const manifest = await passenger.schoolDailyManifest(db, 'driver-1', absenceDate);
     expect(manifest.absent).toHaveLength(1);
     expect(manifest.learners.find((row: any) => row.contractId === proposed.contractId)).toBeUndefined();
+    const pickupPin = await schoolSafe.issueSchoolDailyPin(db, 'parent-1', proposed.contractId, { event: 'PICKUP' });
     await expect(
       passenger.recordSchoolAttendance(db, 'driver-1', proposed.contractId, { event: 'PICKUP', code: 'WRONG' })
     ).rejects.toMatchObject({ code: 'BAD_CODE' });
     const attendance = await passenger.recordSchoolAttendance(db, 'driver-1', proposed.contractId, {
       event: 'PICKUP',
-      code: confirmed.pickupCode,
+      code: pickupPin.pin,
     });
     expect(attendance.event).toBe('PICKUP');
     const history = await passenger.schoolContractHistory(db, 'parent-1', proposed.contractId);
     expect(history.attendance).toHaveLength(1);
     expect(history.absences).toHaveLength(1);
+    await expect(passenger.confirmSchoolPayment(db, 'parent-1', proposed.contractId, 'CASH-WEEK-1')).rejects.toMatchObject({
+      code: 'NOT_YOUR_CONTRACT',
+    });
     const paid = await passenger.confirmSchoolPayment(db, 'driver-1', proposed.contractId, 'CASH-WEEK-1');
     expect(paid.paymentLabel).toBe(paymentLabel('PAID_OPERATOR_CONFIRMED'));
     expect(paid.independentlyVerified).toBe(false);
@@ -141,6 +151,7 @@ describe('school and work contracts', () => {
     const employer = await passenger.saveEmployer(db, 'employee-1', {
       businessName: 'Elite Crew',
       registrationNumber: '2020/123456/07',
+      ...employerConsentBody,
     });
     expect(await passenger.myEmployers(db, 'employee-1')).toHaveLength(1);
     expect(await passenger.myEmployers(db, 'stranger')).toHaveLength(0);

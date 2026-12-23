@@ -136,6 +136,12 @@ describe('Verification studio — registration documents count toward mandatory 
       idDocumentPath: `driver_documents/${uid}/id_document.jpg`,
       selfiePath: `driver_documents/${uid}/selfie.jpg`,
       licenceInfo: { licenceDocumentPath: `driver_documents/${uid}/licence.pdf`, prdpDocumentPath: '' },
+      // Account approval alone is not document approval — individual review slots required.
+      documentReview: {
+        selfie: { status: 'APPROVED' },
+        identity: { status: 'APPROVED' },
+        licence: { status: 'APPROVED' },
+      },
     });
     const result = await listVerificationStudio(uid);
     for (const name of ['IDENTITY_DOCUMENT', 'SELFIE', 'LICENCE']) {
@@ -145,7 +151,14 @@ describe('Verification studio — registration documents count toward mandatory 
   });
 
   it('keeps registration uploads pending while the driver is not approved', async () => {
-    await db.collection('users').doc(uid).update({ verificationStatus: 'PENDING' });
+    await db.collection('users').doc(uid).update({
+      verificationStatus: 'PENDING',
+      documentReview: {
+        selfie: { status: 'PENDING_REVIEW' },
+        identity: { status: 'PENDING_REVIEW' },
+        licence: { status: 'PENDING_REVIEW' },
+      },
+    });
     const result = await listVerificationStudio(uid);
     expect(slot(result, 'SELFIE')).toMatchObject({ status: 'UPLOADED', reviewStatus: 'PENDING_REVIEW' });
   });

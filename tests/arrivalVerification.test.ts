@@ -9,6 +9,7 @@ import {
 } from '../src/services/arrivalVerification';
 import { hashPickupPin } from '../src/services/tripLifecycle';
 import { seedCompliantEliteDriver } from './fixtures/eliteDriver';
+import { requireFirestoreEmulator } from './helpers/requireEmulator';
 
 const PICKUP = { address: 'Sandton City', latitude: -26.1076, longitude: 28.0567 };
 const NOW = 1_800_000_000_000;
@@ -114,19 +115,10 @@ describe('evaluateArrival (pure)', () => {
 });
 
 describe('Arrival verification API (emulator)', () => {
-  let ready = false;
   const run = `arr${Date.now().toString(36)}`;
 
   beforeAll(async () => {
-    try {
-      await Promise.race([
-        db.collection('_health').doc('arrivalVerification').set({ at: Date.now() }, { merge: true }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('firestore-timeout')), 4000)),
-      ]);
-      ready = true;
-    } catch {
-      console.warn('[arrivalVerification.test] Firestore emulator unavailable; API flows skipped.');
-    }
+    await requireFirestoreEmulator('arrivalVerification.test.ts');
   });
 
   // Seeds an ACCEPTED live trip directly (create/accept are covered by tripLifecycle.test) so this
@@ -172,7 +164,6 @@ describe('Arrival verification API (emulator)', () => {
   }
 
   test('no GPS → 409 with reason; trip stays ACCEPTED with no waiting clock', async () => {
-    if (!ready) return;
     const { tripId, driver } = await acceptedTrip('nogps');
     const res = await arrive(tripId, driver);
     expect(res.status).toBe(409);
@@ -185,7 +176,6 @@ describe('Arrival verification API (emulator)', () => {
   });
 
   test('far GPS → 409 with distance; client-written driverLocation cannot spoof arrival', async () => {
-    if (!ready) return;
     const { tripId, driver } = await acceptedTrip('far');
     expect((await ping(tripId, driver, -26.1, 28.07)).status).toBe(200);
     // Simulate a direct client write of driverLocation at pickup (allowed by rules) — must be ignored.
@@ -200,7 +190,6 @@ describe('Arrival verification API (emulator)', () => {
   });
 
   test('inaccurate GPS → 409 GPS_ACCURACY_TOO_LOW', async () => {
-    if (!ready) return;
     const { tripId, driver } = await acceptedTrip('acc');
     expect((await ping(tripId, driver, PICKUP.latitude, PICKUP.longitude, 60)).status).toBe(200);
     const res = await arrive(tripId, driver);
@@ -209,7 +198,6 @@ describe('Arrival verification API (emulator)', () => {
   });
 
   test('stale GPS → 409 GPS_STALE', async () => {
-    if (!ready) return;
     const { tripId, driver } = await acceptedTrip('stale');
     expect((await ping(tripId, driver, PICKUP.latitude, PICKUP.longitude)).status).toBe(200);
     const old = Date.now() - 45_000;
@@ -223,7 +211,6 @@ describe('Arrival verification API (emulator)', () => {
   });
 
   test('unverified claim → ACCEPTED + review flag, no timer, idempotent; passenger confirm starts timer', async () => {
-    if (!ready) return;
     const { tripId, driver, passenger } = await acceptedTrip('claim');
     const claim = await arrive(tripId, driver, { reportUnverified: true });
     expect(claim.status).toBe(200);
@@ -291,7 +278,6 @@ describe('Arrival verification API (emulator)', () => {
   });
 
   test('passenger cannot confirm without a driver claim', async () => {
-    if (!ready) return;
     const { tripId, passenger } = await acceptedTrip('noclaim');
     const res = await request(app)
       .post(`/api/v1/trips/${tripId}/confirm-arrival`)
@@ -302,7 +288,6 @@ describe('Arrival verification API (emulator)', () => {
   });
 
   test('GPS verification after an unverified claim resolves the review', async () => {
-    if (!ready) return;
     const { tripId, driver } = await acceptedTrip('later');
     expect((await arrive(tripId, driver, { reportUnverified: true })).status).toBe(200);
     expect((await ping(tripId, driver, -26.1077, 28.0568)).status).toBe(200);
@@ -317,7 +302,6 @@ describe('Arrival verification API (emulator)', () => {
   });
 
   test('PIN start from an unverified claim records PIN_VERIFIED with zero waiting charges', async () => {
-    if (!ready) return;
     const { tripId, driver, pin } = await acceptedTrip('pin');
     expect((await arrive(tripId, driver, { reportUnverified: true })).status).toBe(200);
     const res = await request(app)
@@ -333,7 +317,6 @@ describe('Arrival verification API (emulator)', () => {
   });
 
   test('authorized admin can list and resolve open arrival reviews with audit trail', async () => {
-    if (!ready) return;
     const { tripId, driver, passenger } = await acceptedTrip('adminrev');
     expect((await arrive(tripId, driver, { reportUnverified: true })).status).toBe(200);
 

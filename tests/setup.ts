@@ -6,10 +6,23 @@
  * This file is intentionally plain JS (no imports) so there is no
  * risk of module-load ordering issues.
  */
-process.env.FIRESTORE_EMULATOR_HOST = '127.0.0.1:8080';
-process.env.FIREBASE_AUTH_EMULATOR_HOST = '127.0.0.1:9099';
+process.env.FIRESTORE_EMULATOR_HOST = process.env.FIRESTORE_EMULATOR_HOST || '127.0.0.1:8080';
+process.env.FIREBASE_AUTH_EMULATOR_HOST = process.env.FIREBASE_AUTH_EMULATOR_HOST || '127.0.0.1:9099';
+process.env.FIREBASE_STORAGE_EMULATOR_HOST = process.env.FIREBASE_STORAGE_EMULATOR_HOST || '127.0.0.1:9199';
 process.env.GCLOUD_PROJECT = 'szengo-3c533';
+process.env.FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || 'szengo-3c533';
 process.env.USE_EMULATOR = 'true';
+
+function assertLoopback(name: string, value: string | undefined) {
+  if (!/^(127\.0\.0\.1|localhost):\d+$/.test(String(value || ''))) {
+    throw new Error(
+      `[jest setup] ${name}='${value || ''}' is not a loopback emulator host. Refusing to run tests against a live Firebase project.`
+    );
+  }
+}
+assertLoopback('FIRESTORE_EMULATOR_HOST', process.env.FIRESTORE_EMULATOR_HOST);
+assertLoopback('FIREBASE_AUTH_EMULATOR_HOST', process.env.FIREBASE_AUTH_EMULATOR_HOST);
+assertLoopback('FIREBASE_STORAGE_EMULATOR_HOST', process.env.FIREBASE_STORAGE_EMULATOR_HOST);
 process.env.NODE_ENV = 'test';
 // Emulator-only financial shortcuts for unit/integration tests — never set in production.
 process.env.ALLOW_EMULATOR_FINANCIAL_SHORTCUTS = 'true';

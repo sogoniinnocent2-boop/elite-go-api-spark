@@ -1,5 +1,6 @@
 import { createMemoryDb } from '../src/taxi/db';
 import * as taxi from '../src/taxi/engine';
+import { EXPLICIT_TAXI_CONSENT } from './helpers/taxiConsentFixture';
 
 const FLEET_ID = {
   saIdNumber: '8505055002083',
@@ -15,6 +16,7 @@ async function seedVerifiedFleet(db: ReturnType<typeof createMemoryDb>, uid = 'f
     email: 'fleet-a@example.com',
     ...FLEET_ID,
     servicesRequested: ['LOCAL'],
+    ...EXPLICIT_TAXI_CONSENT,
   });
   await taxi.reviewOperator(db, 'admin', uid, {
     documents: { identity: 'VERIFIED', personal: 'VERIFIED', businessRegistration: 'VERIFIED' },
@@ -40,7 +42,10 @@ async function seedIndependentDriver(
     licenceNumber: 'L9',
     licenceCode: 'C1',
     prdpNumber: 'P9',
+    licenceExpiry: '2099-12-31',
+    prdpExpiry: '2099-12-31',
     servicesRequested: ['LOCAL'],
+    ...EXPLICIT_TAXI_CONSENT,
   });
   return uid;
 }
@@ -52,6 +57,7 @@ describe('fleet invitation connection (phase 1)', () => {
     await seedIndependentDriver(db, 'driver-a', '0733333333', 'driver-a@example.com', '8001015009087');
 
     const invite = await taxi.inviteFleetDriver(db, 'fleet-a', {
+    licenceExpiry: '2099-12-31', prdpExpiry: '2099-12-31',
       phone: '0733333333',
       email: 'driver-a@example.com',
       servicesRequested: ['LOCAL'],
@@ -76,6 +82,7 @@ describe('fleet invitation connection (phase 1)', () => {
     await seedIndependentDriver(db, 'driver-a', '0733333333', 'driver-a@example.com', '8001015009087');
     await seedIndependentDriver(db, 'driver-b', '0744444444', 'driver-b@example.com', '9002025001089');
     const invite = await taxi.inviteFleetDriver(db, 'fleet-a', {
+    licenceExpiry: '2099-12-31', prdpExpiry: '2099-12-31',
       email: 'driver-a@example.com',
       servicesRequested: ['LOCAL'],
       clientRequestId: 'invite-conn-2',
@@ -90,6 +97,7 @@ describe('fleet invitation connection (phase 1)', () => {
     await seedVerifiedFleet(db);
     await seedIndependentDriver(db, 'driver-a', '0733333333', 'driver-a@example.com', '8001015009087');
     const invite = await taxi.inviteFleetDriver(db, 'fleet-a', {
+    licenceExpiry: '2099-12-31', prdpExpiry: '2099-12-31',
       email: 'driver-a@example.com',
       servicesRequested: ['LOCAL'],
       clientRequestId: 'invite-conn-3',
@@ -117,6 +125,7 @@ describe('fleet invitation connection (phase 1)', () => {
     await seedVerifiedFleet(db);
     await seedIndependentDriver(db, 'driver-a', '0733333333', 'driver-a@example.com', '8001015009087');
     const invite = await taxi.inviteFleetDriver(db, 'fleet-a', {
+    licenceExpiry: '2099-12-31', prdpExpiry: '2099-12-31',
       email: 'driver-a@example.com',
       servicesRequested: ['LOCAL'],
       clientRequestId: 'invite-conn-4',
@@ -133,6 +142,7 @@ describe('fleet invitation connection (phase 1)', () => {
     await seedVerifiedFleet(db);
     await seedIndependentDriver(db, 'driver-a', '0733333333', 'driver-a@example.com', '8001015009087');
     const invite = await taxi.inviteFleetDriver(db, 'fleet-a', {
+    licenceExpiry: '2099-12-31', prdpExpiry: '2099-12-31',
       email: 'driver-a@example.com',
       servicesRequested: ['LOCAL'],
       clientRequestId: 'invite-conn-5',
@@ -152,6 +162,7 @@ describe('fleet invitation connection (phase 1)', () => {
     await seedIndependentDriver(db, 'driver-only', '0733333333', 'driver-only@example.com', '8001015009087');
     await expect(
       taxi.inviteFleetDriver(db, 'driver-only', {
+    licenceExpiry: '2099-12-31', prdpExpiry: '2099-12-31',
         email: 'someone@example.com',
         servicesRequested: ['LOCAL'],
         clientRequestId: 'invite-conn-6',
@@ -164,6 +175,7 @@ describe('fleet invitation connection (phase 1)', () => {
     await seedVerifiedFleet(db);
     await seedIndependentDriver(db, 'driver-a', '0733333333', 'driver-a@example.com', '8001015009087');
     await taxi.inviteFleetDriver(db, 'fleet-a', {
+    licenceExpiry: '2099-12-31', prdpExpiry: '2099-12-31',
       email: 'driver-a@example.com',
       servicesRequested: ['LOCAL'],
       clientRequestId: 'invite-conn-7',
@@ -181,6 +193,7 @@ describe('fleet invitation connection (phase 1)', () => {
     await seedIndependentDriver(db, 'driver-a', '0733333333', 'driver-a@example.com', '8001015009087');
 
     const first = await taxi.inviteFleetDriver(db, 'fleet-a', {
+    licenceExpiry: '2099-12-31', prdpExpiry: '2099-12-31',
       email: 'driver-a@example.com',
       servicesRequested: ['LOCAL'],
       clientRequestId: 'invite-dup-a',
@@ -189,6 +202,7 @@ describe('fleet invitation connection (phase 1)', () => {
     expect(String(first.claimToken || '').length).toBeGreaterThan(20);
 
     const second = await taxi.inviteFleetDriver(db, 'fleet-a', {
+    licenceExpiry: '2099-12-31', prdpExpiry: '2099-12-31',
       email: 'driver-a@example.com',
       servicesRequested: ['LOCAL'],
       clientRequestId: 'invite-dup-b',
@@ -206,11 +220,13 @@ describe('fleet invitation connection (phase 1)', () => {
     const db = createMemoryDb();
     await seedVerifiedFleet(db);
     const first = await taxi.inviteFleetDriver(db, 'fleet-a', {
+    licenceExpiry: '2099-12-31', prdpExpiry: '2099-12-31',
       email: 'dup-client@example.com',
       servicesRequested: ['LOCAL'],
       clientRequestId: 'invite-same-client',
     });
     const second = await taxi.inviteFleetDriver(db, 'fleet-a', {
+    licenceExpiry: '2099-12-31', prdpExpiry: '2099-12-31',
       email: 'dup-client@example.com',
       servicesRequested: ['LOCAL'],
       clientRequestId: 'invite-same-client',
@@ -224,6 +240,7 @@ describe('fleet invitation connection (phase 1)', () => {
     const db = createMemoryDb();
     await seedVerifiedFleet(db);
     const first = await taxi.inviteFleetDriver(db, 'fleet-a', {
+    licenceExpiry: '2099-12-31', prdpExpiry: '2099-12-31',
       email: 'reinvite@example.com',
       servicesRequested: ['LOCAL'],
       clientRequestId: 'invite-expire-1',
@@ -232,6 +249,7 @@ describe('fleet invitation connection (phase 1)', () => {
     await db.set('taxi_driver_invitations', first.invitationId, { ...row, expiresAt: Date.now() - 1000 });
 
     const second = await taxi.inviteFleetDriver(db, 'fleet-a', {
+    licenceExpiry: '2099-12-31', prdpExpiry: '2099-12-31',
       email: 'reinvite@example.com',
       servicesRequested: ['LOCAL'],
       clientRequestId: 'invite-expire-2',
@@ -248,6 +266,7 @@ describe('fleet invitation connection (phase 1)', () => {
     const db = createMemoryDb();
     await seedVerifiedFleet(db);
     const first = await taxi.inviteFleetDriver(db, 'fleet-a', {
+    licenceExpiry: '2099-12-31', prdpExpiry: '2099-12-31',
       email: 'cancel-reinvite@example.com',
       servicesRequested: ['LOCAL'],
       clientRequestId: 'invite-cancel-1',
@@ -256,6 +275,7 @@ describe('fleet invitation connection (phase 1)', () => {
     await db.set('taxi_driver_invitations', first.invitationId, { ...row, status: 'CANCELLED' });
 
     const second = await taxi.inviteFleetDriver(db, 'fleet-a', {
+    licenceExpiry: '2099-12-31', prdpExpiry: '2099-12-31',
       email: 'cancel-reinvite@example.com',
       servicesRequested: ['LOCAL'],
       clientRequestId: 'invite-cancel-2',

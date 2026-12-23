@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldPath, FieldValue, type Query } from 'firebase-admin/firestore';
 import { db } from '../config/firebase';
 import { assertActivePassenger } from '../middleware/roles';
 import { createFareQuote, FareQuoteRequest } from './fareQuoteService';
@@ -11,6 +11,9 @@ import {
   normalizeOtherFeedback,
   normalizeRatingComment,
 } from './ratingFeedbackCatalogue';
+import { publicSupportCase } from './publicSupportCase';
+
+export { publicSupportCase };
 
 /** Provider ports — real SMS/call/PSP adapters are not activated in this environment. */
 export interface SmsProvider {
@@ -76,6 +79,87 @@ export function getProviderStatus() {
 export async function quoteFare(passengerUid: string, body: Omit<FareQuoteRequest, 'passengerUid'>) {
   await assertActivePassenger(passengerUid);
   return createFareQuote({ ...body, passengerUid });
+}
+
+export type PassengerTripSummary = {
+  tripId: string;
+  status: string;
+  pickupAddress: string | null;
+  destinationAddress: string | null;
+  createdAt: number | null;
+  completedAt: number | null;
+  fareCents: number | null;
+  bookingType: string | null;
+  scheduledFor: number | null;
+  assignmentStatus: string | null;
+  cancelledAt: number | null;
+  cancelledBy: string | null;
+  cancelReason: string | null;
+  paymentStatus: string | null;
+  cashCollectionStatus: string | null;
+};
+
+function tripFareCentsFromDoc(trip: Record<string, unknown>): number | null {
+  if (typeof trip.passengerPayableCents === 'number' && Number.isInteger(trip.passengerPayableCents)) {
+    return trip.passengerPayableCents;
+  }
+  if (typeof trip.fareEstimateCents === 'number' && Number.isInteger(trip.fareEstimateCents)) {
+    return trip.fareEstimateCents;
+  }
+  if (typeof trip.fareEstimate === 'number' && Number.isFinite(trip.fareEstimate)) {
+    return Math.round(trip.fareEstimate * 100);
+  }
+  return null;
+}
+
+/** Paginated ride-now trip history for the authenticated passenger (Activity tab). */
+export async function listPassengerTrips(passengerUid: string, limit: number): Promise<PassengerTripSummary[]> {
+  await assertActivePassenger(passengerUid);
+  const capped = Math.min(Math.max(1, limit), 50);
+  const snap = await db
+    .collection('trips')
+    .where('passengerUid', '==', passengerUid)
+    .orderBy('createdAt', 'desc')
+    .limit(capped)
+    .get();
+
+  return snap.docs.map((doc) => {
+    const trip = doc.data();
+    const pickup = trip.pickupLocation as { address?: string } | undefined;
+    const dest = trip.destination as { address?: string } | undefined;
+    const createdAt =
+      typeof trip.createdAt === 'number'
+        ? trip.createdAt
+        : trip.createdAt && typeof trip.createdAt.toMillis === 'function'
+          ? trip.createdAt.toMillis()
+          : null;
+    const completedAt = typeof trip.completedAt === 'number' ? trip.completedAt : null;
+    const receipt = trip.receipt && typeof trip.receipt === 'object' ? (trip.receipt as Record<string, unknown>) : null;
+    const cashCollectionStatus = trip.cashCollectionStatus
+      ? String(trip.cashCollectionStatus)
+      : receipt?.cashCollectionStatus
+        ? String(receipt.cashCollectionStatus)
+        : String(trip.paymentStatus || '').toUpperCase() === 'CASH_COLLECTED'
+          ? 'COLLECTED'
+          : null;
+    return {
+      tripId: doc.id,
+      status: String(trip.status || 'UNKNOWN'),
+      pickupAddress: pickup?.address ? String(pickup.address) : null,
+      destinationAddress: dest?.address ? String(dest.address) : null,
+      createdAt,
+      completedAt,
+      fareCents: tripFareCentsFromDoc(trip),
+      bookingType: trip.bookingType ? String(trip.bookingType) : null,
+      scheduledFor: typeof trip.scheduledFor === 'number' ? trip.scheduledFor : null,
+      assignmentStatus: trip.assignmentStatus ? String(trip.assignmentStatus) : null,
+      cancelledAt: typeof trip.cancelledAt === 'number' ? trip.cancelledAt : null,
+      cancelledBy: trip.cancelledBy ? String(trip.cancelledBy) : trip.cancelledByRole ? String(trip.cancelledByRole) : null,
+      cancelReason: trip.cancelReason ? String(trip.cancelReason) : trip.cancelReasonCode ? String(trip.cancelReasonCode) : null,
+      paymentStatus: trip.paymentStatus ? String(trip.paymentStatus) : null,
+      cashCollectionStatus,
+    };
+  });
 }
 
 export async function getPublicDriverCard(passengerUid: string, tripId: string) {
@@ -679,35 +763,75 @@ export async function submitTripRating(passengerUid: string, body: {
   return { ...record, raterRole: 'PASSENGER' };
 }
 
-export async function getJourneyInsights(passengerUid: string) {
+export async function getJourneyInsights(
+  passengerUid: string,
+  options: {
+    limit?: number;
+    sinceCreatedAt?: number | null;
+    beforeCreatedAt?: number | null;
+    beforeTripId?: string | null;
+  } = {}
+) {
   await assertActivePassenger(passengerUid);
-  const snap = await db.collection('trips').where('passengerUid', '==', passengerUid).get();
-  let completed = 0;
-  let cancelled = 0;
-  let spendCents = 0;
-  snap.docs.forEach((d) => {
-    const t = d.data();
-    if (t.status === 'COMPLETED') {
-      completed += 1;
-      spendCents += typeof t.finalFareCents === 'number' ? t.finalFareCents : fareEstimateCents(t);
-    } else if (t.status === 'CANCELLED') {
-      cancelled += 1;
-    }
+  const {
+    clampJourneyInsightsLimit,
+    aggregateJourneyInsightsFromTrips,
+    filterTripsOwnedByPassenger,
+  } = await import('./journeyInsights');
+
+  const tripsLimit = clampJourneyInsightsLimit(options.limit);
+  const sinceCreatedAt =
+    typeof options.sinceCreatedAt === 'number' && Number.isFinite(options.sinceCreatedAt)
+      ? options.sinceCreatedAt
+      : null;
+  const beforeCreatedAt =
+    typeof options.beforeCreatedAt === 'number' && Number.isFinite(options.beforeCreatedAt)
+      ? options.beforeCreatedAt
+      : null;
+  const beforeTripId =
+    typeof options.beforeTripId === 'string' && options.beforeTripId.trim()
+      ? options.beforeTripId.trim()
+      : null;
+  const beforeCursor =
+    beforeCreatedAt != null && beforeTripId
+      ? { createdAt: beforeCreatedAt, tripId: beforeTripId }
+      : null;
+
+  // Indexed: passengerUid + createdAt DESC + __name__ DESC for stable pagination.
+  let query: Query = db
+    .collection('trips')
+    .where('passengerUid', '==', passengerUid)
+    .orderBy('createdAt', 'desc')
+    .orderBy(FieldPath.documentId(), 'desc');
+
+  if (sinceCreatedAt != null) {
+    query = query.where('createdAt', '>=', sinceCreatedAt);
+  }
+
+  if (beforeCursor) {
+    // Exclusive compound cursor — safe across duplicate createdAt values.
+    query = query.startAfter(beforeCursor.createdAt, beforeCursor.tripId);
+  } else if (beforeCreatedAt != null) {
+    // Legacy timestamp-only cursor (may skip siblings with equal createdAt).
+    query = query.where('createdAt', '<', beforeCreatedAt);
+  }
+
+  const snap = await query.limit(tripsLimit).get();
+  const trips = filterTripsOwnedByPassenger(
+    snap.docs.map((d) => ({ id: d.id, ...d.data() })),
+    passengerUid
+  );
+  const aggregate = aggregateJourneyInsightsFromTrips(trips, {
+    tripsLimit,
+    sinceCreatedAt,
+    beforeCreatedAt,
+    beforeCursor,
   });
+
   return {
     passengerUid,
-    completedTrips: completed,
-    cancelledTrips: cancelled,
-    estimatedSpendCents: spendCents,
-    currency: 'ZAR',
-    note: 'Insights are derived from your trip history on this account.'
+    ...aggregate,
   };
-}
-
-function fareEstimateCents(t: FirebaseFirestore.DocumentData): number {
-  if (typeof t.fareEstimateCents === 'number') return t.fareEstimateCents;
-  if (typeof t.fareEstimate === 'number') return Math.round(t.fareEstimate * 100);
-  return 0;
 }
 
 export async function getPassengerPreferences(passengerUid: string) {
@@ -758,7 +882,7 @@ export async function createSupportCase(passengerUid: string, body: {
 }) {
   await assertActivePassenger(passengerUid);
   const { createSafetyLinkedSupportCase } = await import('../safety/safetyReportService');
-  return createSafetyLinkedSupportCase({
+  const created = await createSafetyLinkedSupportCase({
     reporterUid: passengerUid,
     reporterRole: 'PASSENGER',
     category: body.category,
@@ -768,12 +892,78 @@ export async function createSupportCase(passengerUid: string, body: {
     sourceContext: body.sourceContext || 'PASSENGER_SUPPORT',
     idempotencyKey: body.idempotencyKey || null,
   });
+  return publicSupportCase(created);
 }
 
 export async function listSupportCases(passengerUid: string) {
   await assertActivePassenger(passengerUid);
   const snap = await db.collection('support_cases').where('passengerUid', '==', passengerUid).limit(50).get();
-  return snap.docs.map((d) => d.data());
+  return snap.docs.map((d) => publicSupportCase({ id: d.id, caseId: d.data().caseId || d.id, ...d.data() }));
+}
+
+export async function addSupportCaseFollowUp(
+  passengerUid: string,
+  caseId: string,
+  message: string,
+  idempotencyKey?: string | null
+) {
+  await assertActivePassenger(passengerUid);
+  const id = String(caseId || '').trim();
+  if (!id) {
+    throw Object.assign(new Error('INVALID_ARGUMENT: Case id is required.'), { status: 400, code: 'CASE_ID_REQUIRED' });
+  }
+  const text = String(message || '').trim().slice(0, 2000);
+  if (text.length < 4) {
+    throw Object.assign(new Error('INVALID_ARGUMENT: Add a short follow-up (at least 4 characters).'), {
+      status: 400,
+      code: 'FOLLOW_UP_TOO_SHORT',
+    });
+  }
+  const ref = db.collection('support_cases').doc(id);
+  const snap = await ref.get();
+  if (!snap.exists) {
+    throw Object.assign(new Error('NOT_FOUND: Support case not found.'), { status: 404, code: 'CASE_NOT_FOUND' });
+  }
+  const data = snap.data()!;
+  if (String(data.passengerUid || '') !== passengerUid) {
+    throw Object.assign(new Error('PERMISSION_DENIED: You cannot update another person\'s support case.'), {
+      status: 403,
+      code: 'CASE_NOT_AUTHORISED',
+    });
+  }
+  const status = String(data.status || 'OPEN').toUpperCase();
+  if (status === 'RESOLVED' || status === 'CLOSED' || status === 'CANCELLED' || status === 'CANCELED') {
+    throw Object.assign(new Error('INVALID_ARGUMENT: This case is closed. Open a new case if you still need help.'), {
+      status: 400,
+      code: 'CASE_CLOSED',
+    });
+  }
+  const followUps = Array.isArray(data.followUps) ? [...data.followUps] : [];
+  if (idempotencyKey) {
+    const replay = followUps.find((row: any) => row?.idempotencyKey === idempotencyKey);
+    if (replay) return publicSupportCase({ ...data, followUps, idempotentReplay: true });
+  }
+  const now = Date.now();
+  followUps.push({
+    at: now,
+    message: text,
+    byUid: passengerUid,
+    byRole: 'PASSENGER',
+    idempotencyKey: idempotencyKey || null,
+  });
+  const auditHistory = Array.isArray(data.auditHistory) ? [...data.auditHistory] : [];
+  auditHistory.push({ at: now, action: 'FOLLOW_UP', byUid: passengerUid, byRole: 'PASSENGER' });
+  await ref.set(
+    {
+      followUps,
+      auditHistory,
+      updatedAt: now,
+      status: status === 'OPEN' || status === 'RECEIVED' ? 'IN_PROGRESS' : data.status,
+    },
+    { merge: true }
+  );
+  const updated = await ref.get();
+  return publicSupportCase(updated.data() || {});
 }
 
 export async function runPersonalAssistant(passengerUid: string, prompt: string) {
@@ -794,7 +984,21 @@ export async function runPersonalAssistant(passengerUid: string, prompt: string)
     reply = 'Elite Rewards points accrue after completed trips. Points have no cash value until a redemption partner is connected.';
   } else if (q.includes('lost') || q.includes('left behind') || q.includes('forgot')) {
     reply =
-      'Open Support Centre → choose category LOST_ITEM, describe the item and trip if known. Elite Go cannot guarantee recovery; we route the case to operations.';
+      'Open Support Centre → choose Lost item, describe the item and trip if known. Elite Go cannot guarantee recovery; we route the case to operations.';
+  } else if (q.includes('schedule')) {
+    reply =
+      'Open Schedule, choose Standard, City to City, or Share a Ride, set date and time, then confirm. A booking is not confirmed until the server accepts it.';
+  } else if (q.includes('elite send') || q.includes('courier') || q.includes('parcel')) {
+    reply =
+      'Elite Send is parcel delivery, not a passenger ride. Add collection, delivery, and parcel details, then request.';
+  } else if (q.includes('someone else') || q.includes('book for')) {
+    reply =
+      'You can book for someone else. You remain the account holder. Enter the traveller name and mobile. Elite Go does not claim an SMS was sent unless a configured provider confirms delivery.';
+  } else if (q.includes('status')) {
+    reply =
+      'Requested means searching. Accepted means a driver is assigned. Arrived means the driver is at pickup. In progress means the trip started. Completed means the trip ended.';
+  } else if (q.includes('cash') || q.includes('pay')) {
+    reply = 'Passenger rides are cash. Pay the driver. Tokens or cards are not required to request a cash ride.';
   } else if (q.includes('share') || q.includes('trip link')) {
     reply =
       'On an accepted trip, open Share, pick a verified emergency contact, then generate a link. Links expire after 4 hours, when revoked, or when the trip ends.';
@@ -911,7 +1115,10 @@ export async function getPickupIntelligence(
       ? `Meet at: ${notes.slice(0, 120)}`
       : address
         ? `Meet near: ${address.slice(0, 80)}`
-        : 'Confirm pickup on the map before requesting.'
+        : 'Confirm pickup on the map before requesting.',
+    safetyCertified: false,
+    safetyNote: 'Elite Go does not certify that a pickup point is safe. Confirm the pin yourself before requesting.',
+    autoMoved: false,
   };
 }
 

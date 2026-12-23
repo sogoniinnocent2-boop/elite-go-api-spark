@@ -3,8 +3,9 @@
  * PILOT / emulator safe. Atomic seat holds via Firestore transactions.
  */
 import crypto from 'crypto';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldPath, FieldValue } from 'firebase-admin/firestore';
 import { db } from '../config/firebase';
+import { collectAll } from './firestoreScan';
 
 export const JOURNEY_TYPES = ['LOCAL', 'TOWN', 'PROVINCE'] as const;
 export type JourneyType = (typeof JOURNEY_TYPES)[number];
@@ -37,6 +38,21 @@ export const BOOKING_STATUSES = [
   'NO_SHOW',
 ] as const;
 export type BookingStatus = (typeof BOOKING_STATUSES)[number];
+
+/** Per-journey booking read cap (>> maxSeats). Truncation refuses mutating cascades. */
+export const JOURNEY_BOOKINGS_READ_MAX = 100;
+
+async function loadJourneyBookingDocs(journeyId: string): Promise<{
+  docs: FirebaseFirestore.QueryDocumentSnapshot[];
+  truncated: boolean;
+}> {
+  const snap = await db
+    .collection('journey_bookings')
+    .where('journeyId', '==', journeyId)
+    .limit(JOURNEY_BOOKINGS_READ_MAX)
+    .get();
+  return { docs: snap.docs, truncated: snap.size >= JOURNEY_BOOKINGS_READ_MAX };
+}
 
 export const ELITE_RIDES_CONFIG = {
   seatHoldMs: 5 * 60 * 1000,
@@ -367,7 +383,15 @@ async function cancelJourneyWithCascade(
   now: number
 ) {
   const journeyRef = db.collection('driver_journeys').doc(journeyId);
-  const bookingsSnap = await db.collection('journey_bookings').where('journeyId', '==', journeyId).get();
+  const bookingsSnap = await loadJourneyBookingDocs(journeyId);
+  if (bookingsSnap.truncated) {
+    throw Object.assign(
+      new Error(
+        'FAILED_PRECONDITION: Journey booking volume exceeds safe read bound; refuse incomplete cancel cascade.'
+      ),
+      { status: 409, code: 'JOURNEY_BOOKINGS_TRUNCATED' }
+    );
+  }
   let seatsRestored = 0;
   const toNotify: Array<{ uid: string; bookingId: string; ref: string }> = [];
 
@@ -549,7 +573,7 @@ export async function updateJourneyDetails(driverUid: string, journeyId: string,
 
   await ref.update(patch);
   if (priceIncrease) {
-    const bookings = await db.collection('journey_bookings').where('journeyId', '==', journeyId).get();
+    const bookings = await loadJourneyBookingDocs(journeyId);
     for (const doc of bookings.docs) {
       const b = doc.data();
       if (['SEAT_HELD', 'ACCEPTED', 'CONFIRMED'].includes(b.status)) {
@@ -649,7 +673,8 @@ export async function searchJourneys(query: {
   if (query.journeyType && JOURNEY_TYPES.includes(query.journeyType.toUpperCase() as JourneyType)) {
     q = q.where('journeyType', '==', query.journeyType.toUpperCase());
   }
-  const snap = await q.limit(100).get();
+  // Search reads every open journey, then filters by date/seats/price (was: any 100, so matching journeys could be invisible).
+  const snap = { docs: await collectAll(q, { label: 'journey-search', ceiling: 20_000 }) };
   const from = query.departureFrom || Date.now();
   const to = query.departureTo || Date.now() + 30 * 24 * 60 * 60 * 1000;
   const results = snap.docs
@@ -1081,7 +1106,15 @@ export async function reconfirmJourney(driverUid: string, journeyId: string) {
     atRisk: false,
     updatedAt: now,
   });
-  const bookings = await db.collection('journey_bookings').where('journeyId', '==', journeyId).get();
+  const bookings = await loadJourneyBookingDocs(journeyId);
+  if (bookings.truncated) {
+    throw Object.assign(
+      new Error(
+        'FAILED_PRECONDITION: Journey booking volume exceeds safe read bound; refuse incomplete reconfirm.'
+      ),
+      { status: 409, code: 'JOURNEY_BOOKINGS_TRUNCATED' }
+    );
+  }
   const batch = db.batch();
   const promoted: Array<{ id: string; passengerUid: string; pickupCodePlain: string }> = [];
   for (const doc of bookings.docs) {
@@ -1304,6 +1337,52 @@ export async function acceptJourneyPriceIncrease(passengerUid: string, bookingId
   return publicBooking(bookingId, fresh.data()!);
 }
 
+/** Persisted resume point for the T-2 sweep (only present while a previous sweep was cut short). */
+export const AT_RISK_CURSOR_DOC = 'system_state/elite_rides_at_risk_cursor';
+const AT_RISK_OPEN_STATUSES = new Set(['BOOKING_OPEN', 'FULL', 'PUBLISHED']);
+const AT_RISK_MAX_PAGE_SIZE = 200;
+const AT_RISK_DEFAULT_MAX_PAGES = 25;
+
+export type AtRiskSweepOptions = {
+  /** Max pages (each `pageSize` journeys) read in this run. Bounds Firestore reads per run. Default 25. */
+  maxPages?: number;
+  /** Use/maintain the persisted cursor so a cut-short sweep continues where it stopped. Default true. */
+  resume?: boolean;
+  /** Test seams. Errors thrown from hooks propagate (they simulate a process crash). */
+  hooks?: {
+    beforeJourney?: (journeyId: string) => Promise<void> | void;
+    afterPage?: (page: number) => Promise<void> | void;
+  };
+  now?: number;
+};
+
+export type AtRiskSweepResult = {
+  journeysMarked: number;
+  bookingsMarked: number;
+  scanned: number;
+  pages: number;
+  skippedNotDue: number;
+  failed: number;
+  /** True when the page budget ran out before the whole window was covered. The cursor is persisted and the next run resumes. */
+  truncated: boolean;
+  /** Set when Firestore reported RESOURCE_EXHAUSTED. The run stopped immediately and did NOT retry. */
+  aborted?: 'RESOURCE_EXHAUSTED';
+};
+
+function isResourceExhausted(err: any): boolean {
+  return err?.code === 8 || /RESOURCE_EXHAUSTED/i.test(String(err?.message ?? err?.code ?? ''));
+}
+
+type AtRiskCursor = { departureAt: number; id: string };
+
+async function readAtRiskCursor(): Promise<AtRiskCursor | null> {
+  const snap = await db.doc(AT_RISK_CURSOR_DOC).get();
+  const d = snap.data();
+  return snap.exists && typeof d?.departureAt === 'number' && typeof d?.id === 'string'
+    ? { departureAt: d.departureAt, id: d.id }
+    : null;
+}
+
 /**
  * Mark journeys inside the T-2 window that have not been reconfirmed as at-risk.
  *
@@ -1314,78 +1393,175 @@ export async function acceptJourneyPriceIncrease(passengerUid: string, bookingId
  *   and hold expiry remains the authoritative timeout for pending holds.
  * - Never auto-promote anything to CONFIRMED.
  * - Repeated runs are idempotent (no double notify / no terminal rewrites).
+ *
+ * Batching (reliability fix): the window is walked in a DETERMINISTIC order (departureAt, document id) with a
+ * keyset cursor, `pageSize` journeys per query, at most `maxPages` queries per run — so nothing is silently skipped
+ * and every Firestore read is bounded. If the budget runs out, the cursor is persisted and the next run resumes there
+ * (then wraps around to cover journeys that became due behind the cursor). Each journey is handled in ONE transaction
+ * (journey + its bookings re-read inside), so concurrent workers cannot double-mark or double-notify: only the worker
+ * whose transaction performs a transition sends that transition's notification. RESOURCE_EXHAUSTED stops the run
+ * immediately (no retry loop); a per-journey failure is counted and retried on the next run.
  */
-export async function markUnconfirmedJourneysAtRisk(limit = 40): Promise<{
-  journeysMarked: number;
-  bookingsMarked: number;
-}> {
-  const now = Date.now();
+export async function markUnconfirmedJourneysAtRisk(
+  pageSize = 40,
+  options: AtRiskSweepOptions = {}
+): Promise<AtRiskSweepResult> {
+  const size = Math.min(AT_RISK_MAX_PAGE_SIZE, Math.max(1, Math.floor(pageSize) || 40));
+  const maxPages = Math.max(1, Math.floor(options.maxPages ?? AT_RISK_DEFAULT_MAX_PAGES));
+  const useCursor = options.resume !== false;
+  const now = options.now ?? Date.now();
   const windowEnd = now + ELITE_RIDES_CONFIG.reconfirmLeadMs;
-  // Query by departure window first so busy emulators with many stale BOOKING_OPEN
-  // journeys cannot hide T-2 candidates behind an arbitrary status limit(100).
-  const snap = await db
-    .collection('driver_journeys')
-    .where('departureAt', '>', now)
-    .where('departureAt', '<=', windowEnd)
-    .limit(Math.max(limit * 5, 100))
-    .get();
-  const openStatuses = new Set(['BOOKING_OPEN', 'FULL', 'PUBLISHED']);
-  let journeysMarked = 0;
-  let bookingsMarked = 0;
-  let scanned = 0;
-  for (const doc of snap.docs) {
-    if (scanned >= limit) break;
-    const j = doc.data();
-    if (!openStatuses.has(String(j.status || ''))) continue;
-    if (j.reconfirmedAt) continue;
-    scanned += 1;
 
-    const alreadyAtRisk = j.atRisk === true;
-    if (!alreadyAtRisk) {
-      await doc.ref.update({
-        atRisk: true,
-        atRiskSince: now,
-        updatedAt: now,
-      });
-      journeysMarked += 1;
-      await notify(
-        j.driverUid,
-        'Reconfirm required',
-        `${j.bookingReference} departs within 2 hours. Reconfirm now or accepted bookings stay at risk.`,
-        'ELITE_RIDES_AT_RISK',
-        { journeyId: doc.id }
+  const result: AtRiskSweepResult = {
+    journeysMarked: 0,
+    bookingsMarked: 0,
+    scanned: 0,
+    pages: 0,
+    skippedNotDue: 0,
+    failed: 0,
+    truncated: false,
+  };
+  let lastSeen: AtRiskCursor | null = null;
+
+  const processJourney = async (journeyId: string) => {
+    const journeyRef = db.collection('driver_journeys').doc(journeyId);
+    const outcome = await db.runTransaction(async (tx) => {
+      const jSnap = await tx.get(journeyRef);
+      const j = jSnap.data();
+      if (
+        !j ||
+        !AT_RISK_OPEN_STATUSES.has(String(j.status || '')) ||
+        j.reconfirmedAt ||
+        !(Number(j.departureAt) > now && Number(j.departureAt) <= windowEnd)
+      ) {
+        return { due: false as const };
+      }
+      const bSnap = await tx.get(
+        // Only ACCEPTED seats are moved to AT_RISK; selecting them by status (was: first 100 bookings of any status, so
+        // an accepted passenger behind cancelled/rejected rows could miss the at-risk notice). Transaction write ceiling is 500.
+        db.collection('journey_bookings').where('journeyId', '==', journeyId).where('status', '==', 'ACCEPTED').limit(JOURNEY_BOOKINGS_READ_MAX * 4)
       );
+      const newlyAtRisk = j.atRisk !== true;
+      if (newlyAtRisk) tx.update(journeyRef, { atRisk: true, atRiskSince: now, updatedAt: now });
+      const bookings: Array<{ id: string; passengerUid: string; bookingReference: string }> = [];
+      for (const bDoc of bSnap.docs) {
+        const b = bDoc.data();
+        // Pending holds stay SEAT_HELD so Accept/Reject/expiry keep working.
+        if (b.status !== 'ACCEPTED') continue;
+        tx.update(bDoc.ref, { status: 'AT_RISK', atRiskFrom: 'ACCEPTED', updatedAt: now });
+        bookings.push({ id: bDoc.id, passengerUid: String(b.passengerUid), bookingReference: String(b.bookingReference) });
+      }
+      return {
+        due: true as const,
+        newlyAtRisk,
+        bookings,
+        driverUid: String(j.driverUid),
+        bookingReference: String(j.bookingReference),
+      };
+    });
+    if (!outcome.due) {
+      result.skippedNotDue += 1;
+      return;
     }
-
-    const bookings = await db.collection('journey_bookings').where('journeyId', '==', doc.id).get();
-    for (const bDoc of bookings.docs) {
-      const b = bDoc.data();
-      // Pending holds stay SEAT_HELD so Accept/Reject/expiry keep working.
-      if (b.status !== 'ACCEPTED') continue;
-      await bDoc.ref.update({
-        status: 'AT_RISK',
-        atRiskFrom: 'ACCEPTED',
-        updatedAt: now,
-      });
-      bookingsMarked += 1;
+    // Notifications only for transitions THIS transaction performed (another worker's would have been a no-op here).
+    if (outcome.newlyAtRisk) {
+      result.journeysMarked += 1;
+      await notify(
+        outcome.driverUid,
+        'Reconfirm required',
+        `${outcome.bookingReference} departs within 2 hours. Reconfirm now or accepted bookings stay at risk.`,
+        'ELITE_RIDES_AT_RISK',
+        { journeyId }
+      ).catch((e) => console.warn('[EliteRidesAtRisk] journey notify failed', journeyId, e?.message));
+    }
+    for (const b of outcome.bookings) {
+      result.bookingsMarked += 1;
       await notify(
         b.passengerUid,
         'Journey awaiting driver reconfirmation',
         `${b.bookingReference} was accepted but is not confirmed yet. The driver must reconfirm within the 2-hour window.`,
         'ELITE_RIDES_BOOKING_AT_RISK',
-        { bookingId: bDoc.id, journeyId: doc.id }
-      );
+        { bookingId: b.id, journeyId }
+      ).catch((e) => console.warn('[EliteRidesAtRisk] booking notify failed', b.id, e?.message));
+    }
+  };
+
+  /** Walks (after, before] in keyset order. Returns true when the range was fully covered. */
+  const sweep = async (after: AtRiskCursor | null, upTo: AtRiskCursor | null): Promise<boolean> => {
+    let cursor = after;
+    for (;;) {
+      if (result.pages >= maxPages) {
+        result.truncated = true;
+        return false;
+      }
+      let q = db
+        .collection('driver_journeys')
+        .where('departureAt', '>', now)
+        .where('departureAt', '<=', windowEnd)
+        .orderBy('departureAt')
+        .orderBy(FieldPath.documentId())
+        .limit(size);
+      if (cursor) q = q.startAfter(cursor.departureAt, cursor.id);
+      const snap = await q.get();
+      result.pages += 1;
+      for (const doc of snap.docs) {
+        const here = { departureAt: Number(doc.get('departureAt')), id: doc.id };
+        if (
+          upTo &&
+          (here.departureAt > upTo.departureAt || (here.departureAt === upTo.departureAt && here.id > upTo.id))
+        ) {
+          return true; // wrapped around to where the previous sweep started
+        }
+        result.scanned += 1;
+        await options.hooks?.beforeJourney?.(doc.id);
+        try {
+          await processJourney(doc.id);
+        } catch (err: any) {
+          if (isResourceExhausted(err)) throw err;
+          result.failed += 1;
+          console.error('[EliteRidesAtRisk] journey failed (will be retried next run)', doc.id, err?.message);
+        }
+        lastSeen = here;
+      }
+      await options.hooks?.afterPage?.(result.pages);
+      if (snap.size < size) return true;
+      cursor = lastSeen;
+      if (useCursor && lastSeen) await db.doc(AT_RISK_CURSOR_DOC).set({ ...lastSeen, updatedAt: now });
+    }
+  };
+
+  try {
+    const resumeFrom = useCursor ? await readAtRiskCursor() : null;
+    let complete = await sweep(resumeFrom, null);
+    if (complete && resumeFrom) {
+      // The tail is done; cover journeys that fell behind the cursor since the cut-short sweep.
+      complete = await sweep(null, resumeFrom);
+    }
+    if (useCursor) {
+      if (complete && !result.failed) await db.doc(AT_RISK_CURSOR_DOC).delete();
+      else if (lastSeen) await db.doc(AT_RISK_CURSOR_DOC).set({ ...(lastSeen as AtRiskCursor), updatedAt: now });
+    }
+  } catch (err: any) {
+    if (isResourceExhausted(err)) {
+      result.aborted = 'RESOURCE_EXHAUSTED';
+      result.truncated = true;
+      // Deliberately NO retry here: the scheduler's next tick resumes from the persisted cursor.
+      if (useCursor && lastSeen) {
+        await db.doc(AT_RISK_CURSOR_DOC).set({ ...(lastSeen as AtRiskCursor), updatedAt: now }).catch(() => undefined);
+      }
+    } else {
+      throw err;
     }
   }
-  return { journeysMarked, bookingsMarked };
+
+  if (result.journeysMarked || result.bookingsMarked || result.truncated || result.failed || result.aborted) {
+    console.log('[EliteRidesAtRisk] sweep', JSON.stringify(result));
+  }
+  return result;
 }
 
 /** Periodic maintenance: release expired holds + mark T-2 at-risk journeys. */
-export async function runEliteRidesMaintenance(): Promise<{
-  releasedHolds: number;
-  journeysMarked: number;
-  bookingsMarked: number;
-}> {
+export async function runEliteRidesMaintenance(): Promise<{ releasedHolds: number } & AtRiskSweepResult> {
   const releasedHolds = await releaseExpiredSeatHolds(40);
   const risk = await markUnconfirmedJourneysAtRisk(40);
   return { releasedHolds, ...risk };
@@ -1513,12 +1689,12 @@ export async function promoteJourneyWaitlist(journeyId: string): Promise<string 
   if (!journey.exists) return null;
   const available = Number(journey.data()?.availableSeats || 0);
   if (available < 1) return null;
-  const waiting = await db
-    .collection('journey_waitlist')
-    .where('journeyId', '==', journeyId)
-    .where('status', '==', 'WAITING')
-    .limit(20)
-    .get();
+  const waiting = {
+    docs: await collectAll(
+      db.collection('journey_waitlist').where('journeyId', '==', journeyId).where('status', '==', 'WAITING'),
+      { label: 'journey-waitlist', ceiling: 5000 }
+    ),
+  };
   const next = waiting.docs
     .map((d) => ({ id: d.id, ...d.data() } as any))
     .filter((w) => Number(w.seatsRequested) <= available)

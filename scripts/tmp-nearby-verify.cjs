@@ -1,10 +1,10 @@
-const API = process.env.API || 'https://maximum-expressions-modification-hazards.trycloudflare.com/api/v1';
-const KEY = 'AIzaSyA-KBZHRGWF4uNQBexKk6nK9e4g1aOvpjs';
+const { assertEmulatorOnlyProbe, requireWebApiKeyFromEnv, emulatorAuthSignInUrl } = require('./_emulatorOnlyGuard.cjs');
+assertEmulatorOnlyProbe({ api: process.env.API });
+const API = process.env.API || 'http://127.0.0.1:3001/api/v1';
+const KEY = requireWebApiKeyFromEnv();
 
 async function signInPassword(email, password) {
-  const r = await fetch(
-    `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${KEY}`,
-    {
+  const r = await fetch(emulatorAuthSignInUrl(KEY), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email, password, returnSecureToken: true }),

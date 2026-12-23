@@ -3,6 +3,7 @@ import { AuthenticatedRequest } from '../middleware/auth';
 import { db, admin } from '../config/firebase';
 import { FieldValue } from 'firebase-admin/firestore';
 import crypto from 'crypto';
+import { markClaimsForDeletion, userIsUnderEnforcement } from '../services/identityRegistry';
 
 async function executeAccountDeletionJob(uid: string, existingWorkerToken: string | null = null, existingFencingVersion: number | null = null) {
   const auditRef = db.collection('account_deletions').doc(uid);
@@ -132,6 +133,10 @@ async function executeAccountDeletionJob(uid: string, existingWorkerToken: strin
           }
         }
 
+        // Identity uniqueness SURVIVES deletion: claims are kept (pseudonymous) and enforcement states are preserved.
+        const preDeleteUser = await db.collection('users').doc(uid).get();
+        const wasUnderEnforcement = userIsUnderEnforcement(preDeleteUser.data());
+        await markClaimsForDeletion(uid, 'DELETION_IN_PROGRESS', wasUnderEnforcement);
         await processPageTransactionally(db.collection('users').doc(uid).collection('emergencyContacts'), 'delete');
         await processPageTransactionally(db.collection('users').doc(uid).collection('savedPlaces'), 'delete');
         await processPageTransactionally(db.collection('trips').where('passengerUid', '==', uid), 'update', { passengerUid: 'DELETED_USER_ANONYMIZED' });
@@ -154,6 +159,9 @@ async function executeAccountDeletionJob(uid: string, existingWorkerToken: strin
             lastActiveAt: FieldValue.serverTimestamp()
           }, { merge: true });
         });
+        // POPIA minimisation: the raw identity record goes; only the pseudonymous claim (HMAC token) stays.
+        await markClaimsForDeletion(uid, 'DELETED', wasUnderEnforcement);
+        await db.collection('identity_private').doc(uid).delete();
       }
     }
 

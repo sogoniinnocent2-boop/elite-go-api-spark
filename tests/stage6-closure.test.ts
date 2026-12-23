@@ -184,6 +184,7 @@ describe('Trip-to-ledger reconciliation', () => {
     expect(snap.data()?.status).toBe('LEDGER_WRITTEN');
   });
 
+  // Complete (not sampled) reconciliation: its cost grows with the completed trips of the last 30 days on the shared emulator.
   it('buildReconciliationReport returns structured fields', async () => {
     const report = await buildReconciliationReport();
     expect(report.generatedAt).toBeGreaterThan(0);
@@ -191,7 +192,7 @@ describe('Trip-to-ledger reconciliation', () => {
     expect(Array.isArray(report.pendingFinancialEvents)).toBe(true);
     expect(Array.isArray(report.failedFinancialEvents)).toBe(true);
     expect(typeof report.cashCommissionOutstandingCents).toBe('number');
-  });
+  }, 180_000);
 });
 
 describe('Email service — never SENT without provider evidence', () => {

@@ -2,6 +2,8 @@ import { createMemoryDb } from '../src/taxi/db';
 import { COL } from '../src/taxi/engine';
 import { paymentLabel, paymentModelLabel } from '../src/taxi/domain';
 import * as passenger from '../src/taxi/passengerServices';
+import * as schoolSafe from '../src/taxi/schoolSafeguarding';
+import { employerConsentBody, guardianConsentBody } from './helpers/schoolConsent';
 
 /**
  * Feasible school (~20) / work (~18) checklist items without SMS/push.
@@ -23,12 +25,16 @@ describe('school transport complete checklist (no SMS/push)', () => {
     });
 
     // 1–2 learner save + isolation
+    await expect(
+      passenger.saveLearner(db, 'parent-1', { firstName: 'Lerato', schoolName: 'Boitekong Primary' })
+    ).rejects.toMatchObject({ code: 'GUARDIAN_CONSENT_REQUIRED' });
     const learner = await passenger.saveLearner(db, 'parent-1', {
       firstName: 'Lerato',
       schoolName: 'Boitekong Primary',
       grade: 'Grade 4',
       pickupArea: 'Boitekong',
       dropoffArea: 'Boitekong Primary',
+      ...guardianConsentBody,
     });
     expect(learner.firstName).toBe('Lerato');
     expect(await passenger.myLearners(db, 'parent-1')).toHaveLength(1);
@@ -59,8 +65,10 @@ describe('school transport complete checklist (no SMS/push)', () => {
     // 8–9 confirm + collection PIN (pickup code)
     const confirmed = await passenger.confirmSchoolContract(db, 'parent-1', proposed.contractId);
     expect(confirmed.status).toBe('ACTIVE');
-    expect(confirmed.pickupCode).toMatch(/^[0-9A-F]+$/i);
+    expect(confirmed.pinMode).toBe('DAILY_ROTATING');
     expect(confirmed.paymentLabel).toBe(paymentLabel('DUE'));
+    const pickupPin = await schoolSafe.issueSchoolDailyPin(db, 'parent-1', proposed.contractId, { event: 'PICKUP' });
+    const dropoffPin = await schoolSafe.issueSchoolDailyPin(db, 'parent-1', proposed.contractId, { event: 'DROPOFF' });
 
     // 10–12 absence + isolation + manifest
     const absenceDate = new Date().toISOString().slice(0, 10);
@@ -84,12 +92,12 @@ describe('school transport complete checklist (no SMS/push)', () => {
     // 13–15 board/dropoff with PIN
     const pickup = await passenger.recordSchoolAttendance(db, 'driver-1', proposed.contractId, {
       event: 'PICKUP',
-      code: confirmed.pickupCode,
+      code: pickupPin.pin,
     });
     expect(pickup.event).toBe('PICKUP');
     const dropoff = await passenger.recordSchoolAttendance(db, 'driver-1', proposed.contractId, {
       event: 'DROPOFF',
-      code: confirmed.pickupCode,
+      code: dropoffPin.pin,
     });
     expect(dropoff.event).toBe('DROPOFF');
 
@@ -99,9 +107,22 @@ describe('school transport complete checklist (no SMS/push)', () => {
     expect(history.absences).toHaveLength(1);
 
     // 17–18 operator payment honesty
+    await expect(
+      passenger.confirmSchoolPayment(db, 'driver-1', proposed.contractId, { reference: 'CASH-WEEK-1', amountCents: 1 })
+    ).rejects.toMatchObject({ code: 'AMOUNT_MISMATCH' });
     const paid = await passenger.confirmSchoolPayment(db, 'driver-1', proposed.contractId, 'CASH-WEEK-1');
     expect(paid.paymentLabel).toBe(paymentLabel('PAID_OPERATOR_CONFIRMED'));
     expect(paid.independentlyVerified).toBe(false);
+    expect(paid.currency).toBe('ZAR');
+    const replay = await passenger.confirmSchoolPayment(db, 'driver-1', proposed.contractId, 'CASH-WEEK-1');
+    expect(replay.replayed).toBe(true);
+    expect(replay.independentlyVerified).toBe(false);
+    await expect(passenger.confirmSchoolPayment(db, 'driver-1', proposed.contractId, 'OTHER-REF')).rejects.toMatchObject({
+      code: 'ALREADY_RECORDED',
+    });
+    await expect(
+      passenger.recordSchoolAttendance(db, 'driver-1', proposed.contractId, { event: 'PICKUP', code: pickupPin.pin })
+    ).rejects.toMatchObject({ code: 'ALREADY_RECORDED' });
 
     // 19 recurring privacy — no hash leak / first-name only
     const recurring = await passenger.myRecurring(db, 'parent-1');
@@ -128,9 +149,13 @@ describe('work transport complete checklist (no SMS/push)', () => {
     });
 
     // 1–2 employer + isolation
+    await expect(passenger.saveEmployer(db, 'employee-1', { businessName: 'Elite Crew' })).rejects.toMatchObject({
+      code: 'EMPLOYER_AUTHORITY_REQUIRED',
+    });
     const employer = await passenger.saveEmployer(db, 'employee-1', {
       businessName: 'Elite Crew',
       registrationNumber: '2020/123456/07',
+      ...employerConsentBody,
     });
     expect(await passenger.myEmployers(db, 'employee-1')).toHaveLength(1);
     expect(await passenger.myEmployers(db, 'stranger')).toHaveLength(0);

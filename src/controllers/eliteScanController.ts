@@ -9,6 +9,7 @@ import {
   migrateLegacyDriversForEliteScan,
   EliteScanDecision,
 } from '../services/eliteScanService';
+import { normalizeCriticalFailures } from '../services/eliteScanSafety';
 
 export async function getEliteScanConfigHandler(req: AuthenticatedRequest, res: Response): Promise<void> {
   const config = await getEliteScanConfig();
@@ -21,7 +22,8 @@ export async function getEliteScanConfigHandler(req: AuthenticatedRequest, res: 
 
 export async function listEliteScansHandler(req: AuthenticatedRequest, res: Response): Promise<void> {
   const status = typeof req.query.status === 'string' ? req.query.status : undefined;
-  const items = await listEliteScans(status, 80);
+  const driverUid = typeof req.query.driverUid === 'string' && req.query.driverUid.trim() ? req.query.driverUid.trim().slice(0, 128) : undefined;
+  const items = await listEliteScans(status, 80, driverUid);
   res.status(200).json({ items, count: items.length });
 }
 
@@ -42,7 +44,19 @@ export async function getEliteScanHandler(req: AuthenticatedRequest, res: Respon
 export async function decideEliteScanHandler(req: AuthenticatedRequest, res: Response): Promise<void> {
   const adminUid = req.uid!;
   const scanId = String(req.params.scanId || '').trim();
-  const { decision, exteriorScore, interiorScore, reason, correctionInstructions, detectedIssues } = req.body || {};
+  const {
+    decision,
+    exteriorScore,
+    interiorScore,
+    reason,
+    correctionInstructions,
+    detectedIssues,
+    safetyChecklist,
+    criticalFailures,
+    authorisedReinspectionId,
+    reinspectionAuditReason,
+    confirmManualReview,
+  } = req.body || {};
 
   const allowed: EliteScanDecision[] = ['APPROVED', 'REJECTED', 'CORRECTIONS_REQUESTED'];
   if (!allowed.includes(decision)) {
@@ -60,10 +74,27 @@ export async function decideEliteScanHandler(req: AuthenticatedRequest, res: Res
       reason: String(reason || ''),
       correctionInstructions: correctionInstructions ? String(correctionInstructions) : '',
       detectedIssues: Array.isArray(detectedIssues) ? detectedIssues.map(String) : [],
+      safetyChecklist: Array.isArray(safetyChecklist) ? safetyChecklist : null,
+      criticalFailures: Array.isArray(criticalFailures) ? normalizeCriticalFailures(criticalFailures) : null,
+      authorisedReinspectionId: authorisedReinspectionId ? String(authorisedReinspectionId) : null,
+      reinspectionAuditReason: reinspectionAuditReason ? String(reinspectionAuditReason) : null,
+      confirmManualReview: confirmManualReview === true,
     });
     res.status(200).json(result);
   } catch (err: any) {
-    res.status(err.status || 500).json({ error: err.message || 'Elite Scan decision failed' });
+    res.status(err.status || 500).json({
+      error: err.message || 'Elite Scan decision failed',
+      ...(err.code ? { code: err.code } : {}),
+      ...(err.eligibility
+        ? {
+            eligibility: {
+              outcome: err.eligibility.outcome,
+              vehicleClass: err.eligibility.vehicleClass,
+              reasons: err.eligibility.reasons,
+            },
+          }
+        : {}),
+    });
   }
 }
 

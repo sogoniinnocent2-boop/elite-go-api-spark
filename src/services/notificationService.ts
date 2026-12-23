@@ -11,6 +11,7 @@
  */
 
 import { admin, db } from '../config/firebase';
+import { collectAll } from './firestoreScan';
 import { FieldValue } from 'firebase-admin/firestore';
 import crypto from 'crypto';
 import { channelForEvent, categoryForEvent, screenHintForEvent } from './alertChannels';
@@ -69,6 +70,7 @@ export type NotificationEventType =
   | 'SAFETY_OPS'
   | 'ACCOUNT_VERIFICATION'
   | 'DOCUMENT_EXPIRY'
+  | 'VEHICLE_COMPLIANCE_REMINDER'
   | 'PICKUP_HOURS_REMINDER'
   | 'ELITE_PLAY_DAILY_CHALLENGE'
   | 'GROWTH_REWARD'
@@ -283,6 +285,10 @@ async function sendNotificationToUserInternal(
   const channelId = channelForEvent(options.eventType);
 
   try {
+    // Memory-only Jest suites must not wait on a down Firestore emulator.
+    if (process.env.NODE_ENV === 'test' && process.env.ELITE_JEST_FIRESTORE_REACHABLE === 'false') {
+      return 'EMULATOR_SKIP';
+    }
     // Dedup: any prior terminal-ish attempt for this key skips re-send (inbox already present).
     const existing = await db.collection('notificationLogs').doc(logId).get();
     if (existing.exists) {
@@ -576,9 +582,8 @@ export async function notifyTripRequested(
       try {
         const { isCategoryEligible } = await import('./dispatchEligibility');
         const {
-          evaluateEliteDriverEligibility,
-          loadDriverDiscs,
-          loadMandatoryDocumentSlots,
+          checkEliteDriverOnlineEligibility,
+          forceOfflineIfIneligible,
         } = await import('./driverOnlineEligibility');
         const driversSnap = await db
           .collection('users')
@@ -633,15 +638,38 @@ export async function notifyTripRequested(
           .filter((c) => !pickupKnown || c.distanceKm <= TRIP_REQUEST_NOTIFY_RADIUS_KM)
           .sort((a, b) => a.distanceKm - b.distanceKm);
 
-        const nowMs = Date.now();
+        // Full eligibility (account standing + Identity Shield PENDING + docs/disc).
+        // evaluateEliteDriverEligibility alone previously missed open Identity Shield challenges,
+        // so restricted/PENDING drivers still received "New Trip Request" pushes.
         const candidates: DriverCandidate[] = [];
         for (const c of nearby) {
           if (candidates.length >= TRIP_REQUEST_NOTIFY_MAX_DRIVERS) break;
-          const discs = await loadDriverDiscs(c.uid);
-          const studioSlots = await loadMandatoryDocumentSlots(c.uid);
-          if (evaluateEliteDriverEligibility(c.data, discs, nowMs, studioSlots).eligible) {
-            candidates.push(c);
+          const standing = String(c.data.accountStatus || c.data.status || 'ACTIVE').toUpperCase();
+          if (['SUSPENDED', 'RESTRICTED', 'DISABLED', 'UNDER_REVIEW'].includes(standing)) {
+            await forceOfflineIfIneligible(
+              c.uid,
+              {
+                eligible: false,
+                reasons: [
+                  {
+                    requirement: 'ACCOUNT',
+                    code: `ACCOUNT_${standing}`,
+                    status: standing,
+                    message: 'Account standing blocks new ride requests.',
+                  },
+                ],
+                checkedAt: Date.now(),
+              },
+              c.data
+            );
+            continue;
           }
+          const eligibility = await checkEliteDriverOnlineEligibility(c.uid, c.data);
+          if (!eligibility.eligible) {
+            await forceOfflineIfIneligible(c.uid, eligibility, c.data);
+            continue;
+          }
+          candidates.push(c);
         }
 
         const isFaster = (options?.rideCategory || '').toLowerCase() === 'faster';
@@ -1161,7 +1189,7 @@ export async function notifySafetySosToOps(
   try {
     const roles = ['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_ADMIN'];
     const snaps = await Promise.all(
-      roles.map((role) => db.collection('users').where('role', '==', role).limit(25).get())
+      roles.map(async (role) => ({ docs: await collectAll(db.collection('users').where('role', '==', role), { label: 'sos-ops-recipients', ceiling: 5000 }) }))
     );
     const uids = new Set<string>();
     snaps.forEach((s) => s.docs.forEach((d) => uids.add(d.id)));
@@ -1383,7 +1411,7 @@ export async function notifyChatAccessChanged(
 export async function registerDeviceToken(
   uid: string,
   token: string,
-  platform: 'ANDROID' | 'IOS' | 'WEB',
+  platform: 'ANDROID' | 'IOS' | 'WEB' | 'UNKNOWN',
   replacedToken?: string | null
 ): Promise<void> {
   if (!token || token.length < 10) throw new Error('Invalid FCM token.');

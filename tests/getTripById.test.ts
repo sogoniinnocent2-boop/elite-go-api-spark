@@ -7,6 +7,8 @@ import app from '../src/app';
 import { db } from '../src/config/firebase';
 import { hashPickupPin } from '../src/services/tripLifecycle';
 import { seedCompliantEliteDriver } from './fixtures/eliteDriver';
+import { requireFirestoreEmulator } from './helpers/requireEmulator';
+import { mintHttpFareQuote } from './helpers/mintHttpFareQuote';
 
 // Per-run ids: fixed ids keep active trips from earlier runs in the emulator and block new bookings.
 const runId = Date.now();
@@ -16,25 +18,22 @@ const stranger = `get-trip-stranger-${runId}`;
 
 describe('GET /api/v1/trips/:tripId', () => {
   beforeAll(async () => {
-    try {
-      await db.collection('users').doc(passenger).set({
-        role: 'PASSENGER',
-        fullName: 'GetTrip Passenger',
-        email: 'get-trip-p@example.com',
-      });
-      await seedCompliantEliteDriver(driver, {
-        isOnline: true,
-        fullName: 'GetTrip Driver',
-        email: 'get-trip-d@example.com',
-      });
-      await db.collection('users').doc(stranger).set({
-        role: 'PASSENGER',
-        fullName: 'GetTrip Stranger',
-        email: 'get-trip-s@example.com',
-      });
-    } catch {
-      // emulator may be offline
-    }
+    await requireFirestoreEmulator('getTripById.test.ts');
+    await db.collection('users').doc(passenger).set({
+      role: 'PASSENGER',
+      fullName: 'GetTrip Passenger',
+      email: 'get-trip-p@example.com',
+    });
+    await seedCompliantEliteDriver(driver, {
+      isOnline: true,
+      fullName: 'GetTrip Driver',
+      email: 'get-trip-d@example.com',
+    });
+    await db.collection('users').doc(stranger).set({
+      role: 'PASSENGER',
+      fullName: 'GetTrip Stranger',
+      email: 'get-trip-s@example.com',
+    });
   });
 
   test('requires authentication', async () => {
@@ -46,29 +45,22 @@ describe('GET /api/v1/trips/:tripId', () => {
     const res = await request(app)
       .get('/api/v1/trips/does-not-exist-m2')
       .set('Authorization', `Bearer mock-token-${passenger}`);
-    if (res.status === 500) {
-      console.warn('Skipping getTrip 404 path; Firestore emulator offline');
-      return;
-    }
     expect(res.status).toBe(404);
   });
 
   test('passenger can read own trip; secrets stripped; stranger denied; driver after accept', async () => {
+    const pickupLocation = { address: 'Sandton City', latitude: -26.1076, longitude: 28.0567 };
+    const destination = { address: 'Rosebank Mall', latitude: -26.146, longitude: 28.043 };
     const create = await request(app)
       .post('/api/v1/trips')
       .set('Authorization', `Bearer mock-token-${passenger}`)
       .send({
-        pickupLocation: { address: 'Sandton City', latitude: -26.1076, longitude: 28.0567 },
-        destination: { address: 'Rosebank Mall', latitude: -26.146, longitude: 28.043 },
-        fareEstimate: 120,
-        routeIsEstimated: true,
+        pickupLocation,
+        destination,
+        fareQuoteId: await mintHttpFareQuote(app, passenger, pickupLocation, destination),
+        routeIsEstimated: false,
         idempotencyKey: `get-trip-${Date.now()}`,
       });
-
-    if (create.status === 500) {
-      console.warn('Skipping getTrip happy path; Firestore emulator offline');
-      return;
-    }
 
     expect([200, 201]).toContain(create.status);
     const tripId = create.body.tripId as string;

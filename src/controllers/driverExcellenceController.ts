@@ -38,6 +38,7 @@ function uid(req: Request): string | null {
 function statusOf(e: any): number {
   return typeof e?.status === 'number' ? e.status : 400;
 }
+import { CursorError, parsePageRequest } from '../services/adminPagination';
 
 export async function postFounderMessage(req: Request, res: Response) {
   const driverUid = uid(req);
@@ -218,7 +219,8 @@ export async function adminFounderList(req: Request, res: Response) {
     await assertFounderAccess(adminUid);
     const status = typeof req.query.status === 'string' ? req.query.status : undefined;
     const q = typeof req.query.q === 'string' ? req.query.q : undefined;
-    res.json({ messages: await adminListFounderMessages({ status, q }) });
+    const out = await adminListFounderMessages({ status, q, page: parsePageRequest(req.query, { limit: 150 }) });
+    res.json({ messages: out.rows, hasMore: out.hasMore, nextCursor: out.nextCursor, pageSize: out.pageSize });
   } catch (e: any) {
     res.status(statusOf(e)).json({ error: e.message });
   }
@@ -289,8 +291,10 @@ export async function adminExcellenceDisputes(req: Request, res: Response) {
       String(role)
     );
     if (!ok) { res.status(403).json({ error: 'Forbidden' }); return; }
-    res.json({ disputes: await adminListDisputes() });
+    const out = await adminListDisputes(parsePageRequest(req.query, { limit: 100 }));
+    res.json({ disputes: out.rows, hasMore: out.hasMore, nextCursor: out.nextCursor, pageSize: out.pageSize });
   } catch (e: any) {
+    if (e instanceof CursorError) { res.status(400).json({ error: e.message }); return; }
     res.status(403).json({ error: e.message });
   }
 }
@@ -304,7 +308,8 @@ export async function adminExcellenceReservations(req: Request, res: Response) {
     if (!['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'FOUNDER'].includes(String(role))) {
       res.status(403).json({ error: 'Forbidden' }); return;
     }
-    res.json({ reservations: await adminListReservations() });
+    const out = await adminListReservations(parsePageRequest(req.query, { limit: 100 }));
+    res.json({ reservations: out.rows, hasMore: out.hasMore, nextCursor: out.nextCursor, pageSize: out.pageSize });
   } catch (e: any) {
     res.status(statusOf(e)).json({ error: e.message });
   }

@@ -73,7 +73,7 @@ function publicMembership(row: Record<string, any>) {
 export async function registerAssociation(db: TaxiDb, adminUid: string, body: Record<string, any>) {
   const name = clip(body.name, 160);
   if (!name) throw new TaxiError(400, 'MISSING_FIELD', 'Association name is required.');
-  const existingAdmin = (await db.list(COL.associations))
+  const existingAdmin = (await db.list(COL.associations, { field: 'adminUid', value: adminUid }))
     .map((row) => row.data)
     .find((row) => row.adminUid === adminUid && row.status !== 'REJECTED');
   if (existingAdmin) {
@@ -108,13 +108,13 @@ export async function listAssociations(db: TaxiDb) {
 }
 
 export async function associationDashboard(db: TaxiDb, adminUid: string) {
-  const association = (await db.list(COL.associations))
+  const association = (await db.list(COL.associations, { field: 'adminUid', value: adminUid }))
     .map((row) => row.data)
     .find((row) => row.adminUid === adminUid);
   if (!association) {
     throw new TaxiError(404, 'NO_ASSOCIATION', 'Register a taxi association before opening the association desk.');
   }
-  const memberships = (await db.list(MEMBERSHIPS))
+  const memberships = (await db.list(MEMBERSHIPS, { field: 'associationId', value: association.associationId }))
     .map((row) => row.data)
     .filter((row) => row.associationId === association.associationId)
     .map(publicMembership);
@@ -216,7 +216,7 @@ export async function reviewAssociationMembership(
     membership.membershipReference = `M-${randomBytes(4).toString('hex').toUpperCase()}`;
   }
   await db.set(MEMBERSHIPS, membershipId, membership);
-  const activeCount = (await db.list(MEMBERSHIPS))
+  const activeCount = (await db.list(MEMBERSHIPS, { field: 'associationId', value: association.associationId }))
     .map((row) => row.data)
     .filter((row) => row.associationId === association.associationId && row.status === 'ACTIVE').length;
   association.memberCount = activeCount;
@@ -238,7 +238,7 @@ export async function reviewAssociationMembership(
 }
 
 export async function listMyAssociationMemberships(db: TaxiDb, subjectUid: string) {
-  return (await db.list(MEMBERSHIPS))
+  return (await db.list(MEMBERSHIPS, { field: 'subjectUid', value: subjectUid }))
     .map((row) => row.data)
     .filter((row) => row.subjectUid === subjectUid)
     .map(publicMembership);
@@ -279,7 +279,7 @@ export async function verifyMembershipCredential(db: TaxiDb, actorUid: string, t
   if (!tokenHash || tokenHash.length < 16) {
     throw new TaxiError(400, 'BAD_TOKEN', 'A membership credential token is required.');
   }
-  const membership = (await db.list(MEMBERSHIPS))
+  const membership = (await db.list(MEMBERSHIPS, { field: 'credentialHash', value: tokenHash }))
     .map((row) => row.data)
     .find((row) => row.credentialHash === tokenHash);
   if (!membership) {

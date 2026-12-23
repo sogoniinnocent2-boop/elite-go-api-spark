@@ -1,4 +1,4 @@
-import { FieldValue, Firestore } from 'firebase-admin/firestore';
+import { FieldPath, FieldValue, Firestore } from 'firebase-admin/firestore';
 import {
   IdentityDocumentType,
   maskIdentityNumber,
@@ -6,6 +6,10 @@ import {
   validateIdentity,
 } from '../validation/identity';
 import { IDENTITY_COLLECTION } from './identityService';
+import {
+  clampIdentityMigrationPageSize,
+  isLastMigrationPage,
+} from './firestoreReadBounds';
 
 /**
  * Moves full identity numbers out of profile documents into identity_private.
@@ -229,33 +233,64 @@ async function migrateOne(db: Firestore, c: MigrationCandidate, apply: boolean):
   return 'MIGRATED';
 }
 
+/**
+ * Ops-only identity migration. Complete enumeration is required for correctness, so
+ * sources are scanned in ordered checkpointed pages (not a single unbounded .get()).
+ * migrateOne remains idempotent — safe to re-run / resume after interruption.
+ * Never execute against staging/production from agent workflows.
+ */
 export async function runIdentityMigration(
   db: Firestore,
-  options: { apply: boolean; today?: string; include?: (source: MigrationSource, docId: string) => boolean }
+  options: {
+    apply: boolean;
+    today?: string;
+    include?: (source: MigrationSource, docId: string) => boolean;
+    /** Controlled page size for restartable batch scans (default 200, max 500). */
+    pageSize?: number;
+  }
 ): Promise<MigrationSummary> {
   const summary = emptySummary(options.apply ? 'APPLY' : 'DRY_RUN');
+  const pageSize = clampIdentityMigrationPageSize(options.pageSize);
   const sources: MigrationSource[] = ['users', 'taxi_operators', 'taxi_sponsored_drivers'];
   for (const source of sources) {
-    const snap = await db.collection(source).get();
-    for (const doc of snap.docs) {
-      if (options.include && !options.include(source, doc.id)) continue;
-      summary.scanned[source] += 1;
-      const data = doc.data();
-      const candidate =
-        source === 'users'
-          ? planUserMigration(doc.id, data, options.today)
-          : planTaxiMigration(source, doc.id, data, options.today);
-      if (!candidate) {
-        summary.outcomes.NO_FULL_NUMBER += 1;
-        continue;
+    let cursor: FirebaseFirestore.QueryDocumentSnapshot | undefined;
+    for (;;) {
+      let query: FirebaseFirestore.Query = db
+        .collection(source)
+        .orderBy(FieldPath.documentId())
+        .limit(pageSize);
+      if (cursor) query = query.startAfter(cursor);
+      const snap = await query.get();
+      if (snap.empty) break;
+
+      for (const doc of snap.docs) {
+        if (options.include && !options.include(source, doc.id)) continue;
+        summary.scanned[source] += 1;
+        const data = doc.data();
+        const candidate =
+          source === 'users'
+            ? planUserMigration(doc.id, data, options.today)
+            : planTaxiMigration(source, doc.id, data, options.today);
+        if (!candidate) {
+          summary.outcomes.NO_FULL_NUMBER += 1;
+          continue;
+        }
+        if (candidate.record.legacyValidation === 'NEEDS_REVIEW') summary.needsReview += 1;
+        summary.outcomes[await migrateOne(db, candidate, options.apply)] += 1;
       }
-      if (candidate.record.legacyValidation === 'NEEDS_REVIEW') summary.needsReview += 1;
-      summary.outcomes[await migrateOne(db, candidate, options.apply)] += 1;
+
+      cursor = snap.docs[snap.docs.length - 1];
+      if (isLastMigrationPage(pageSize, snap.size)) break;
     }
   }
   if (options.apply) {
     const runRef = db.collection(MIGRATION_RUNS_COLLECTION).doc();
-    await runRef.set({ runId: runRef.id, ...summary, finishedAt: FieldValue.serverTimestamp() });
+    await runRef.set({
+      runId: runRef.id,
+      ...summary,
+      pageSize,
+      finishedAt: FieldValue.serverTimestamp(),
+    });
   }
   return summary;
 }

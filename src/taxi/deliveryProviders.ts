@@ -20,6 +20,10 @@ export function liveSendAuthorized(purpose: 'OTP' | 'INVITE' | 'GENERAL' = 'GENE
   return true;
 }
 
+import { createHash } from 'crypto';
+import { renderBrandedEmailHtml } from '../documents/emailLayout';
+import { supportEmail } from '../documents/brandConfig';
+
 export type DeliveryChannelStatus = 'UNAVAILABLE' | 'QUEUED' | 'FAILED';
 
 /** Aggregate invite deliveryStatus returned to clients / stored on invites. */
@@ -39,7 +43,12 @@ export interface SmsMessage {
 export interface EmailMessage {
   to: string;
   subject: string;
+  /** Plain-text fallback (always present). */
   body: string;
+  /** Branded HTML alternative. */
+  htmlBody?: string;
+  /** Mail category: invitations are TRANSACTIONAL (never marketing). */
+  category?: 'SECURITY' | 'TRANSACTIONAL' | 'COMPLIANCE';
   idempotencyKey: string;
 }
 
@@ -50,6 +59,8 @@ export interface DeliveryResult {
   providerConfirmation?: string | null;
   evidence: string;
   errorMessage?: string | null;
+  /** True when the adapter only simulated the send (no network call). A dry run is never a delivery. */
+  dryRun?: boolean;
 }
 
 export interface SmsProvider {
@@ -132,6 +143,7 @@ export class DryRunSmsProvider implements SmsProvider {
       providerConfirmation: null,
       evidence: `DRY_RUN_NO_NETWORK to=${maskPhone(message.to)} key=${message.idempotencyKey.slice(0, 12)}`,
       errorMessage: null,
+      dryRun: true,
     };
   }
 }
@@ -146,6 +158,7 @@ export class DryRunEmailProvider implements EmailProvider {
       providerConfirmation: null,
       evidence: `DRY_RUN_NO_NETWORK to=${maskEmail(message.to)} key=${message.idempotencyKey.slice(0, 12)}`,
       errorMessage: null,
+      dryRun: true,
     };
   }
 }
@@ -259,6 +272,61 @@ export function mapInviteDeliveryStatus(input: {
   return 'UNAVAILABLE';
 }
 
+/** Single-line, length-limited text from user-supplied data (employer names are typed by customers). */
+function cleanLine(value: unknown, max: number): string {
+  return String(value ?? '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+/**
+ * Branded transactional email for a work-transport invitation. It carries NO invitation code, no link with a token and no
+ * personal data about anyone else: the employer gives the employee the one-time code, and acceptance happens inside the
+ * signed-in Elite Go app. (No web acceptance link is offered because none exists.)
+ */
+export function buildWorkInviteEmail(input: { employerName?: string | null; expiresAt?: number | null }): {
+  subject: string;
+  textBody: string;
+  htmlBody: string;
+} {
+  const employer = cleanLine(input.employerName, 80) || 'your employer';
+  const expiry =
+    input.expiresAt && Number.isFinite(input.expiresAt)
+      ? new Date(input.expiresAt).toLocaleDateString('en-ZA', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Africa/Johannesburg' })
+      : null;
+  const lines = [
+    `${employer} has invited you to use Elite Go for your work transport.`,
+    '',
+    'To accept:',
+    '1. Open the Elite Go app and sign in (or create your account).',
+    '2. Go to work transport and choose "Join with invitation code".',
+    '3. Enter the one-time code that your employer gives you.',
+    '',
+    expiry ? `The invitation is valid until ${expiry}.` : 'The invitation is valid for a limited time.',
+    'If you were not expecting this, you can ignore this message. Nothing happens unless you accept in the app.',
+    `Questions? Contact ${supportEmail()}.`,
+  ];
+  const bodyText = lines.join('\n');
+  return {
+    subject: 'Elite Go work transport invitation',
+    textBody: bodyText,
+    htmlBody: renderBrandedEmailHtml({
+      heading: 'Work transport invitation',
+      preheader: `${employer} invited you to Elite Go work transport`,
+      bodyText,
+      category: 'TRANSACTIONAL',
+    }),
+  };
+}
+
+/** Truthful per-channel state for the email: only PROVIDER_ACCEPTED may ever be shown as sent, and never as delivered. */
+export type EmailChannelState = 'NOT_CONFIGURED' | 'DRY_RUN' | 'FAILED' | 'PROVIDER_ACCEPTED' | 'NOT_REQUESTED';
+
+export function emailChannelState(result: DeliveryResult): EmailChannelState {
+  if (result.provider === 'none') return 'NOT_REQUESTED';
+  if (result.status === 'UNAVAILABLE') return 'NOT_CONFIGURED';
+  if (result.status === 'FAILED') return 'FAILED';
+  if (result.dryRun) return 'DRY_RUN';
+  return result.providerConfirmation ? 'PROVIDER_ACCEPTED' : 'DRY_RUN';
+}
 export type InviteChannelAttempt = {
   channel: 'sms' | 'email';
   toMasked: string | null;
@@ -275,12 +343,15 @@ export async function deliverWorkInvite(input: {
   phone?: string | null;
   email?: string | null;
   employerName?: string;
+  expiresAt?: number | null;
   smsProvider?: SmsProvider;
   emailProvider?: EmailProvider;
 }): Promise<{
   deliveryStatus: InviteDeliveryStatus;
   smsDelivery: DeliveryChannelStatus;
   emailDelivery: DeliveryChannelStatus;
+  /** Truthful email state: dry runs and unconfigured providers are never reported as sent. */
+  emailState: EmailChannelState;
   attempts: InviteChannelAttempt[];
   note: string;
 }> {
@@ -314,11 +385,15 @@ export async function deliverWorkInvite(input: {
     errorMessage: null,
   };
   if (input.email) {
+    const built = buildWorkInviteEmail({ employerName: input.employerName, expiresAt: input.expiresAt });
     emailResult = await email.send({
       to: input.email,
-      subject: 'Elite Go work transport invitation',
-      body: bodyHint,
-      idempotencyKey: `work-invite-email-${input.invitationId}`,
+      subject: built.subject,
+      body: built.textBody,
+      htmlBody: built.htmlBody,
+      category: 'TRANSACTIONAL',
+      // A resend issues a new code, so it gets a new key; a repeated call for the SAME code is deduplicated.
+      idempotencyKey: `work-invite-email-${input.invitationId}-${createHash('sha256').update(input.inviteCode).digest('hex').slice(0, 10)}`,
     });
     attempts.push({ channel: 'email', toMasked: maskEmail(input.email), result: emailResult });
   }
@@ -333,6 +408,7 @@ export async function deliverWorkInvite(input: {
     deliveryStatus,
     smsDelivery: smsResult.status,
     emailDelivery: emailResult.status,
+    emailState: emailChannelState(emailResult),
     attempts,
     note:
       deliveryStatus === 'PILOT_CODE_ONLY'
@@ -390,6 +466,7 @@ export class DryRunWhatsAppProvider implements WhatsAppProvider {
       providerConfirmation: null,
       evidence: `DRY_RUN_NO_NETWORK to=${maskPhone(message.to)} key=${message.idempotencyKey.slice(0, 12)}`,
       errorMessage: null,
+      dryRun: true,
     };
   }
 }

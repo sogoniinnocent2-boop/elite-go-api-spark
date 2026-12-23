@@ -12,6 +12,7 @@
 
 import { createHash } from 'crypto';
 import { db } from '../config/firebase';
+import { collectAll } from './firestoreScan';
 import { logAdminAction } from '../audit/auditLogger';
 import { resolveEliteEnv } from '../platform/eliteEnvironment';
 import type { EligibilityReason } from './driverOnlineEligibility';
@@ -90,7 +91,11 @@ function hashPathRef(path: string | null | undefined): string | null {
   return createHash('sha256').update(String(path)).digest('hex').slice(0, 16);
 }
 
-/** Pure — overdue open/failed challenges block go-online and new accepts. */
+/**
+ * Pure — open/failed Identity Shield challenges block go-online and new accepts.
+ * M18: PENDING / RETRY_REQUIRED are hard blocks (not soft notices). Active trips are
+ * never cancelled by this gate; only new matching / Online / Accept are blocked.
+ */
 export function identityChallengeBlocksOnline(
   challenge: Pick<IdentityChallengeRecord, 'status' | 'dueAt'> | null | undefined,
   nowMs = Date.now(),
@@ -119,17 +124,28 @@ export function identityChallengeBlocksOnline(
   }
 
   const overdueAt = Number(challenge.dueAt || 0) + Number(config.overdueGraceMs || 0);
-  if (nowMs >= overdueAt) {
+  const overdue = Number.isFinite(overdueAt) && overdueAt > 0 && nowMs >= overdueAt;
+
+  if (status === 'RETRY_REQUIRED') {
     return {
       requirement: 'IDENTITY',
-      code: 'IDENTITY_CHALLENGE_OVERDUE',
-      status: status === 'RETRY_REQUIRED' ? 'RETRY_REQUIRED' : 'PENDING',
-      message: 'Identity Shield selfie challenge is overdue. Complete verification before going online or accepting trips.',
+      code: overdue ? 'IDENTITY_CHALLENGE_OVERDUE' : 'IDENTITY_CHALLENGE_RETRY_REQUIRED',
+      status: 'RETRY_REQUIRED',
+      message: overdue
+        ? 'Identity Shield selfie challenge is overdue. Complete verification before going online or accepting trips.'
+        : 'Identity Shield requires a new selfie. Complete verification before going online or accepting trips.',
     };
   }
 
-  // Still within due window — surface soft notice but do not hard-block yet.
-  return null;
+  // PENDING — hard block for new work (M18). Overdue keeps dedicated code for ops clarity.
+  return {
+    requirement: 'IDENTITY',
+    code: overdue ? 'IDENTITY_CHALLENGE_OVERDUE' : 'IDENTITY_CHALLENGE_PENDING',
+    status: 'PENDING',
+    message: overdue
+      ? 'Identity Shield selfie challenge is overdue. Complete verification before going online or accepting trips.'
+      : 'Identity verification is still pending. You cannot receive or accept new ride requests until Identity Shield is completed.',
+  };
 }
 
 /**
@@ -333,7 +349,7 @@ export async function driverHasActiveTrip(driverUid: string): Promise<boolean> {
     .get()
     .catch(async () => {
       // Fallback without composite index: scan recent driver trips.
-      const recent = await db.collection('trips').where('driverUid', '==', driverUid).limit(20).get();
+      const recent = { docs: await collectAll(db.collection('trips').where('driverUid', '==', driverUid), { label: 'active-trip-fallback', ceiling: 50_000 }) };
       return {
         empty: !recent.docs.some((d) =>
           ACTIVE_TRIP_STATUSES.includes(String(d.data().status || '') as (typeof ACTIVE_TRIP_STATUSES)[number])
@@ -354,7 +370,7 @@ async function loadOpenChallenge(driverUid: string): Promise<IdentityChallengeRe
     .limit(5)
     .get()
     .catch(async () => {
-      const all = await db.collection(IDENTITY_CHALLENGES).where('driverUid', '==', driverUid).limit(20).get();
+      const all = { docs: await collectAll(db.collection(IDENTITY_CHALLENGES).where('driverUid', '==', driverUid), { label: 'open-challenge-fallback', ceiling: 20_000 }) };
       const open = all.docs
         .map((d) => ({ ...(d.data() as IdentityChallengeRecord), challengeId: d.id }))
         .filter((c) => OPEN_STATUSES.includes(c.status))
@@ -373,16 +389,14 @@ async function loadOpenChallenge(driverUid: string): Promise<IdentityChallengeRe
 }
 
 async function loadLatestVerifiedAt(driverUid: string): Promise<number | null> {
-  const snap = await db
-    .collection(IDENTITY_CHALLENGES)
-    .where('driverUid', '==', driverUid)
-    .where('status', '==', 'VERIFIED')
-    .limit(10)
-    .get()
-    .catch(async () => {
-      const all = await db.collection(IDENTITY_CHALLENGES).where('driverUid', '==', driverUid).limit(30).get();
-      return all;
-    });
+  // Every VERIFIED challenge of the driver, then the newest completedAt — the old limit(10) with no ordering could
+  // return ten OLD verifications and miss the latest, wrongly making a recently verified driver look due for re-check.
+  const snap = {
+    docs: await collectAll(
+      db.collection(IDENTITY_CHALLENGES).where('driverUid', '==', driverUid).where('status', '==', 'VERIFIED'),
+      { label: 'latest-verified-challenges', ceiling: 20_000 }
+    ),
+  };
   let latest: number | null = null;
   for (const d of snap.docs) {
     const row = d.data() as IdentityChallengeRecord;
@@ -393,8 +407,22 @@ async function loadLatestVerifiedAt(driverUid: string): Promise<number | null> {
   return latest;
 }
 
+/**
+ * The challenge that currently governs this driver: their MOST RECENT challenge, if it is still blocking
+ * (PENDING / RETRY_REQUIRED / REVIEW_REQUIRED / FAILED). A FAILED challenge is not "open" for re-issue purposes,
+ * but it MUST keep blocking go-online until a newer challenge is VERIFIED — a failure never silently clears.
+ */
+async function loadBlockingChallenge(driverUid: string): Promise<IdentityChallengeRecord | null> {
+  const snap = { docs: await collectAll(db.collection(IDENTITY_CHALLENGES).where('driverUid', '==', driverUid), { label: 'identity-challenges-of-driver', ceiling: 20000 }) };
+  if (snap.docs.length === 0) return null;
+  const latest = snap.docs
+    .map((d) => ({ ...(d.data() as IdentityChallengeRecord), challengeId: d.id }))
+    .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0))[0];
+  return latest && BLOCKING_STATUSES.includes(latest.status) ? latest : null;
+}
+
 export async function getDriverIdentityChallengeState(driverUid: string, nowMs = Date.now()) {
-  const open = await loadOpenChallenge(driverUid);
+  const open = await loadBlockingChallenge(driverUid);
   const hasActiveTrip = await driverHasActiveTrip(driverUid);
   const blockReason = identityChallengeBlocksOnline(open, nowMs);
   const restriction = blockReason ? restrictionForOverdueChallenge(hasActiveTrip) : null;
@@ -475,6 +503,23 @@ export async function maybeIssueIdentityChallenge(params: {
   };
   await ref.set(row);
 
+  // M18/FINAL — issuing PENDING immediately ends new-work dispatch eligibility.
+  // Active trips continue via trip docs; isOnline/matching pin must not keep feeding offers.
+  try {
+    const { FieldValue } = await import('firebase-admin/firestore');
+    await db.collection('users').doc(params.driverUid).set(
+      {
+        isOnline: false,
+        onlineBlockedAt: now,
+        onlineBlockedReasons: ['IDENTITY_CHALLENGE_PENDING'],
+        matchingLocation: FieldValue.delete(),
+      },
+      { merge: true }
+    );
+  } catch {
+    /* best-effort force offline — challenge doc remains authoritative */
+  }
+
   // Audit without biometric image payloads.
   console.info('[IdentityShield] challenge_issued', {
     challengeId: row.challengeId,
@@ -513,6 +558,35 @@ export async function submitIdentityChallengeSelfie(params: {
     throw Object.assign(new Error(`Challenge is not open for submission (status=${prev.status}).`), {
       status: 409,
       code: 'NOT_OPEN',
+    });
+  }
+  // Already with a human reviewer: re-submitting would only re-roll the comparison. The driver can appeal instead.
+  if (prev.status === 'REVIEW_REQUIRED') {
+    throw Object.assign(new Error('This selfie is already waiting for human review. You can add an appeal message instead.'), {
+      status: 409,
+      code: 'IN_REVIEW',
+    });
+  }
+
+  // The selfie must be an upload into THIS driver's own Identity Shield folder (matches storage.rules). Anything
+  // else could be another person's photo, the registration selfie, or a path traversal.
+  if (!/^identity_shield\/[^/]+\/[A-Za-z0-9._-]+$/.test(path) || path.split('/')[1] !== params.driverUid || path.includes('..')) {
+    throw Object.assign(new Error('The selfie must be a fresh photo taken in the app for your own account.'), {
+      status: 400,
+      code: 'SELFIE_PATH_INVALID',
+    });
+  }
+  // Replay protection: a photo that was already used for any of this driver's challenges can never be reused.
+  const reused = await db
+    .collection(IDENTITY_CHALLENGES)
+    .where('driverUid', '==', params.driverUid)
+    .where('submittedSelfiePath', '==', path)
+    .limit(1)
+    .get();
+  if (!reused.empty) {
+    throw Object.assign(new Error('That photo was already used. Take a new selfie with the camera.'), {
+      status: 409,
+      code: 'SELFIE_REPLAY',
     });
   }
 
@@ -555,13 +629,17 @@ export async function submitIdentityChallengeSelfie(params: {
       ? Number(prev.failureCount || 0) + 1
       : Number(prev.failureCount || 0);
 
+  // Repeated rejected attempts go to a human instead of looping forever (the challenge itself is already open,
+  // so issuing "another" one would be a no-op).
+  const escalate = nextFailure >= 3 && comparison.status === 'RETRY_REQUIRED';
   const update: Partial<IdentityChallengeRecord> = {
-    status: comparison.status,
+    status: escalate ? 'REVIEW_REQUIRED' : comparison.status,
     submittedSelfiePath: path,
     captureSource: params.captureSource ? String(params.captureSource).slice(0, 32) : null,
     evidence: {
       ...(prev.evidence || {}),
       ...comparison.evidence,
+      ...(escalate ? { escalatedReason: 'REPEATED_FAILURES', escalatedAt: now } : {}),
       submittedAt: now,
     },
     failureCount: nextFailure,
@@ -579,14 +657,6 @@ export async function submitIdentityChallengeSelfie(params: {
     // Never log raw image bytes or full storage URLs with tokens.
   });
 
-  if (nextFailure >= 3 && comparison.status === 'RETRY_REQUIRED') {
-    await maybeIssueIdentityChallenge({
-      driverUid: params.driverUid,
-      trigger: 'REPEATED_FAILURES',
-      nowMs: now + 1,
-    }).catch(() => null);
-  }
-
   return { ...prev, ...update, challengeId: params.challengeId } as IdentityChallengeRecord;
 }
 
@@ -600,13 +670,16 @@ export async function listIdentityChallenges(filters: {
   if (filters.driverUid) query = query.where('driverUid', '==', filters.driverUid);
   else if (filters.status) query = query.where('status', '==', filters.status);
 
-  const snap = await query.limit(limit).get();
+  // Every matching challenge, newest first, then cut (was: any N rows, sorted afterwards, so the newest could be hidden).
+  const snap = { docs: await collectAll(query, { label: 'admin-identity-challenges', ceiling: 50_000 }) };
   let items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as IdentityChallengeRecord) }));
   if (filters.status && filters.driverUid) {
     items = items.filter((i) => String(i.status) === filters.status);
   }
   items.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
-  return { items, count: items.length };
+  const total = items.length;
+  items = items.slice(0, limit);
+  return { items, count: items.length, total, truncated: total > items.length };
 }
 
 export async function decideIdentityChallenge(params: {
@@ -621,6 +694,13 @@ export async function decideIdentityChallenge(params: {
     throw Object.assign(new Error('Challenge not found.'), { status: 404, code: 'NOT_FOUND' });
   }
   const prev = snap.data() as IdentityChallengeRecord;
+  // A human can only judge a selfie that exists: an empty challenge can never be marked VERIFIED.
+  if (params.decision === 'VERIFIED' && !prev.submittedSelfiePath) {
+    throw Object.assign(new Error('No selfie has been submitted for this challenge, so it cannot be verified.'), {
+      status: 409,
+      code: 'NO_SUBMISSION',
+    });
+  }
   const decision = applyReviewDecision({
     current: prev,
     decision: params.decision,
@@ -732,6 +812,15 @@ export async function createIdentityChallengeAppeal(params: {
       code: 'MESSAGE_REQUIRED',
     });
   }
+  if (params.challengeId) {
+    const target = await db.collection(IDENTITY_CHALLENGES).doc(params.challengeId).get();
+    if (!target.exists) {
+      throw Object.assign(new Error('Challenge not found.'), { status: 404, code: 'NOT_FOUND' });
+    }
+    if ((target.data() as IdentityChallengeRecord).driverUid !== params.driverUid) {
+      throw Object.assign(new Error('Challenge does not belong to this driver.'), { status: 403, code: 'FORBIDDEN' });
+    }
+  }
   const ref = db.collection(IDENTITY_CHALLENGE_APPEALS).doc();
   const row = {
     appealId: ref.id,
@@ -746,6 +835,110 @@ export async function createIdentityChallengeAppeal(params: {
   };
   await ref.set(row);
   return row;
+}
+
+/**
+ * Secure Admin evidence access for Identity Shield.
+ * Returns hashed path refs + optional short-lived signed URLs.
+ * Never returns raw bytes or permanent public URLs; never invents VERIFIED evidence.
+ */
+export async function getIdentityChallengeEvidenceForAdmin(params: {
+  adminUid: string;
+  challengeId: string;
+  ttlSeconds?: number;
+}): Promise<{
+  challengeId: string;
+  driverUid: string;
+  status: IdentityChallengeStatus;
+  trigger: IdentityChallengeTrigger;
+  evidence: Record<string, unknown>;
+  registrationSelfieRef: string | null;
+  submittedSelfieRef: string | null;
+  registrationSelfieUrl: string | null;
+  submittedSelfieUrl: string | null;
+  urlsExpireAtMs: number | null;
+  notice: string;
+}> {
+  const snap = await db.collection(IDENTITY_CHALLENGES).doc(params.challengeId).get();
+  if (!snap.exists) {
+    throw Object.assign(new Error('Identity challenge not found.'), { status: 404 });
+  }
+  const row = { ...(snap.data() as IdentityChallengeRecord), challengeId: snap.id };
+  const ttl = Math.min(900, Math.max(60, Math.floor(params.ttlSeconds ?? 300)));
+  const expiresAt = Date.now() + ttl * 1000;
+
+  const signPath = async (storagePath: string | null): Promise<string | null> => {
+    if (!storagePath) return null;
+    if (storagePath.startsWith('http://') || storagePath.startsWith('https://')) {
+      // Never re-expose arbitrary remote URLs as signed Elite evidence.
+      return null;
+    }
+    try {
+      const admin = await import('firebase-admin');
+      const projectId = process.env.FIREBASE_PROJECT_ID;
+      if (!projectId) {
+        return null;
+      }
+      let objectPath = storagePath;
+      if (objectPath.startsWith('gs://')) {
+        const withoutScheme = objectPath.slice('gs://'.length);
+        const slash = withoutScheme.indexOf('/');
+        objectPath = slash >= 0 ? withoutScheme.slice(slash + 1) : withoutScheme;
+      }
+      const bucketName =
+        process.env.FIREBASE_STORAGE_BUCKET || `${projectId}.appspot.com`;
+      const file = admin.storage().bucket(bucketName).file(objectPath);
+      const [url] = await file.getSignedUrl({
+        action: 'read',
+        expires: expiresAt,
+      });
+      return url;
+    } catch {
+      return null;
+    }
+  };
+
+  const registrationSelfieUrl = await signPath(row.registrationSelfiePath);
+  const submittedSelfieUrl = await signPath(row.submittedSelfiePath);
+
+  await logAdminAction(
+    params.adminUid,
+    'IDENTITY_CHALLENGE_EVIDENCE_ACCESS',
+    IDENTITY_CHALLENGES,
+    params.challengeId,
+    {
+      driverUid: row.driverUid,
+      status: row.status,
+      registrationSelfieRef: hashPathRef(row.registrationSelfiePath),
+      submittedSelfieRef: hashPathRef(row.submittedSelfiePath),
+      urlsIssued: Boolean(registrationSelfieUrl || submittedSelfieUrl),
+      ttlSeconds: ttl,
+    }
+  );
+
+  // Strip any accidental raw path leakage from evidence blob.
+  const safeEvidence: Record<string, unknown> = { ...(row.evidence || {}) };
+  delete safeEvidence.registrationSelfiePath;
+  delete safeEvidence.submittedSelfiePath;
+  delete safeEvidence.rawImage;
+  delete safeEvidence.imageBytes;
+
+  return {
+    challengeId: row.challengeId,
+    driverUid: row.driverUid,
+    status: row.status,
+    trigger: row.trigger,
+    evidence: safeEvidence,
+    registrationSelfieRef: hashPathRef(row.registrationSelfiePath),
+    submittedSelfieRef: hashPathRef(row.submittedSelfiePath),
+    registrationSelfieUrl,
+    submittedSelfieUrl,
+    urlsExpireAtMs: registrationSelfieUrl || submittedSelfieUrl ? expiresAt : null,
+    notice:
+      registrationSelfieUrl || submittedSelfieUrl
+        ? 'Short-lived signed URLs issued for authorised Admin review only.'
+        : 'Metadata only — signed media URLs unavailable (missing storage path, project config, or emulator).',
+  };
 }
 
 export async function listIdentityChallengeAppeals(limit = 50) {
@@ -763,6 +956,6 @@ export async function loadIdentityChallengeEligibilityReason(
   driverUid: string,
   nowMs = Date.now()
 ): Promise<EligibilityReason | null> {
-  const open = await loadOpenChallenge(driverUid);
-  return identityChallengeBlocksOnline(open, nowMs);
+  const governing = await loadBlockingChallenge(driverUid);
+  return identityChallengeBlocksOnline(governing, nowMs);
 }

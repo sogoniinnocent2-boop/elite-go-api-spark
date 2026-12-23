@@ -1,6 +1,7 @@
 import { createMemoryDb } from '../src/taxi/db';
 import * as taxi from '../src/taxi/engine';
 import * as passenger from '../src/taxi/passengerServices';
+import { EXPLICIT_TAXI_CONSENT } from './helpers/taxiConsentFixture';
 
 async function seedEligibleFleetDriver(db: ReturnType<typeof createMemoryDb>) {
   await taxi.registerOperator(db, 'fleet-a', {
@@ -12,6 +13,7 @@ async function seedEligibleFleetDriver(db: ReturnType<typeof createMemoryDb>) {
     email: 'fleet-a@example.com',
     saIdNumber: '8505055002083',
     servicesRequested: ['LOCAL'],
+    ...EXPLICIT_TAXI_CONSENT,
   });
   await taxi.reviewOperator(db, 'admin', 'fleet-a', {
     documents: { identity: 'VERIFIED', personal: 'VERIFIED', businessRegistration: 'VERIFIED' },
@@ -31,12 +33,14 @@ async function seedEligibleFleetDriver(db: ReturnType<typeof createMemoryDb>) {
     prdpCategory: 'P',
     prdpExpiry: '2028-01-01',
     servicesRequested: ['LOCAL'],
+    ...EXPLICIT_TAXI_CONSENT,
   });
   await taxi.reviewOperator(db, 'admin', 'driver-a', {
     documents: { identity: 'VERIFIED', drivingLicence: 'VERIFIED', prdp: 'VERIFIED', operatingLicence: 'VERIFIED' },
     servicesApproved: ['LOCAL'],
   });
   const invite = await taxi.inviteFleetDriver(db, 'fleet-a', {
+    licenceExpiry: '2099-12-31', prdpExpiry: '2099-12-31',
     email: 'driver-a@example.com',
     servicesRequested: ['LOCAL'],
     clientRequestId: 'p4-invite',
@@ -44,7 +48,7 @@ async function seedEligibleFleetDriver(db: ReturnType<typeof createMemoryDb>) {
   await taxi.respondFleetInvitation(db, 'driver-a', invite.invitationId, true);
   const vehicle = await taxi.addVehicle(db, 'fleet-a', {
     registration: 'EGT400GP',
-    capacity: 4,
+    capacity: 15,
     makeModel: 'Toyota Quantum',
     colour: 'White',
     year: '2019',

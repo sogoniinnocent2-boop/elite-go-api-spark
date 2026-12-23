@@ -4,6 +4,7 @@ import {
   createIdentityChallengeAppeal,
   decideIdentityChallenge,
   getDriverIdentityChallengeState,
+  getIdentityChallengeEvidenceForAdmin,
   listIdentityChallengeAppeals,
   listIdentityChallenges,
   maybeIssueIdentityChallenge,
@@ -136,6 +137,25 @@ export async function adminListIdentityChallengeAppealsHandler(
 ): Promise<void> {
   try {
     res.json(await listIdentityChallengeAppeals(50));
+  } catch (error: any) {
+    sendErr(res, error);
+  }
+}
+
+export async function adminIdentityChallengeEvidenceHandler(
+  req: AuthenticatedRequest,
+  res: Response
+): Promise<void> {
+  try {
+    const adminUid = req.uid || '';
+    const challengeId = String(req.params.challengeId || '');
+    const ttlRaw = req.query.ttlSeconds != null ? Number(req.query.ttlSeconds) : undefined;
+    const result = await getIdentityChallengeEvidenceForAdmin({
+      adminUid,
+      challengeId,
+      ttlSeconds: Number.isFinite(ttlRaw) ? ttlRaw : undefined,
+    });
+    res.json(result);
   } catch (error: any) {
     sendErr(res, error);
   }

@@ -1,13 +1,15 @@
-﻿const admin = require('firebase-admin');
+const { assertEmulatorOnlyProbe, requireWebApiKeyFromEnv } = require('./_emulatorOnlyGuard.cjs');
+assertEmulatorOnlyProbe({ api: process.env.API });
+const admin = require('firebase-admin');
 if (!admin.apps.length) admin.initializeApp({ projectId: 'elitego-staging' });
 (async () => {
-  const api = process.env.API || 'https://participated-apnic-status-lending.trycloudflare.com/api/v1';
+  const api = process.env.API || 'http://127.0.0.1:3001/api/v1';
   const passengerUid = 'e1sGppSDSjdqWbTB9RvRVWJkELH3';
   const driverUid = 'drqYky0cN1SpJb8Kj9YWVtDxMQX2';
   const pTok = await admin.auth().createCustomToken(passengerUid);
   const dTok = await admin.auth().createCustomToken(driverUid);
   // Exchange custom token for id token needs API key
-  const key = 'AIzaSyA-KBZHRGWF4uNQBexKk6nK9e4g1aOvpjs';
+  const KEY = requireWebApiKeyFromEnv();
   async function idToken(custom) {
     const r = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=${key}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },

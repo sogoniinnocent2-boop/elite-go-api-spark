@@ -118,3 +118,28 @@ export async function shieldCreateAppealHandler(req: AuthenticatedRequest, res: 
     sendErr(res, error);
   }
 }
+
+export async function fraudAlertsHandler(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const { listFraudAlerts } = await import('../services/fraudSignalService');
+    res.json(
+      await listFraudAlerts({
+        category: req.query.category ? String(req.query.category) : undefined,
+        severity: req.query.severity ? String(req.query.severity) : undefined,
+        status: req.query.status ? String(req.query.status) : undefined,
+        limit: req.query.limit ? Number(req.query.limit) : 100,
+      })
+    );
+  } catch (error: any) {
+    sendErr(res, error);
+  }
+}
+
+export async function fraudScanHandler(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const { runFraudSignalScan } = await import('../services/fraudSignalService');
+    res.json(await runFraudSignalScan({ adminUid: req.uid || '' }));
+  } catch (error: any) {
+    sendErr(res, error);
+  }
+}

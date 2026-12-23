@@ -4,6 +4,7 @@
 import crypto from 'crypto';
 import { FieldValue } from 'firebase-admin/firestore';
 import { db } from '../config/firebase';
+import { collectAll } from './firestoreScan';
 
 const ACTIVE = new Set(['ACCEPTED', 'ARRIVED', 'IN_PROGRESS']);
 /** Hours after COMPLETED during which participants may read history (send blocked). */
@@ -123,26 +124,31 @@ export async function markTripMessagesRead(input: {
   if (access === 'CLOSED') {
     throw Object.assign(new Error('Chat history for this trip is no longer available.'), { status: 400 });
   }
-  const unread = await db
-    .collection('trips')
-    .doc(input.tripId)
-    .collection('messages')
-    .where('recipientUid', '==', input.readerUid)
-    .where('isRead', '==', false)
-    .limit(100)
-    .get();
-  if (unread.empty) return { updated: 0 };
-  const batch = db.batch();
+  const unread = {
+    docs: await collectAll(
+      db
+        .collection('trips')
+        .doc(input.tripId)
+        .collection('messages')
+        .where('recipientUid', '==', input.readerUid)
+        .where('isRead', '==', false),
+      { label: 'unread-trip-messages', ceiling: 20000 }
+    ),
+  };
+  if (unread.docs.length === 0) return { updated: 0 };
   const now = Date.now();
-  unread.docs.forEach((doc) => {
-    batch.update(doc.ref, {
-      isRead: true,
-      deliveryStatus: 'READ',
-      readAt: now
+  for (let i = 0; i < unread.docs.length; i += 400) {
+    const batch = db.batch();
+    unread.docs.slice(i, i + 400).forEach((doc) => {
+      batch.update(doc.ref, {
+        isRead: true,
+        deliveryStatus: 'READ',
+        readAt: now
+      });
     });
-  });
-  await batch.commit();
-  return { updated: unread.size };
+    await batch.commit();
+  }
+  return { updated: unread.docs.length };
 }
 
 export async function reportTripMessage(input: {

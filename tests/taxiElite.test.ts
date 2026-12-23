@@ -140,14 +140,21 @@ describe('Elite Taxi long-distance journey', () => {
       servicesRequested: 'LONG_DISTANCE',
       licenceNumber: 'L1',
       prdpNumber: 'P1',
+      licenceExpiry: '2099-12-31',
+      prdpExpiry: '2099-12-31',
       operatingLicenceNumber: 'OL1',
+      declarationAccepted: true,
+      isTermsAccepted: true,
+      isPrivacyAcknowledged: true,
+      termsVersion: '1.0',
+      privacyVersion: '1.0',
     });
     await taxi.reviewOperator(db, admin, driver, {
       documents: { identity: 'VERIFIED', drivingLicence: 'VERIFIED', prdp: 'VERIFIED', operatingLicence: 'VERIFIED' },
       servicesApproved: ['LONG_DISTANCE'],
     });
     const vehicle = await taxi.addVehicle(db, driver, {
-      registration: 'ABC123GP',
+      registration: 'ABC123GP', year: '2019',
       capacity: 15,
       makeModel: 'Toyota Quantum',
       serviceType: 'LONG_DISTANCE',

@@ -1,6 +1,7 @@
 import { createMemoryDb } from '../src/taxi/db';
 import * as taxi from '../src/taxi/engine';
 import * as passenger from '../src/taxi/passengerServices';
+import { EXPLICIT_TAXI_CONSENT } from './helpers/taxiConsentFixture';
 
 const FLEET_ID = { saIdNumber: '8505055002083' };
 
@@ -14,6 +15,7 @@ async function seedFleetAndLinkedDriver(db: ReturnType<typeof createMemoryDb>) {
     email: 'fleet-a@example.com',
     ...FLEET_ID,
     servicesRequested: ['LOCAL'],
+    ...EXPLICIT_TAXI_CONSENT,
   });
   await taxi.reviewOperator(db, 'admin', 'fleet-a', {
     documents: { identity: 'VERIFIED', personal: 'VERIFIED', businessRegistration: 'VERIFIED' },
@@ -33,12 +35,14 @@ async function seedFleetAndLinkedDriver(db: ReturnType<typeof createMemoryDb>) {
     prdpCategory: 'P',
     prdpExpiry: '2028-01-01',
     servicesRequested: ['LOCAL'],
+    ...EXPLICIT_TAXI_CONSENT,
   });
   await taxi.reviewOperator(db, 'admin', 'driver-a', {
     documents: { identity: 'VERIFIED', drivingLicence: 'VERIFIED', prdp: 'VERIFIED', operatingLicence: 'VERIFIED' },
     servicesApproved: ['LOCAL'],
   });
   const invite = await taxi.inviteFleetDriver(db, 'fleet-a', {
+    licenceExpiry: '2099-12-31', prdpExpiry: '2099-12-31',
     email: 'driver-a@example.com',
     servicesRequested: ['LOCAL'],
     clientRequestId: 'p2-invite',
@@ -63,13 +67,13 @@ describe('phase 2 vehicle management and eligibility', () => {
     expect(vehicle.operatingStatus).toBe('INSPECTION_REQUIRED');
     expect(vehicle.freshCertified).toBe(false);
     const replay = await taxi.addVehicle(db, 'fleet-a', {
-      registration: 'EGT900GP',
+      registration: 'EGT900GP', year: '2019',
       capacity: 15,
       clientRequestId: 'veh-1',
     });
     expect(replay.replayed).toBe(true);
     await expect(
-      taxi.addVehicle(db, 'driver-a', { registration: 'HAX001GP', capacity: 12 })
+      taxi.addVehicle(db, 'driver-a', { registration: 'HAX001GP', year: '2019', capacity: 12 })
     ).resolves.toBeTruthy(); // independent may own a vehicle
     const desk = await taxi.fleetDashboard(db, 'fleet-a');
     expect(desk.counts.vehicles).toBe(1);
@@ -79,7 +83,7 @@ describe('phase 2 vehicle management and eligibility', () => {
   it('2: unauthorised user cannot mutate another fleet vehicle documents', async () => {
     const db = createMemoryDb();
     await seedFleetAndLinkedDriver(db);
-    const vehicle = await taxi.addVehicle(db, 'fleet-a', { registration: 'EGT901GP', capacity: 14, clientRequestId: 'veh-2' });
+    const vehicle = await taxi.addVehicle(db, 'fleet-a', { registration: 'EGT901GP', year: '2019', capacity: 14, clientRequestId: 'veh-2' });
     await expect(
       taxi.submitVehicleDocuments(db, 'driver-a', vehicle.vehicleId, { licenceDisc: true, clientRequestId: 'doc-1' })
     ).rejects.toMatchObject({ code: 'NOT_YOUR_VEHICLE' });
@@ -88,7 +92,7 @@ describe('phase 2 vehicle management and eligibility', () => {
   it('5/7/10: document submit stays SUBMITTED and does not forge Fresh Certified', async () => {
     const db = createMemoryDb();
     await seedFleetAndLinkedDriver(db);
-    const vehicle = await taxi.addVehicle(db, 'fleet-a', { registration: 'EGT902GP', capacity: 14, clientRequestId: 'veh-3' });
+    const vehicle = await taxi.addVehicle(db, 'fleet-a', { registration: 'EGT902GP', year: '2019', capacity: 14, clientRequestId: 'veh-3' });
     const docs = (await taxi.submitVehicleDocuments(db, 'fleet-a', vehicle.vehicleId, {
       licenceDisc: true,
       roadworthy: true,
@@ -116,9 +120,12 @@ describe('phase 2 vehicle management and eligibility', () => {
       licenceNumber: 'L8',
       licenceCode: 'C1',
       prdpNumber: 'P8',
+      licenceExpiry: '2099-12-31',
+      prdpExpiry: '2099-12-31',
       servicesRequested: ['LOCAL'],
+      ...EXPLICIT_TAXI_CONSENT,
     });
-    const vehicle = await taxi.addVehicle(db, 'fleet-a', { registration: 'EGT903GP', capacity: 15, clientRequestId: 'veh-4' });
+    const vehicle = await taxi.addVehicle(db, 'fleet-a', { registration: 'EGT903GP', year: '2019', capacity: 15, clientRequestId: 'veh-4' });
     await expect(taxi.assignDriver(db, 'fleet-a', vehicle.vehicleId, 'driver-a')).rejects.toMatchObject({
       code: 'VEHICLE_NOT_CERTIFIED',
     });
@@ -148,12 +155,13 @@ describe('phase 2 vehicle management and eligibility', () => {
       email: 'fleet-b@example.com',
       saIdNumber: '9503150141087',
       servicesRequested: ['LOCAL'],
+      ...EXPLICIT_TAXI_CONSENT,
     });
     await taxi.reviewOperator(db, 'admin', 'fleet-b', {
       documents: { identity: 'VERIFIED', personal: 'VERIFIED', businessRegistration: 'VERIFIED' },
       servicesApproved: ['LOCAL'],
     });
-    const foreign = await taxi.addVehicle(db, 'fleet-b', { registration: 'BBB111GP', capacity: 12, clientRequestId: 'veh-b' });
+    const foreign = await taxi.addVehicle(db, 'fleet-b', { registration: 'BBB111GP', year: '2019', capacity: 12, clientRequestId: 'veh-b' });
     await taxi.recordInspection(db, 'inspector', { vehicleId: foreign.vehicleId, outcome: 'PASS' });
     await expect(taxi.assignDriver(db, 'fleet-a', foreign.vehicleId, 'driver-a')).rejects.toMatchObject({
       code: 'NOT_YOUR_VEHICLE',
@@ -163,7 +171,7 @@ describe('phase 2 vehicle management and eligibility', () => {
   it('16/17: unassign preserves REMOVED history row', async () => {
     const db = createMemoryDb();
     await seedFleetAndLinkedDriver(db);
-    const vehicle = await taxi.addVehicle(db, 'fleet-a', { registration: 'EGT904GP', capacity: 15, clientRequestId: 'veh-5' });
+    const vehicle = await taxi.addVehicle(db, 'fleet-a', { registration: 'EGT904GP', year: '2019', capacity: 15, clientRequestId: 'veh-5' });
     await taxi.recordInspection(db, 'inspector', { vehicleId: vehicle.vehicleId, outcome: 'PASS' });
     await taxi.assignDriver(db, 'fleet-a', vehicle.vehicleId, 'driver-a');
     const removed = await taxi.unassignDriver(db, 'fleet-a', vehicle.vehicleId, 'driver-a');
@@ -177,7 +185,7 @@ describe('phase 2 vehicle management and eligibility', () => {
     const db = createMemoryDb();
     await seedFleetAndLinkedDriver(db);
     const vehicle = await taxi.addVehicle(db, 'fleet-a', {
-      registration: 'EGT905GP',
+      registration: 'EGT905GP', year: '2019',
       capacity: 16,
       makeModel: 'Quantum',
       clientRequestId: 'veh-6',
@@ -195,7 +203,7 @@ describe('phase 2 vehicle management and eligibility', () => {
   it('19: driver cannot submit documents for fleet-owned assigned vehicle', async () => {
     const db = createMemoryDb();
     await seedFleetAndLinkedDriver(db);
-    const vehicle = await taxi.addVehicle(db, 'fleet-a', { registration: 'EGT906GP', capacity: 15, clientRequestId: 'veh-7' });
+    const vehicle = await taxi.addVehicle(db, 'fleet-a', { registration: 'EGT906GP', year: '2019', capacity: 15, clientRequestId: 'veh-7' });
     await taxi.recordInspection(db, 'inspector', { vehicleId: vehicle.vehicleId, outcome: 'PASS' });
     await taxi.assignDriver(db, 'fleet-a', vehicle.vehicleId, 'driver-a');
     await expect(
@@ -220,7 +228,7 @@ describe('phase 2 vehicle management and eligibility', () => {
     gate = await taxi.explainOnlineEligibility(db, 'driver-a');
     expect(gate.code).toBe('VEHICLE_NOT_ASSIGNED');
 
-    const vehicle = await taxi.addVehicle(db, 'fleet-a', { registration: 'EGT907GP', capacity: 15, clientRequestId: 'veh-8' });
+    const vehicle = await taxi.addVehicle(db, 'fleet-a', { registration: 'EGT907GP', year: '2019', capacity: 15, clientRequestId: 'veh-8' });
     await db.set('taxi_assignments', `${vehicle.vehicleId}_driver-a`, {
       assignmentId: `${vehicle.vehicleId}_driver-a`,
       vehicleId: vehicle.vehicleId,
@@ -247,7 +255,7 @@ describe('phase 2 vehicle management and eligibility', () => {
   it('pilot inspection is gated and admin inspection still works', async () => {
     const db = createMemoryDb();
     await seedFleetAndLinkedDriver(db);
-    const vehicle = await taxi.addVehicle(db, 'fleet-a', { registration: 'EGT908GP', capacity: 15, clientRequestId: 'veh-9' });
+    const vehicle = await taxi.addVehicle(db, 'fleet-a', { registration: 'EGT908GP', year: '2019', capacity: 15, clientRequestId: 'veh-9' });
     const pilot = await taxi.pilotRecordVehicleInspection(db, 'fleet-a', { vehicleId: vehicle.vehicleId, outcome: 'PASS' });
     expect(pilot.certificateStatus).toBe('FRESH_CERTIFIED');
     expect(pilot.note).toMatch(/EMULATOR_PILOT/);

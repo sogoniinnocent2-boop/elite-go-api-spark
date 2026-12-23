@@ -7,6 +7,7 @@ import {
   putPreferences,
   postHeartbeat,
   getOnlineEligibility,
+  postDailySafetyDeclaration,
   getOffers,
   getTripPassengerCard,
   getTripEarnings,
@@ -34,6 +35,7 @@ import {
   adminListAnnouncements,
   adminListDocumentReviews,
   adminPostDocumentReview,
+  adminGetDriverDocumentFile,
   adminPatchDriverDispatchEligibility,
   adminMarkReferralRewarded,
   postTripCall,
@@ -71,6 +73,15 @@ router.get('/preferences', authenticate, asDriver, getPreferences);
 router.put('/preferences', authenticate, asDriver, putPreferences);
 router.post('/heartbeat', authenticate, asDriver, postHeartbeat);
 router.get('/online-eligibility', authenticate, asDriver, getOnlineEligibility);
+router.get('/document-centre', authenticate, asDriver, async (req: any, res) => {
+  try {
+    const { getDriverDocumentCentre } = await import('../services/driverDocumentCentre');
+    res.json(await getDriverDocumentCentre(String(req.uid || req.user?.uid || '')));
+  } catch (e: any) {
+    res.status(400).json({ error: e.message });
+  }
+});
+router.post('/daily-safety-declaration', authenticate, asDriver, postDailySafetyDeclaration);
 router.get('/offers', authenticate, asDriver, getOffers);
 router.get('/trips/:tripId/passenger-card', authenticate, asDriver, getTripPassengerCard);
 router.get('/trips/:tripId/earnings', authenticate, asDriver, getTripEarnings);
@@ -199,6 +210,12 @@ router.post(
   authenticate,
   requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER']),
   adminPostDocumentReview
+);
+router.get(
+  '/admin/document-reviews/:driverUid/file',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER']),
+  adminGetDriverDocumentFile
 );
 router.patch(
   '/admin/drivers/:driverUid/dispatch-eligibility',

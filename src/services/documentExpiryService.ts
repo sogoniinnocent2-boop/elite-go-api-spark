@@ -65,11 +65,17 @@ function renewalInReview(review: Record<string, any> | undefined): boolean {
  */
 export function buildDocumentSnapshots(
   user: Record<string, any>,
-  discs: Array<{ status: string; expiresAt: number }>
+  discs: Array<{ status: string; expiresAt: number }>,
+  options?: { insuranceRequiredDefault?: boolean }
 ): DocumentSnapshot[] {
   const licence = user.licenceInfo ?? {};
   const vehicle = user.vehicleInfo ?? {};
   const review = user.documentReview ?? {};
+  const insuranceDefault = options?.insuranceRequiredDefault === true;
+  // Per-vehicle override wins; otherwise platform default (opt-in mandatory by default).
+  const insuranceMandatory =
+    vehicle.insuranceRequired === true ||
+    (vehicle.insuranceRequired !== false && insuranceDefault);
   // The latest issued disc (ACTIVE or EXPIRED) is the authoritative operating disc record.
   const issuedDisc = discs
     .filter((d) => (d.status === 'ACTIVE' || d.status === 'EXPIRED') && Number(d.expiresAt) > 0)
@@ -108,7 +114,7 @@ export function buildDocumentSnapshots(
     {
       kind: 'VEHICLE_INSURANCE',
       expiryDate: typeof vehicle.insuranceExpiryDate === 'string' ? vehicle.insuranceExpiryDate : null,
-      mandatoryForService: vehicle.insuranceRequired === true,
+      mandatoryForService: insuranceMandatory,
       verified: reviewApproved(vehicle.insuranceReviewStatus ?? review.vehicleInsurance?.status),
       renewalInProgress: renewalInReview(review.vehicleInsurance),
     },
@@ -135,13 +141,25 @@ export function describeDocumentRows(snapshots: DocumentSnapshot[], todayYmd: st
       ? Math.round((Date.parse(`${doc.expiryDate}T00:00:00Z`) - Date.parse(`${todayYmd}T00:00:00Z`)) / 86_400_000)
       : null;
     let status: DocumentStatusRow['status'];
-    if (!doc.expiryDate) status = 'MISSING';
-    else if (!doc.verified) status = 'UNVERIFIED';
-    else if (daysUntil !== null && daysUntil < 0) status = doc.mandatoryForService ? 'EXPIRED' : 'NOT_REQUIRED';
+    // Optional / not-applicable docs must never look like a missing mandatory renewal.
+    if (!doc.mandatoryForService) {
+      if (doc.renewalInProgress) status = 'RENEWAL_IN_REVIEW';
+      else if (!doc.expiryDate && !doc.verified) status = 'NOT_REQUIRED';
+      else if (doc.expiryDate && !doc.verified) status = 'UNVERIFIED';
+      else if (daysUntil !== null && daysUntil < 0) status = 'NOT_REQUIRED';
+      else if (daysUntil !== null && daysUntil <= 30 && doc.verified) status = 'EXPIRING';
+      else if (doc.verified && doc.expiryDate) status = 'VALID';
+      else status = 'NOT_REQUIRED';
+    } else if (!doc.expiryDate) status = 'MISSING';
     else if (doc.renewalInProgress) status = 'RENEWAL_IN_REVIEW';
-    else if (!doc.mandatoryForService) status = 'NOT_REQUIRED';
+    else if (!doc.verified) status = 'UNVERIFIED';
+    else if (daysUntil !== null && daysUntil < 0) status = 'EXPIRED';
     else if (daysUntil !== null && daysUntil <= 30) status = 'EXPIRING';
     else status = 'VALID';
+
+    const restrictsMissingMandatory =
+      doc.mandatoryForService && (status === 'MISSING' || status === 'UNVERIFIED' || status === 'EXPIRED');
+
     return {
       kind: doc.kind,
       label: DOCUMENT_LABELS[doc.kind],
@@ -152,9 +170,44 @@ export function describeDocumentRows(snapshots: DocumentSnapshot[], todayYmd: st
       renewalInProgress: doc.renewalInProgress,
       status,
       reminderLevel: plan.action === 'REMIND' ? plan.level : plan.action === 'RESTRICT' ? 'RESTRICTED' : null,
-      restrictsOperation: plan.action === 'RESTRICT',
+      // Expired verified docs still restrict via plan; missing/unverified mandatory also block Online.
+      restrictsOperation: plan.action === 'RESTRICT' || restrictsMissingMandatory,
     };
   });
+}
+
+/** Structured Online eligibility reasons from applicable document rows (API-authoritative). */
+export function documentOnlineEligibilityReasons(
+  rows: DocumentStatusRow[]
+): Array<{ requirement: string; code: string; status: string; message: string }> {
+  const out: Array<{ requirement: string; code: string; status: string; message: string }> = [];
+  for (const row of rows) {
+    if (!row.mandatoryForService || !row.restrictsOperation) continue;
+    const label = row.label;
+    if (row.status === 'MISSING') {
+      out.push({
+        requirement: 'DOCUMENTS',
+        code: `${row.kind}_MISSING`,
+        status: 'MISSING',
+        message: `${label} is missing. Upload your valid document to continue.`,
+      });
+    } else if (row.status === 'EXPIRED') {
+      out.push({
+        requirement: 'DOCUMENTS',
+        code: `${row.kind}_EXPIRED`,
+        status: 'EXPIRED',
+        message: `${label} has expired. Replace the expired document before going online.`,
+      });
+    } else if (row.status === 'UNVERIFIED' || row.status === 'RENEWAL_IN_REVIEW') {
+      out.push({
+        requirement: 'DOCUMENTS',
+        code: `${row.kind}_PENDING_REVIEW`,
+        status: 'PENDING',
+        message: `${label} is waiting for Elite Go review. Uploading is not the same as approval.`,
+      });
+    }
+  }
+  return out;
 }
 
 export async function loadDriverDocumentStatus(uid: string, nowMs = Date.now()): Promise<{
@@ -166,7 +219,17 @@ export async function loadDriverDocumentStatus(uid: string, nowMs = Date.now()):
   const user = (userSnap.data() ?? {}) as Record<string, any>;
   const discs = await loadDriverDiscs(uid);
   const today = johannesburgDate(nowMs);
-  const rows = describeDocumentRows(buildDocumentSnapshots(user, discs), today);
+  let insuranceRequiredDefault = false;
+  try {
+    const { getVehiclePolicyConfig } = await import('./vehiclePolicy');
+    insuranceRequiredDefault = (await getVehiclePolicyConfig()).insuranceRequiredDefault === true;
+  } catch {
+    insuranceRequiredDefault = false;
+  }
+  const rows = describeDocumentRows(
+    buildDocumentSnapshots(user, discs, { insuranceRequiredDefault }),
+    today
+  );
   return { today, rows, restricted: rows.some((r) => r.restrictsOperation) };
 }
 

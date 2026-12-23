@@ -13,6 +13,7 @@
 import { db } from '../config/firebase';
 import { FieldValue } from 'firebase-admin/firestore';
 import crypto from 'crypto';
+import { collectAll } from './firestoreScan';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -354,6 +355,35 @@ export async function getDriverBalance(driverUid: string): Promise<DriverWallet>
 
 // ─── Transaction history ──────────────────────────────────────────────────────
 
+/**
+ * EVERY ledger row of a driver inside [fromMs, toMs] (cursor-paginated, no fixed cap).
+ * Statements, reconciliation and any total must use this, not getDriverTransactions(…, N):
+ * that returns only the newest N rows, so a busy driver's period figures were silently partial.
+ */
+export async function getDriverTransactionsInPeriod(
+  driverUid: string,
+  fromMs: number,
+  toMs: number
+): Promise<LedgerTransaction[]> {
+  const base = db.collection('driverTransactions').where('driverUid', '==', driverUid);
+  let docs: FirebaseFirestore.QueryDocumentSnapshot[];
+  try {
+    docs = await collectAll(base.where('createdAt', '>=', fromMs).where('createdAt', '<=', toMs).orderBy('createdAt', 'desc'), {
+      label: 'driver-transactions-in-period',
+      ceiling: 100000,
+    });
+  } catch (err) {
+    const msg = String((err as { message?: string })?.message || err);
+    if (!/requires an index|FAILED_PRECONDITION/i.test(msg)) throw err;
+    // Composite index still building (Spark/staging): read the driver's rows and range-filter in memory.
+    docs = (await collectAll(base, { label: 'driver-transactions-in-period-noindex', ceiling: 100000 })).filter((d) => {
+      const at = Number((d.data() as LedgerTransaction).createdAt || 0);
+      return at >= fromMs && at <= toMs;
+    });
+  }
+  return docs.map((d) => d.data() as LedgerTransaction);
+}
+
 export async function getDriverTransactions(
   driverUid: string,
   limitN = 50
@@ -363,6 +393,16 @@ export async function getDriverTransactions(
     .where('driverUid', '==', driverUid)
     .orderBy('createdAt', 'desc')
     .limit(limitN)
-    .get();
+    .get()
+    .catch(async (err: unknown) => {
+      const msg = String((err as { message?: string })?.message || err);
+      if (!/requires an index|FAILED_PRECONDITION/i.test(msg)) throw err;
+      // Spark staging may lack the composite index while it builds — sort in memory.
+      const fallback = await db.collection('driverTransactions').where('driverUid', '==', driverUid).limit(Math.max(limitN * 2, 100)).get();
+      const docs = [...fallback.docs].sort(
+        (a, b) => Number((b.data() as LedgerTransaction).createdAt || 0) - Number((a.data() as LedgerTransaction).createdAt || 0)
+      );
+      return { docs: docs.slice(0, limitN) } as FirebaseFirestore.QuerySnapshot;
+    });
   return snap.docs.map((d) => d.data() as LedgerTransaction);
 }

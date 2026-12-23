@@ -3,6 +3,7 @@
  * Automations are conservative: notify + audit; rematch only via existing cancel/rematch paths.
  */
 import { db } from '../config/firebase';
+import { collectAll } from './firestoreScan';
 import { SCHEDULE_LIVE_DISPATCH_LEAD_MS } from './scheduleReservation';
 import { notifyTripRequested } from './notificationService';
 import { tripDisplayReference } from './tripReference';
@@ -36,7 +37,8 @@ export async function runJourneyGuardScan(now = Date.now()): Promise<{
   alerts: JourneyGuardAlert[];
 }> {
   const horizon = now + 6 * 60 * 60 * 1000;
-  const snap = await db.collection('trips').where('bookingType', '==', 'SCHEDULED').limit(100).get();
+  // Every open SCHEDULED trip (was: an arbitrary 100 trips of all time, including finished ones).
+  const snap = { docs: (await collectAll(db.collection('trips').where('status', 'in', ['REQUESTED', 'ACCEPTED', 'SCHEDULED', 'ARRIVED']), { label: 'journey-guard-open-trips', ceiling: 50000 })).filter((d) => d.data().bookingType === 'SCHEDULED') };
   const alerts: JourneyGuardAlert[] = [];
   let scanned = 0;
 

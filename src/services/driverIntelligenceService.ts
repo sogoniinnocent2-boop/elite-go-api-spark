@@ -7,6 +7,8 @@
 import crypto from 'crypto';
 import { FieldValue } from 'firebase-admin/firestore';
 import { db } from '../config/firebase';
+import { collectAll, countOf } from './firestoreScan';
+import { parsePageRequest, readPage, toPaged, type PageRequest, type Paged } from './adminPagination';
 import { getDriverBalance, getDriverTransactions } from './ledgerService';
 import { isExcludedFromBusinessReporting } from './ledgerReporting';
 import { listDriverExpenses } from './driverExperienceService';
@@ -397,9 +399,16 @@ export const VAULT_SLOTS = [
 ] as const;
 
 export async function getDigitalVault(driverUid: string) {
-  const studio = await db.collection('users').doc(driverUid).collection('verificationStudio').get();
+  // Targeted getAll for known vault slots — never full verificationStudio history scan.
+  // Missing slot docs remain MISSING (not treated as approved).
+  const slotRefs = VAULT_SLOTS.map((slot) =>
+    db.collection('users').doc(driverUid).collection('verificationStudio').doc(slot)
+  );
+  const studioSnaps = slotRefs.length > 0 ? await db.getAll(...slotRefs) : [];
   const bySlot: Record<string, any> = {};
-  for (const d of studio.docs) bySlot[d.id] = d.data();
+  for (const d of studioSnaps) {
+    if (d.exists) bySlot[d.id] = d.data();
+  }
 
   // Merge legacy licence/prdp/vehicle confirmations
   const user = (await db.collection('users').doc(driverUid).get()).data() ?? {};
@@ -469,18 +478,19 @@ export async function confirmVaultUpload(
   if (!allowedPrefix.some((p) => path.startsWith(p))) {
     throw new Error('storagePath must be under an owned vault prefix.');
   }
-  // Vehicle year eligibility — reject < 2010 when year is supplied or already on profile.
+  // Vehicle year eligibility — floor from Firestore config/vehiclePolicy when year is supplied or on profile.
   {
-    const { assertVehicleYearEligible, vehicleYearBlocksOnline } = await import('./vehiclePolicy');
+    const { assertVehicleYearEligible, resolveMinVehicleYear, vehicleYearBlocksOnline } = await import('./vehiclePolicy');
+    const minVehicleYear = await resolveMinVehicleYear();
     if (body.vehicleYear != null && body.vehicleYear !== '') {
-      assertVehicleYearEligible(body.vehicleYear);
+      assertVehicleYearEligible(body.vehicleYear, 'Vehicle year', minVehicleYear);
     }
     if (slot === 'VEHICLE' || slot === 'VEHICLE_REG' || slot.includes('VEHICLE')) {
       const userSnap = await db.collection('users').doc(driverUid).get();
-      const block = vehicleYearBlocksOnline(userSnap.data()?.vehicleInfo);
+      const block = vehicleYearBlocksOnline(userSnap.data()?.vehicleInfo, minVehicleYear);
       if (block) throw new Error(`INVALID_ARGUMENT: ${block}`);
       if (body.vehicleYear != null && body.vehicleYear !== '') {
-        const year = assertVehicleYearEligible(body.vehicleYear);
+        const year = assertVehicleYearEligible(body.vehicleYear, 'Vehicle year', minVehicleYear);
         if (year != null) {
           await db.collection('users').doc(driverUid).set(
             { vehicleInfo: { year: String(year) }, updatedAt: Date.now() },
@@ -505,11 +515,15 @@ export async function confirmVaultUpload(
   } catch (e: any) {
     if (String(e.message).includes('does not exist')) throw e;
   }
+  const { inspectStoredUpload } = await import('../documents/storedUploadInspection');
+  const inspection = await inspectStoredUpload(driverUid, slot, path, { mimeType: mime || null });
   const doc = {
     slot,
     storagePath: path,
     status: 'UPLOADED',
     reviewStatus: 'PENDING_REVIEW',
+    inspection,
+    expiryAt: null, // a replacement never inherits the previous document's validity
     uploadedAt: Date.now(),
     consentAt: Date.now(),
     mimeType: mime || null,
@@ -536,48 +550,112 @@ export async function adminReviewVaultSlot(
   adminUid: string,
   driverUid: string,
   slot: string,
-  body: { decision: 'APPROVED' | 'REJECTED'; notes?: string; expiryAt?: number | null }
+  body: {
+    decision: 'APPROVED' | 'REJECTED';
+    notes?: string;
+    expiryAt?: number | null;
+    /** When set, the slot must still be in this reviewStatus or the write is refused (409). */
+    expectedReviewStatus?: string | null;
+  }
 ) {
   const ref = db.collection('users').doc(driverUid).collection('verificationStudio').doc(slot);
-  const snap = await ref.get();
-  if (!snap.exists) throw new Error('Vault slot not found.');
-  const decision = body.decision === 'APPROVED' ? 'APPROVED' : 'REJECTED';
+  const indexRef = db.collection('vaultReviewIndex').doc(`${driverUid}_${slot}`);
+  // Safeguards: no self-review, an explicit decision, a stated reason for rejection, and nothing approved that was never uploaded.
+  if (adminUid === driverUid) throw Object.assign(new Error('You cannot review your own documents.'), { status: 403 });
+  if (body.decision !== 'APPROVED' && body.decision !== 'REJECTED') throw new Error('decision must be APPROVED or REJECTED.');
+  const decision: 'APPROVED' | 'REJECTED' = body.decision;
+  const notes = String(body.notes || '').trim();
+  if (decision === 'REJECTED' && notes.length < 5) throw new Error('A reason is required when rejecting a document.');
+  const expected = typeof body.expectedReviewStatus === 'string' ? body.expectedReviewStatus.trim().toUpperCase() : '';
   const reviewedAt = Date.now();
-  await ref.set(
-    {
-      reviewStatus: decision,
-      reviewedByUid: adminUid,
-      reviewedAt,
-      reviewNotes: String(body.notes || '').slice(0, 1000),
-      expiryAt: body.expiryAt ?? snap.data()?.expiryAt ?? null,
-    },
-    { merge: true }
-  );
-  await db.collection('vaultReviewIndex').doc(`${driverUid}_${slot}`).set(
-    {
-      driverUid,
-      slot,
-      reviewStatus: decision,
-      reviewedByUid: adminUid,
-      reviewedAt,
-      updatedAt: reviewedAt,
-    },
-    { merge: true }
-  );
-  await audit('VAULT_SLOT_REVIEWED', adminUid, { driverUid, slot, decision });
+  let previousReviewStatus: string | null = null;
+
+  try {
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) throw Object.assign(new Error('Vault slot not found.'), { status: 404, code: 'VAULT_SLOT_NOT_FOUND' });
+      const data = snap.data() || {};
+      previousReviewStatus = data.reviewStatus != null ? String(data.reviewStatus) : null;
+      if (expected && previousReviewStatus !== expected) {
+        throw Object.assign(new Error('Document review status changed. Refresh and try again.'), {
+          status: 409,
+          code: 'STALE_REVIEW_STATUS',
+          currentReviewStatus: previousReviewStatus,
+        });
+      }
+      // Same decision again is refused; overturning APPROVED ↔ REJECTED is allowed (Ops correction).
+      if (previousReviewStatus === decision) {
+        throw Object.assign(new Error('This document was already decided. Refresh and try again.'), {
+          status: 409,
+          code: 'ALREADY_DECIDED',
+          currentReviewStatus: previousReviewStatus,
+        });
+      }
+      if (decision === 'APPROVED') {
+        if (data.status !== 'UPLOADED' || !data.storagePath) throw new Error('Only an uploaded document can be approved.');
+        if (data.inspection?.verdict === 'UNUSABLE') {
+          throw new Error('This file could not be read properly. Ask the driver to upload it again instead of approving it.');
+        }
+        if (body.expiryAt != null && !(Number.isFinite(Number(body.expiryAt)) && Number(body.expiryAt) > Date.now())) {
+          throw new Error('A document that has already expired cannot be approved.');
+        }
+      }
+      tx.set(
+        ref,
+        {
+          reviewStatus: decision,
+          reviewedByUid: adminUid,
+          reviewedAt,
+          reviewNotes: String(body.notes || '').slice(0, 1000),
+          expiryAt: body.expiryAt ?? data.expiryAt ?? null,
+        },
+        { merge: true }
+      );
+      tx.set(
+        indexRef,
+        {
+          driverUid,
+          slot,
+          reviewStatus: decision,
+          reviewedByUid: adminUid,
+          reviewedAt,
+          updatedAt: reviewedAt,
+        },
+        { merge: true }
+      );
+    });
+  } catch (err: any) {
+    if (err?.code === 'STALE_REVIEW_STATUS' || err?.code === 'ALREADY_DECIDED' || err?.code === 'VAULT_SLOT_NOT_FOUND') {
+      throw err;
+    }
+    throw err;
+  }
+
+  await audit('VAULT_SLOT_REVIEWED', adminUid, {
+    driverUid,
+    slot,
+    decision,
+    reasonGiven: notes.length > 0,
+    previousReviewStatus,
+  });
+  if (decision === 'REJECTED') {
+    // Recalculate now: a driver who is online and loses a mandatory document goes offline immediately.
+    const { checkEliteDriverOnlineEligibility, forceOfflineIfIneligible } = await import('./driverOnlineEligibility');
+    const user = (await db.collection('users').doc(driverUid).get()).data() ?? null;
+    await forceOfflineIfIneligible(driverUid, await checkEliteDriverOnlineEligibility(driverUid, user), user).catch(() => undefined);
+  }
   // Never flip verificationStatus to APPROVED here
-  return (await ref.get()).data();
+  return { ...(await ref.get()).data(), previousReviewStatus };
 }
 
 export async function adminListVaultReviews(status = 'PENDING_REVIEW') {
   // Scan recent users' studio is expensive; use flat index collection if present
-  const idx = await db
-    .collection('vaultReviewIndex')
-    .where('reviewStatus', '==', status)
-    .limit(100)
-    .get()
-    .catch(async () => ({ docs: [] as any[] }));
-  if (idx.docs.length) return idx.docs.map((d: any) => d.data());
+  // The WHOLE waiting list, oldest upload first, then cut (was: any 100 rows, so the longest-waiting driver could be hidden).
+  const idx = {
+    docs: (await collectAll(db.collection('vaultReviewIndex').where('reviewStatus', '==', status), { label: 'vault-review-queue', ceiling: 50_000 }).catch(() => [] as any[])) as any[],
+  };
+  idx.docs.sort((a: any, b: any) => Number(a.data().uploadedAt || 0) - Number(b.data().uploadedAt || 0));
+  if (idx.docs.length) return idx.docs.slice(0, 200).map((d: any) => d.data());
   return {
     reviews: [],
     note: 'Open a driver profile verification studio or ensure vaultReviewIndex is populated on upload.',
@@ -781,13 +859,53 @@ export async function upsertPersonalAvailability(
 // ─── Feature 9 — Benefits Marketplace ─────────────────────────────────────────
 
 export async function listBenefits(activeOnly = true) {
-  const snap = await db.collection('driverBenefitsProviders').limit(100).get();
-  let rows = snap.docs.map((d) => d.data());
-  if (activeOnly) rows = rows.filter((r) => r.isActive === true && r.verified === true);
+  // Complete read (no silent 100-row cap): drivers see only verified + active listings, Admin sees every listing.
+  const base = db.collection('driverBenefitsProviders');
+  const query = activeOnly ? base.where('verified', '==', true).where('isActive', '==', true) : base;
+  const docs = await collectAll(query);
+  const rows = docs.map((d) => d.data());
   return {
     providers: rows,
-    note: 'Only Admin-verified listings are shown. No fabricated partnerships.',
+    note: activeOnly
+      ? 'Only Admin-verified listings are shown. No fabricated partnerships.'
+      : 'Admin view: every listing, including unverified and inactive ones. Only verified, active listings reach drivers.',
   };
+}
+
+const BENEFIT_PATCHABLE: Record<string, (v: unknown) => unknown> = {
+  name: (v) => String(v ?? '').trim().slice(0, 120),
+  category: (v) => String(v || 'OTHER').slice(0, 40),
+  description: (v) => String(v ?? '').slice(0, 2000),
+  contactPhone: (v) => String(v ?? '').slice(0, 30),
+  contactEmail: (v) => String(v ?? '').slice(0, 120),
+  terms: (v) => String(v ?? '').slice(0, 2000),
+  validityUntil: (v) => (typeof v === 'number' ? v : null),
+  discountSummary: (v) => String(v ?? '').slice(0, 300),
+  verified: (v) => v === true,
+  isActive: (v) => v !== false,
+};
+
+/** Partial update of one existing listing. Only the supplied fields change; nothing is defaulted or blanked. */
+export async function adminPatchBenefitProvider(adminUid: string, providerId: string, body: Record<string, unknown>) {
+  const ref = db.collection('driverBenefitsProviders').doc(String(providerId || '').trim() || '_missing_');
+  const snap = await ref.get();
+  if (!snap.exists) throw Object.assign(new Error('Benefit provider not found.'), { status: 404 });
+  const patch: Record<string, unknown> = {};
+  for (const [key, clean] of Object.entries(BENEFIT_PATCHABLE)) {
+    if (Object.prototype.hasOwnProperty.call(body ?? {}, key)) patch[key] = clean(body[key]);
+  }
+  if (Object.keys(patch).length === 0) throw Object.assign(new Error('Nothing to update.'), { status: 400 });
+  if ('name' in patch && !patch.name) throw Object.assign(new Error('name cannot be empty.'), { status: 400 });
+  patch.updatedAt = Date.now();
+  patch.updatedByUid = adminUid;
+  await ref.set(patch, { merge: true });
+  const auditDetails: Record<string, unknown> = {
+    providerId: ref.id,
+    fields: Object.keys(patch).filter((k) => k !== 'updatedAt' && k !== 'updatedByUid'),
+  };
+  if (typeof patch.verified === 'boolean') auditDetails.verified = patch.verified;
+  await audit('BENEFIT_PROVIDER_PATCH', adminUid, auditDetails);
+  return (await ref.get()).data();
 }
 
 export async function adminUpsertBenefitProvider(adminUid: string, body: any) {
@@ -976,9 +1094,9 @@ export async function listSafetyCheckIns(driverUid: string) {
   return snap.docs.map((d) => d.data());
 }
 
-export async function adminListSafetyCheckIns() {
-  const snap = await db.collection('driverSafetyCheckIns').limit(100).get();
-  return snap.docs.map((d) => {
+export async function adminListSafetyCheckIns(page?: PageRequest): Promise<Paged<any>> {
+  const p = await readPage(db.collection('driverSafetyCheckIns'), page ?? parsePageRequest({}, { limit: 100 }));
+  const rows = p.docs.map((d) => {
     const x = d.data();
     return {
       checkInId: x.checkInId,
@@ -990,18 +1108,14 @@ export async function adminListSafetyCheckIns() {
       emergencyDispatch: x.emergencyDispatch,
     };
   });
+  return toPaged(p, rows);
 }
 
 // ─── Feature 12 — Elite Membership ────────────────────────────────────────────
 
 export async function getMembership(driverUid: string) {
-  const completed = await db
-    .collection('trips')
-    .where('driverUid', '==', driverUid)
-    .where('status', '==', 'COMPLETED')
-    .limit(200)
-    .get();
-  const count = completed.size;
+  // Exact count (was: size of a 200-row page, so a driver with more than 200 trips was shown "200").
+  const count = await countOf(db.collection('trips').where('driverUid', '==', driverUid).where('status', '==', 'COMPLETED'));
   const rulesSnap = await db.collection('driverMembershipRules').where('isActive', '==', true).limit(20).get();
   const rules = rulesSnap.docs.map((d) => d.data());
   const tier =
@@ -1168,16 +1282,17 @@ export async function getDriverIntelligence(driverUid: string) {
 
 export async function adminIntelligenceOverview() {
   // Aggregate counts only — no private PII dumps
-  const [disputes, checkIns, benefits, fuel] = await Promise.all([
-    db.collection('driverDisputes').limit(50).get(),
-    db.collection('driverSafetyCheckIns').limit(50).get(),
-    db.collection('driverBenefitsProviders').limit(50).get(),
+  // Exact server-side counts over the WHOLE collections (the old version counted inside the first 50 documents only).
+  const [openDisputes, activeCheckIns, verifiedBenefits, fuel] = await Promise.all([
+    countOf(db.collection('driverDisputes').where('status', '==', 'OPEN')),
+    countOf(db.collection('driverSafetyCheckIns').where('status', '==', 'ACTIVE')),
+    countOf(db.collection('driverBenefitsProviders').where('verified', '==', true).where('isActive', '==', true)),
     db.collection('driverFuelPurchases').limit(1).get(),
   ]);
   return {
-    openDisputes: disputes.docs.filter((d) => d.data().status === 'OPEN').length,
-    activeCheckIns: checkIns.docs.filter((d) => d.data().status === 'ACTIVE').length,
-    verifiedBenefits: benefits.docs.filter((d) => d.data().verified && d.data().isActive).length,
+    openDisputes,
+    activeCheckIns,
+    verifiedBenefits,
     fuelPurchasesIndexed: !fuel.empty,
     generatedAt: Date.now(),
     note: 'Aggregate operational indicators only. Open a driver record for private details with role checks.',

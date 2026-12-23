@@ -40,6 +40,8 @@ import {
   adminVaultList,
   adminVaultReview,
   adminBenefitsUpsert,
+  adminBenefitsList,
+  adminBenefitsPatch,
   adminMembershipRule,
   adminFairnessPatch,
   adminFairnessList,
@@ -89,7 +91,8 @@ router.post('/admin/vault/:driverUid/:slot/review', authenticate, expansionAdmin
 router.post('/admin/vault/reviews/:driverUid/:slot', authenticate, expansionAdmin, adminVaultReview);
 router.post('/admin/benefits', authenticate, expansionAdmin, adminBenefitsUpsert);
 router.post('/admin/benefits/providers', authenticate, expansionAdmin, adminBenefitsUpsert);
-router.get('/admin/benefits/providers', authenticate, expansionAdmin, getBenefits);
+router.get('/admin/benefits/providers', authenticate, expansionAdmin, adminBenefitsList);
+router.patch('/admin/benefits/providers/:providerId', authenticate, expansionAdmin, adminBenefitsPatch);
 router.post('/admin/membership/rules', authenticate, expansionAdmin, adminMembershipRule);
 router.get('/admin/driver-club', authenticate, expansionAdmin, adminDriverClubConfigGet);
 router.put('/admin/driver-club', authenticate, expansionAdmin, adminDriverClubConfigPut);
@@ -97,8 +100,9 @@ router.get('/admin/demand-intelligence', authenticate, expansionAdmin, adminDema
 router.get('/admin/membership/rules', authenticate, expansionAdmin, async (req, res, next) => {
   try {
     const { db } = await import('../config/firebase');
-    const snap = await db.collection('driverMembershipRules').limit(50).get();
-    res.json({ rules: snap.docs.map((d) => d.data()) });
+    const { collectAll } = await import('../services/firestoreScan');
+    const docs = await collectAll(db.collection('driverMembershipRules'), { label: 'driver-membership-rules', ceiling: 10_000 });
+    res.json({ rules: docs.map((d) => d.data()), complete: true });
   } catch (e) {
     next(e);
   }
@@ -114,9 +118,11 @@ router.patch('/admin/support-centre/cases/:caseId', authenticate, expansionAdmin
 router.get('/admin/fuel-expenses', authenticate, expansionAdmin, async (req, res, next) => {
   try {
     const { db } = await import('../config/firebase');
-    const snap = await db.collection('driverFuelPurchases').limit(100).get();
+    const { parsePageRequest, readPage, pageMeta } = await import('../services/adminPagination');
+    const page = await readPage(db.collection('driverFuelPurchases'), parsePageRequest(req.query, { limit: 100 }));
     res.json({
-      purchases: snap.docs.map((d) => d.data()),
+      purchases: page.docs.map((d) => d.data()),
+      ...pageMeta(page),
       note: 'Personal fuel logs — not ledger transactions.',
     });
   } catch (e) {

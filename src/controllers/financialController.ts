@@ -23,6 +23,7 @@ import {
 } from '../services/financialReconciliationService';
 import { confirmElectronicSettlement } from '../services/settlementService';
 import { db } from '../config/firebase';
+import { collectAll, scanAll } from '../services/firestoreScan';
 import { assertActiveAdmin } from '../middleware/roles';
 
 async function assertAdmin(uid: string): Promise<boolean> {
@@ -39,6 +40,15 @@ export async function getBalance(req: Request, res: Response): Promise<void> {
     const isThursday = isThursdayInJohannesburg();
     const nextThursday = nextThursdayMidnightJoziMs();
     const payoutProvider = payoutProviderReadiness();
+    const cashHeldByDriver =
+      wallet.availableBalanceCents === 0 &&
+      wallet.pendingBalanceCents === 0 &&
+      wallet.totalEarnedCents > 0;
+    const cashNote =
+      'Cash trip fares are collected by you — see Total Earned. Available Balance only holds settled electronic payouts.';
+    const providerNote = [payoutProvider.note, cashHeldByDriver ? cashNote : null]
+      .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      .join(' ');
     res.json({
       ...wallet,
       cashOutInfo: {
@@ -46,7 +56,11 @@ export async function getBalance(req: Request, res: Response): Promise<void> {
         earlyFeeCents: isThursday ? 0 : EARLY_CASHOUT_FEE_CENTS,
         nextFreeCashOutMs: isThursday ? null : nextThursday,
       },
-      payoutProvider,
+      payoutProvider: {
+        ...payoutProvider,
+        note: providerNote || payoutProvider.note || null,
+      },
+      cashHeldByDriver,
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -268,6 +282,51 @@ export async function getStatementPDF(req: Request, res: Response): Promise<void
 }
 
 // ── Admin: GET /api/v1/admin/financial/summary ────────────────────────────────
+/** FINAL company trip financial rows for Admin Finance desk (no client Firestore). */
+export async function listAdminCompanyTripFinancials(req: Request, res: Response): Promise<void> {
+  const adminUid = (req as any).user?.uid;
+  if (!adminUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
+  try {
+    if (!(await assertAdmin(adminUid))) {
+      res.status(403).json({ error: 'Forbidden.' }); return;
+    }
+    const daysRaw = Number(req.query.days);
+    const days = Number.isFinite(daysRaw) ? Math.min(Math.max(Math.trunc(daysRaw), 1), 365) : 30;
+    const since = Date.now() - days * 24 * 60 * 60 * 1000;
+    // Complete read of the requested window (was: the first 500 FINAL rows of all time, then date-filtered).
+    const finalRows = (
+      await collectAll(db.collection('company_trip_financials').where('completedAt', '>=', since), {
+        label: 'admin-company-trip-financials',
+      })
+    ).filter((d) => d.data().phase === 'FINAL');
+    const trips = finalRows
+      .map((d) => {
+        const data = d.data();
+        const method = String(data.paymentMethod ?? 'UNKNOWN').toUpperCase();
+        const completedAt = typeof data.completedAt === 'number' ? data.completedAt : 0;
+        return {
+          tripId: String(data.tripId || d.id),
+          finalFareCents: typeof data.grossFareCents === 'number' ? data.grossFareCents : 0,
+          commissionAmountCents: typeof data.commissionAmountCents === 'number' ? data.commissionAmountCents : 0,
+          driverNetCents: typeof data.driverNetCents === 'number' ? data.driverNetCents : 0,
+          tipsCents: typeof data.tipsCents === 'number' ? data.tipsCents : 0,
+          commissionRatePercent: typeof data.commissionRatePercent === 'number' ? data.commissionRatePercent : 0,
+          commissionRateType: String(data.commissionRateType || 'STANDARD'),
+          paymentMethod: method,
+          paymentProvider: null as string | null,
+          paymentSandbox: method === 'ELECTRONIC',
+          completedAt,
+          driverUid: String(data.driverUid || ''),
+          reconciledRevenueCents: typeof data.reconciledRevenueCents === 'number' ? data.reconciledRevenueCents : 0,
+        };
+      })
+      .filter((row) => row.completedAt >= since);
+    res.json({ source: 'API', days, trips });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
 export async function getAdminFinancialSummary(req: Request, res: Response): Promise<void> {
   const adminUid = (req as any).user?.uid;
   if (!adminUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
@@ -279,22 +338,16 @@ export async function getAdminFinancialSummary(req: Request, res: Response): Pro
 
     // Aggregate from completed trips (last 30 days)
     const thirtyDaysAgo = Date.now() - 30 * 24 * 60 * 60 * 1000;
-    const financeSnap = await db
-      .collection('company_trip_financials')
-      .where('phase', '==', 'FINAL')
-      .limit(500)
-      .get();
-
     let totalGrossCents = 0;
     let totalCommissionCents = 0;
     let reconciledRevenueCents = 0;
     let cashTripCount = 0;
     let electronicTripCount = 0;
 
-    financeSnap.docs.forEach((d) => {
+    // Complete read of every FINAL row in the 30-day window (was: first 500 FINAL rows of all time, then date-filtered).
+    await scanAll(db.collection('company_trip_financials').where('completedAt', '>=', thirtyDaysAgo), (d) => {
       const t = d.data();
-      const completedAt = typeof t.completedAt === 'number' ? t.completedAt : 0;
-      if (completedAt < thirtyDaysAgo) return;
+      if (t.phase !== 'FINAL') return;
       const fare: number = typeof t.grossFareCents === 'number' ? t.grossFareCents : 0;
       const commission: number = typeof t.commissionAmountCents === 'number' ? t.commissionAmountCents : 0;
       const reconciled: number = typeof t.reconciledRevenueCents === 'number' ? t.reconciledRevenueCents : 0;
@@ -500,6 +553,28 @@ export async function listAdminTripRefunds(req: Request, res: Response): Promise
     res.json({ refunds, payoutProvider: payoutProviderReadiness() });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
+  }
+}
+
+export async function getPayoutDestination(req: Request, res: Response): Promise<void> {
+  const driverUid = (req as any).user?.uid || (req as any).uid;
+  if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
+  try {
+    const { getDriverPayoutDestination } = await import('../services/payoutDestinationService');
+    res.json(await getDriverPayoutDestination(driverUid));
+  } catch (err: any) {
+    res.status(err.status || 500).json({ error: err.message, code: err.code });
+  }
+}
+
+export async function putBankPayoutDestination(req: Request, res: Response): Promise<void> {
+  const driverUid = (req as any).user?.uid || (req as any).uid;
+  if (!driverUid) { res.status(401).json({ error: 'Unauthorized' }); return; }
+  try {
+    const { putDriverBankPayoutDestination } = await import('../services/payoutDestinationService');
+    res.json(await putDriverBankPayoutDestination(driverUid, req.body));
+  } catch (err: any) {
+    res.status(err.status || 500).json({ error: err.message, code: err.code });
   }
 }
 

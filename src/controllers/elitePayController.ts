@@ -5,6 +5,7 @@
 import { Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/auth';
 import { db } from '../config/firebase';
+import { collectAll } from '../services/firestoreScan';
 import { mapApiError } from '../services/tripLifecycle';
 import {
   ELITE_PAY_DAILY_TOPUP_CAP_CENTS,
@@ -41,12 +42,17 @@ export async function getWallet(req: AuthenticatedRequest, res: Response): Promi
     const wallet = await getEliteWallet(uid);
     const readiness = paystackReadinessSummary();
     const since = Date.now() - 24 * 60 * 60 * 1000;
-    const topUpSnap = await db
-      .collection('paystack_transactions')
-      .where('uid', '==', uid)
-      .where('purpose', '==', ELITE_PAY_TOPUP_PURPOSE)
-      .limit(50)
-      .get();
+    // Pending purchases are selected by status (was: any 50 of the user's top-ups, which could hide a live pending one).
+    const topUpSnap = {
+      docs: await collectAll(
+        db
+          .collection('paystack_transactions')
+          .where('uid', '==', uid)
+          .where('purpose', '==', ELITE_PAY_TOPUP_PURPOSE)
+          .where('status', 'in', ['INITIALIZED', 'PENDING']),
+        { label: 'elite-pay-pending-topups', ceiling: 20_000 }
+      ),
+    };
     const pendingTopUps = topUpSnap.docs
       .map((d): Record<string, any> => ({ reference: d.id, ...d.data() }))
       .filter((t) => (t.status === 'INITIALIZED' || t.status === 'PENDING') && Number(t.createdAtMs ?? 0) >= since)

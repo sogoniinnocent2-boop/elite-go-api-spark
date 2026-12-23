@@ -8,7 +8,10 @@
 
 import crypto from 'crypto';
 import { FieldValue } from 'firebase-admin/firestore';
+import type { Query } from 'firebase-admin/firestore';
 import { db } from '../config/firebase';
+import { collectAll, countOf } from './firestoreScan';
+import { parsePageRequest, readPage, toPaged, type PageRequest, type Paged } from './adminPagination';
 import { getDriverBalance, getDriverTransactions } from './ledgerService';
 
 // ─── Work / rest policy ───────────────────────────────────────────────────────
@@ -581,12 +584,8 @@ export async function setAvailabilitySchedule(
 
 export async function listScheduledTripOffers(driverUid: string) {
   const now = Date.now();
-  const snap = await db
-    .collection('trips')
-    .where('status', '==', 'SCHEDULED')
-    .limit(50)
-    .get()
-    .catch(async () => ({ docs: [] as Array<{ id: string; data: () => any }> }));
+  // Every SCHEDULED trip is considered (was: an arbitrary 50 platform-wide, hiding offers); failures are not swallowed to "no offers".
+  const snap = { docs: await collectAll(db.collection('trips').where('status', '==', 'SCHEDULED'), { label: 'scheduled-trip-offers', ceiling: 50_000 }) };
 
   const offers = [];
   for (const doc of snap.docs) {
@@ -685,8 +684,8 @@ export async function listCompliments(driverUid: string) {
 }
 
 export async function getAchievements(driverUid: string) {
-  const trips = await db.collection('trips').where('driverUid', '==', driverUid).where('status', '==', 'COMPLETED').limit(200).get();
-  const completed = trips.size;
+  // Exact count (was: size of a 200-row page).
+  const completed = await countOf(db.collection('trips').where('driverUid', '==', driverUid).where('status', '==', 'COMPLETED'));
   const milestones = [
     { id: 'first_trip', title: 'First completed trip', threshold: 1 },
     { id: 'trips_10', title: '10 completed trips', threshold: 10 },
@@ -914,11 +913,13 @@ export function getUiStrings(locale: string) {
 
 // ─── Admin list helpers ───────────────────────────────────────────────────────
 
-export async function adminListInspections(status?: string) {
-  const snap = await db.collection('vehicleInspections').limit(100).get();
-  let rows = snap.docs.map((d) => d.data());
-  if (status) rows = rows.filter((r) => r.status === status);
-  return rows.sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+export async function adminListInspections(status?: string, page?: PageRequest): Promise<Paged<any>> {
+  // Status is filtered by the database (a filter applied after a capped read would hide matching rows on later pages).
+  let base: Query = db.collection('vehicleInspections');
+  if (status) base = base.where('status', '==', status);
+  const p = await readPage(base, page ?? parsePageRequest({}, { limit: 100 }));
+  const rows = p.docs.map((d) => d.data()).sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+  return toPaged(p, rows);
 }
 
 export async function adminReviewInspection(

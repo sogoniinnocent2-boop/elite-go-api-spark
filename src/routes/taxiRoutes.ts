@@ -9,6 +9,7 @@ import * as taxi from '../taxi/engine';
 import * as fleetAdmin from '../taxi/adminFleetDesk';
 import * as associations from '../taxi/associations';
 import * as passenger from '../taxi/passengerServices';
+import * as schoolSafe from '../taxi/schoolSafeguarding';
 import * as journey from '../taxi/journey';
 import {
   TAXI_ADMIN_CASH_ROLES,
@@ -18,6 +19,9 @@ import {
   taxiUserProfile,
 } from '../taxi/identity';
 import { taxiNotificationProviders } from '../taxi/notify';
+import { IdentityRegistryError, claimServiceRegistration } from '../services/identityRegistry';
+import { phoneEvidence } from './identityRoutes';
+import { welcomeAfterTaxiApplication } from '../services/welcomeEmailService';
 
 const router = Router();
 const db = createFirestoreTaxiDb();
@@ -41,6 +45,32 @@ function asyncRoute(handler: (req: AuthenticatedRequest, res: Response) => Promi
     });
   };
 }
+
+async function getActiveLegalConfig(): Promise<taxi.ActiveLegalConfig> {
+  const defaults: taxi.ActiveLegalConfig = {
+    activeTermsVersion: '1.0',
+    activePrivacyNoticeVersion: '1.0',
+    termsUrl: 'https://legal.elitego.app/terms',
+    privacyNoticeUrl: 'https://legal.elitego.app/privacy',
+  };
+  try {
+    const snap = await firestore.collection('config').doc('legal').get();
+    if (!snap.exists) return defaults;
+    const data = snap.data() || {};
+    return {
+      activeTermsVersion: String(data.activeTermsVersion || defaults.activeTermsVersion).trim() || defaults.activeTermsVersion,
+      activePrivacyNoticeVersion: String(data.activePrivacyNoticeVersion || defaults.activePrivacyNoticeVersion).trim() || defaults.activePrivacyNoticeVersion,
+      termsUrl: String(data.termsUrl || defaults.termsUrl).trim() || defaults.termsUrl,
+      privacyNoticeUrl: String(data.privacyNoticeUrl || defaults.privacyNoticeUrl).trim() || defaults.privacyNoticeUrl,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+router.get('/legal-config', authenticate, asyncRoute(async (_req, res) => {
+  res.json(await getActiveLegalConfig());
+}));
 
 router.get('/commercial', authenticate, asyncRoute(async (_req, res) => {
   res.json(await taxi.getCommercial(db));
@@ -67,26 +97,60 @@ router.post('/operators', authenticate, asyncRoute(async (req, res) => {
   if (isAnonymousSignIn(provider)) {
     throw new TaxiError(401, 'ACCOUNT_REQUIRED', 'Create an email and password before submitting a taxi application.');
   }
-  const operator = await taxi.registerOperator(db, req.uid!, req.body || {});
+  // One registration per verified identity for the Taxi Driver service; survives account deletion.
+  // (Fleet owners are businesses and are handled by their own journey.)
+  if (req.body?.accountKind !== 'FLEET_OWNER' && String(req.body?.saIdNumber || req.body?.passportNumber || '').trim()) {
+    const { identity } = taxi.operatorIdentity(req.body || {}, undefined, 'TAXI_DRIVER');
+    try {
+      await claimServiceRegistration({
+        uid: req.uid!,
+        category: 'TAXI_DRIVER',
+        identity,
+        phone: phoneEvidence(req, req.body?.phone),
+        source: 'POST /taxi/operators',
+      });
+    } catch (error) {
+      if (error instanceof IdentityRegistryError) throw new TaxiError(error.status, error.code, error.message);
+      throw error;
+    }
+  }
+  const legalConfig = await getActiveLegalConfig();
+  const operator = await taxi.registerOperator(db, req.uid!, req.body || {}, legalConfig);
   const userRef = firestore.collection('users').doc(req.uid!);
   const existingUser = await userRef.get();
   const existingRole = String(existingUser.get('role') || 'NONE');
   const taxiRole = roleForTaxiAccountKind(operator.accountKind);
-  // Allow PASSENGER → taxi role after an explicit taxi application. Never demote DRIVER/ADMIN.
+  // Explicit taxi/fleet application sets the primary app role so the correct dashboard opens.
+  // PASSENGER and Elite DRIVER may convert after an intentional taxi journey. Never overwrite
+  // SUPER_ADMIN / OPERATIONS_ADMIN / other staff roles. Same taxi role remains idempotent.
+  const staffRoles = new Set(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'FINANCE_ADMIN', 'SAFETY_OFFICER']);
   const maySetTaxiRole =
     !existingUser.exists ||
     existingRole === 'NONE' ||
     existingRole === 'PASSENGER' ||
-    existingRole === taxiRole;
-  if (maySetTaxiRole) {
+    existingRole === 'DRIVER' ||
+    existingRole === taxiRole ||
+    (existingRole === 'FLEET_DRIVER' && taxiRole === 'FLEET_DRIVER');
+  const accepted = operator.isTermsAccepted === true && operator.isPrivacyAcknowledged === true;
+  if (maySetTaxiRole && !staffRoles.has(existingRole)) {
     await userRef.set(taxiUserProfile({
       uid: req.uid!,
       fullName: operator.fullName,
       email: operator.email,
       phone: operator.phone,
       role: taxiRole,
-      isTermsAccepted: true,
+      isTermsAccepted: accepted,
+      termsConsent: accepted
+        ? { version: String(operator.termsVersion || legalConfig.activeTermsVersion), acceptedAt: Number(operator.acceptedAt || Date.now()) }
+        : null,
+      privacyAcknowledgement: accepted
+        ? { version: String(operator.privacyVersion || legalConfig.activePrivacyNoticeVersion), acknowledgedAt: Number(operator.acceptedAt || Date.now()) }
+        : null,
     }), { merge: true });
+  }
+  // Welcome / onboarding email for taxi journeys (queued when live email is unavailable).
+  if (!existingUser.exists || existingRole !== taxiRole) {
+    void welcomeAfterTaxiApplication(req.uid!, operator.accountKind);
   }
   res.status(201).json(operator);
 }));
@@ -95,16 +159,58 @@ router.get('/operators/me', authenticate, asyncRoute(async (req, res) => {
   res.json({ operator: await taxi.myOperator(db, req.uid!) });
 }));
 
+router.get('/operators/me/consent-history', authenticate, asyncRoute(async (req, res) => {
+  res.json({ consentHistory: await taxi.listOperatorConsentHistory(db, req.uid!) });
+}));
+
+router.post('/operators/documents', authenticate, asyncRoute(async (req, res) => {
+  const { verifyStoredOperatorDocument } = await import('../services/adminDocumentFile');
+  const saved = await taxi.submitOperatorDocuments(db, req.uid!, req.body || {}, {
+    verifyUploadedObject: verifyStoredOperatorDocument,
+  });
+  res.status(saved.replayed ? 200 : 201).json(saved);
+}));
+
+/**
+ * Owner-only server-streamed preview of a Taxi / Fleet operator's own compliance document.
+ * No public URL is ever returned; path comes strictly from the operator's own record.
+ */
+router.get('/operators/me/documents/:kind/file', authenticate, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { readOwnOperatorDocumentFile } = await import('../services/adminDocumentFile');
+    const file = await readOwnOperatorDocumentFile({
+      requesterUid: req.uid!,
+      kind: req.params.kind,
+      operator: await db.get(taxi.COL.operators, req.uid!),
+    });
+    res.setHeader('Content-Type', file.contentType);
+    res.setHeader('Content-Length', String(file.bytes.length));
+    res.setHeader('Cache-Control', 'no-store, private');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Content-Disposition', `${file.inline ? 'inline' : 'attachment'}; filename="${file.fileName.replace(/[^A-Za-z0-9._-]/g, '_')}"`);
+    res.status(200).send(file.bytes);
+  } catch (e: any) {
+    const status = typeof e?.status === 'number' ? e.status : 500;
+    res.status(status).json({ error: status === 500 ? 'Could not read the document.' : e.message, code: e?.code ?? 'ERROR' });
+  }
+});
+
 router.get('/workspace', authenticate, asyncRoute(async (req, res) => {
   res.json(await passenger.myWorkspace(db, req.uid!));
 }));
 
 router.post('/fleets', authenticate, asyncRoute(async (req, res) => {
-  res.status(201).json(await taxi.registerFleet(db, req.uid!, req.body || {}));
+  const legalConfig = await getActiveLegalConfig();
+  res.status(201).json(await taxi.registerFleet(db, req.uid!, req.body || {}, undefined, legalConfig));
 }));
 
 router.get('/fleet', authenticate, asyncRoute(async (req, res) => {
   res.json(await taxi.fleetDashboard(db, req.uid!));
+}));
+
+router.get('/fleet/vehicles/compliance', authenticate, asyncRoute(async (req, res) => {
+  res.json(await taxi.fleetVehicleCompliance(db, req.uid!));
 }));
 
 router.get('/fleet/operations', authenticate, asyncRoute(async (req, res) => {
@@ -202,10 +308,36 @@ router.post('/pilot/ensure-ops-admin', asyncRoute(async (_req, res) => {
 }));
 
 router.post('/fleet/drivers/:applicationId/consent', authenticate, asyncRoute(async (req, res) => {
-  res.json(await taxi.consentFleetDriver(db, req.uid!, req.params.applicationId, req.body || {}, {
-    email: req.user?.email ?? null,
-    emailVerified: req.user?.email_verified === true,
-  }));
+  const legalConfig = await getActiveLegalConfig();
+  const saved = await taxi.consentFleetDriver(
+    db,
+    req.uid!,
+    req.params.applicationId,
+    req.body || {},
+    {
+      email: req.user?.email ?? null,
+      emailVerified: req.user?.email_verified === true,
+    },
+    legalConfig
+  );
+  if (saved.operator && saved.operator.isTermsAccepted === true && saved.operator.isPrivacyAcknowledged === true) {
+    const acceptedAt = Number(saved.operator.acceptedAt || Date.now());
+    await firestore.collection('users').doc(req.uid!).set(
+      {
+        isTermsAccepted: true,
+        termsConsent: {
+          version: String(saved.operator.termsVersion || legalConfig.activeTermsVersion),
+          acceptedAt,
+        },
+        privacyAcknowledgement: {
+          version: String(saved.operator.privacyVersion || legalConfig.activePrivacyNoticeVersion),
+          acknowledgedAt: acceptedAt,
+        },
+      },
+      { merge: true }
+    );
+  }
+  res.json(saved);
 }));
 
 router.get('/fleet/drivers/:applicationId', authenticate, asyncRoute(async (req, res) => {
@@ -362,8 +494,15 @@ router.post('/availability', authenticate, asyncRoute(async (req, res) => {
   res.json(await taxi.setAvailability(db, req.uid!, req.body?.online === true));
 }));
 
+/** Model-year floors from `config/vehiclePolicy` (defaults Driver 2006 / Taxi 2010). Falls back to defaults on read failure. */
+async function vehicleFloors(): Promise<taxi.VehicleFloorOptions> {
+  const { resolveVehicleYearFloors } = await import('../services/vehiclePolicy');
+  const floors = await resolveVehicleYearFloors();
+  return { minDriverYear: floors.driver, minTaxiYear: floors.taxi };
+}
+
 router.post('/vehicles', authenticate, asyncRoute(async (req, res) => {
-  const vehicle = await taxi.addVehicle(db, req.uid!, req.body || {});
+  const vehicle = await taxi.addVehicle(db, req.uid!, req.body || {}, await vehicleFloors());
   res.status(vehicle.replayed ? 200 : 201).json(vehicle);
 }));
 
@@ -386,6 +525,11 @@ router.post('/vehicles/:vehicleId/remove', authenticate, asyncRoute(async (req, 
 
 router.get('/vehicles/mine', authenticate, asyncRoute(async (req, res) => {
   res.json({ vehicles: await taxi.listOperatorVehicles(db, req.uid!) });
+}));
+
+router.get('/membership/disclosure', authenticate, asyncRoute(async (req, res) => {
+  const kind = req.query?.kind === 'FLEET_VEHICLE' ? 'FLEET_VEHICLE' : 'INDEPENDENT';
+  res.json(await taxi.membershipDisclosure(db, req.uid!, kind));
 }));
 
 router.post('/membership/accept', authenticate, asyncRoute(async (req, res) => {
@@ -458,7 +602,7 @@ router.post('/school/contracts/:contractId/confirm', authenticate, asyncRoute(as
 }));
 
 router.post('/school/contracts/:contractId/payment', authenticate, asyncRoute(async (req, res) => {
-  res.json(await passenger.confirmSchoolPayment(db, req.uid!, req.params.contractId, req.body?.reference || ''));
+  res.json(await passenger.confirmSchoolPayment(db, req.uid!, req.params.contractId, req.body || {}));
 }));
 
 router.post('/school/contracts/:contractId/attendance', authenticate, asyncRoute(async (req, res) => {
@@ -473,6 +617,46 @@ router.post('/school/contracts/:contractId/absence', authenticate, asyncRoute(as
   res.status(201).json(await passenger.reportSchoolAbsence(db, req.uid!, req.params.contractId, req.body || {}));
 }));
 
+router.post('/school/contracts/:contractId/daily-pin', authenticate, asyncRoute(async (req, res) => {
+  res.status(201).json(await schoolSafe.issueSchoolDailyPin(db, req.uid!, req.params.contractId, req.body || {}));
+}));
+
+router.post('/school/contracts/:contractId/exceptions', authenticate, asyncRoute(async (req, res) => {
+  res.status(201).json(await schoolSafe.reportSchoolException(db, req.uid!, req.params.contractId, req.body || {}));
+}));
+
+router.get('/school/contracts/:contractId/exceptions', authenticate, asyncRoute(async (req, res) => {
+  res.json({ exceptions: await schoolSafe.listSchoolExceptions(db, req.uid!, req.params.contractId, false) });
+}));
+
+router.post('/school/learners/:learnerId/emergency-contacts', authenticate, asyncRoute(async (req, res) => {
+  res.status(201).json(await schoolSafe.saveLearnerEmergencyContact(db, req.uid!, req.params.learnerId, req.body || {}));
+}));
+
+router.get('/school/learners/:learnerId/emergency-contacts', authenticate, asyncRoute(async (req, res) => {
+  res.json({ contacts: await schoolSafe.listLearnerEmergencyContacts(db, req.uid!, req.params.learnerId, false) });
+}));
+
+router.post('/school/learners/:learnerId/consent/revoke', authenticate, asyncRoute(async (req, res) => {
+  res.json(await schoolSafe.revokeSchoolConsent(db, req.uid!, req.params.learnerId, String(req.body?.reason || '')));
+}));
+
+router.post('/school/incidents', authenticate, asyncRoute(async (req, res) => {
+  res.status(201).json(await schoolSafe.reportSchoolIncident(db, req.uid!, req.body || {}));
+}));
+
+router.get('/school/incidents/:incidentId', authenticate, asyncRoute(async (req, res) => {
+  res.json(await schoolSafe.getSchoolIncident(db, req.uid!, req.params.incidentId, false));
+}));
+
+router.post('/school/contracts/:contractId/payment/corrections', authenticate, asyncRoute(async (req, res) => {
+  res.status(201).json(await schoolSafe.requestSchoolPaymentCorrection(db, req.uid!, req.params.contractId, req.body || {}));
+}));
+
+router.get('/school/contracts/:contractId/payment/history', authenticate, asyncRoute(async (req, res) => {
+  res.json(await schoolSafe.paymentCorrectionHistory(db, req.uid!, req.params.contractId, false));
+}));
+
 router.get('/school/manifest', authenticate, asyncRoute(async (req, res) => {
   res.json(await passenger.schoolDailyManifest(db, req.uid!, String(req.query.date || '')));
 }));
@@ -483,6 +667,10 @@ router.get('/school/calendars', authenticate, asyncRoute(async (req, res) => {
 
 router.post('/work/employers', authenticate, asyncRoute(async (req, res) => {
   res.status(201).json(await passenger.saveEmployer(db, req.uid!, req.body || {}));
+}));
+
+router.post('/work/employers/:employerId/consent/revoke', authenticate, asyncRoute(async (req, res) => {
+  res.json(await schoolSafe.revokeWorkConsent(db, req.uid!, req.params.employerId, String(req.body?.reason || '')));
 }));
 
 router.get('/work/employers', authenticate, asyncRoute(async (req, res) => {
@@ -568,6 +756,30 @@ router.get('/complaints/mine', authenticate, asyncRoute(async (req, res) => {
 
 router.get('/admin/contracts', authenticate, requireRole(support), asyncRoute(async (_req, res) => {
   res.json(await passenger.adminContractSummaries(db));
+}));
+
+router.post('/admin/school/incidents/:incidentId', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
+  res.json(await schoolSafe.adminHandleSchoolIncident(db, req.uid!, req.params.incidentId, req.body || {}));
+}));
+
+router.post('/admin/school/exceptions/:exceptionId', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
+  res.json(await schoolSafe.adminHandleSchoolException(db, req.uid!, req.params.exceptionId, req.body || {}));
+}));
+
+router.get('/admin/school/contracts/:contractId/exceptions', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
+  res.json({ exceptions: await schoolSafe.listSchoolExceptions(db, req.uid!, req.params.contractId, true) });
+}));
+
+router.get('/admin/school/learners/:learnerId/emergency-contacts', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
+  res.json({ contacts: await schoolSafe.listLearnerEmergencyContacts(db, req.uid!, req.params.learnerId, true) });
+}));
+
+router.post('/admin/school/payment-corrections/:correctionId', authenticate, requireRole(ops), asyncRoute(async (req, res) => {
+  res.json(await schoolSafe.approveSchoolPaymentCorrection(db, req.uid!, req.params.correctionId, req.body || {}));
+}));
+
+router.get('/admin/school/contracts/:contractId/payment/history', authenticate, requireRole(support), asyncRoute(async (req, res) => {
+  res.json(await schoolSafe.paymentCorrectionHistory(db, req.uid!, req.params.contractId, true));
 }));
 
 router.get('/admin/passengers', authenticate, requireRole(passengerView), asyncRoute(async (req, res) => {
@@ -716,9 +928,10 @@ router.post('/bookings/:bookingId/review', authenticate, asyncRoute(async (req, 
   res.status(201).json(await taxi.addReview(db, req.uid!, req.params.bookingId, req.body || {}));
 }));
 
-router.post('/bookings/:bookingId/share', authenticate, asyncRoute(async (req, res) => {
-  res.status(201).json(await taxi.shareJourney(db, req.uid!, req.params.bookingId, req.body?.contactName || ''));
-}));
+// NOTE (Mission 9): a second POST /bookings/:bookingId/share that called taxi.shareJourney
+// was removed — Express never reached it. The live handler above is journey.createShare
+// (Android uses response fields `link` + `note`). taxi.shareJourney remains available for
+// direct calls / tests but is not mounted.
 
 router.get('/bookings/:bookingId/receipt', authenticate, asyncRoute(async (req, res) => {
   res.json(await taxi.receipt(db, req.uid!, req.params.bookingId));
@@ -805,6 +1018,44 @@ router.post('/admin/operators/:operatorId/review', authenticate, requireRole(rev
   res.json(await taxi.reviewOperator(db, req.uid!, req.params.operatorId, req.body || {}));
 }));
 
+router.get('/admin/operators/:operatorId/consent-history', authenticate, requireRole(support), asyncRoute(async (req, res) => {
+  const consentHistory = await taxi.listOperatorConsentHistory(db, req.params.operatorId);
+  const { logAdminAction } = await import('../audit/auditLogger');
+  await logAdminAction(req.uid!, 'OPERATOR_CONSENT_HISTORY_VIEWED', 'taxi_operators', req.params.operatorId, {
+    count: consentHistory.length,
+    adminRole: (req as any).userRole ?? null,
+  });
+  res.json({ consentHistory });
+}));
+
+/**
+ * Audited preview of a Taxi / Fleet operator compliance document file (identity, drivingLicence, prdp, operatingLicence, association, businessRegistration).
+ * Bytes are streamed through the API (no public/signed URL); path comes strictly from the operator record.
+ */
+router.get('/admin/operators/:operatorId/documents/:kind/file', authenticate, requireRole(review), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { readOperatorDocumentFile } = await import('../services/adminDocumentFile');
+    const file = await readOperatorDocumentFile({
+      adminUid: req.uid!,
+      adminRole: (req as any).userRole,
+      operatorId: req.params.operatorId,
+      kind: req.params.kind,
+      operator: await db.get(taxi.COL.operators, req.params.operatorId),
+      reason: typeof req.query.reason === 'string' ? req.query.reason : undefined,
+    });
+    res.setHeader('Content-Type', file.contentType);
+    res.setHeader('Content-Length', String(file.bytes.length));
+    res.setHeader('Cache-Control', 'no-store, private');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Content-Disposition', `${file.inline ? 'inline' : 'attachment'}; filename="${file.fileName.replace(/[^A-Za-z0-9._-]/g, '_')}"`);
+    res.status(200).send(file.bytes);
+  } catch (e: any) {
+    const status = typeof e?.status === 'number' ? e.status : 500;
+    res.status(status).json({ error: status === 500 ? 'Could not read the document.' : e.message, code: e?.code ?? 'ERROR' });
+  }
+});
+
 router.post('/admin/inspections', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
   res.status(201).json(await taxi.recordInspection(db, req.uid!, req.body || {}));
 }));
@@ -815,8 +1066,44 @@ router.post('/admin/subscriptions/:subscriptionId/record-payment', authenticate,
 
 router.get('/admin/operators', authenticate, requireRole(support), asyncRoute(async (_req, res) => {
   const rows = await taxi.listForAdmin(db, 'taxi_operators');
+  const kinds = ['identity', 'drivingLicence', 'prdp', 'operatingLicence', 'association', 'businessRegistration'] as const;
   res.json({
-    operators: rows.map((row) => taxi.publicOperator(row)),
+    operators: rows.map((row) => {
+      const pub = taxi.publicOperator(row);
+      const { documentStoragePaths: _stripped, documentMeta: rawMeta, ...safePub } = pub;
+      const documentFiles = Object.fromEntries(
+        kinds.map((k) => [
+          k,
+          typeof row.documentStoragePaths?.[k] === 'string' && row.documentStoragePaths[k].trim() !== '',
+        ])
+      );
+      const documentVersions = Object.fromEntries(
+        kinds
+          .filter((k) => rawMeta?.[k] && typeof rawMeta[k] === 'object')
+          .map((k) => [
+            k,
+            {
+              uploadedAt: rawMeta[k].uploadedAt ?? null,
+              replacementCount: Number(rawMeta[k].replacementCount || 0),
+              contentType: rawMeta[k].contentType ?? null,
+              sizeBytes: rawMeta[k].sizeBytes ?? null,
+            },
+          ])
+      );
+      return {
+        ...safePub,
+        documentFiles,
+        documentVersions,
+        consentSummary: {
+          isTermsAccepted: row.isTermsAccepted === true,
+          isPrivacyAcknowledged: row.isPrivacyAcknowledged === true,
+          termsVersion: row.termsVersion || null,
+          privacyVersion: row.privacyVersion || null,
+          acceptedAt: row.acceptedAt || null,
+          consentRecordCount: Array.isArray(row.consentRecordIds) ? row.consentRecordIds.length : 0,
+        },
+      };
+    }),
   });
 }));
 
@@ -853,9 +1140,38 @@ router.get('/admin/vehicles', authenticate, requireRole(support), asyncRoute(asy
 router.get('/admin/vehicles/:vehicleId', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
   res.json(await fleetAdmin.adminGetVehicle(db, req.params.vehicleId));
 }));
+router.post('/admin/vehicles/:vehicleId/eligibility-review', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
+  res.json(await taxi.resolveVehicleEligibilityReview(db, req.uid!, req.params.vehicleId, req.body || {}, await vehicleFloors()));
+}));
 router.post('/admin/vehicles/:vehicleId/documents/review', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
   res.json(await fleetAdmin.adminReviewVehicleDocuments(db, req.uid!, req.params.vehicleId, req.body || {}));
 }));
+/**
+ * Audited preview of a vehicle compliance document file (licence disc, roadworthy, ownership, operating authority).
+ * Bytes are streamed through the API (no signed URL); the path comes from the vehicle record, never from the client.
+ */
+router.get('/admin/vehicles/:vehicleId/documents/:kind/file', authenticate, requireRole(safety), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { readVehicleDocumentFile } = await import('../services/adminDocumentFile');
+    const file = await readVehicleDocumentFile({
+      adminUid: req.uid!,
+      vehicleId: req.params.vehicleId,
+      kind: req.params.kind,
+      vehicle: await db.get(taxi.COL.vehicles, req.params.vehicleId),
+      reason: typeof req.query.reason === 'string' ? req.query.reason : undefined,
+    });
+    res.setHeader('Content-Type', file.contentType);
+    res.setHeader('Content-Length', String(file.bytes.length));
+    res.setHeader('Cache-Control', 'no-store, private');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Content-Disposition', `${file.inline ? 'inline' : 'attachment'}; filename="${file.fileName.replace(/[^A-Za-z0-9._-]/g, '_')}"`);
+    res.status(200).send(file.bytes);
+  } catch (e: any) {
+    const status = typeof e?.status === 'number' ? e.status : 500;
+    res.status(status).json({ error: status === 500 ? 'Could not read the document.' : e.message, code: e?.code ?? 'ERROR' });
+  }
+});
 router.get('/admin/assignments', authenticate, requireRole(support), asyncRoute(async (req, res) => {
   res.json(await fleetAdmin.adminListAssignments(db, {
     fleetId: req.query.fleetId ? String(req.query.fleetId) : undefined,
@@ -876,9 +1192,14 @@ router.get('/admin/inspections', authenticate, requireRole(safety), asyncRoute(a
     vehicleId: req.query.vehicleId ? String(req.query.vehicleId) : undefined,
   }));
 }));
+// Registered before any `/admin/subscriptions/:id...` route. Read-only; statuses are derived, amounts server-calculated.
+router.get('/admin/subscriptions/desk-report', authenticate, requireRole(ops), asyncRoute(async (_req, res) => {
+  res.json(await taxi.adminSubscriptionDeskReport(db));
+}));
 router.get('/admin/subscriptions', authenticate, requireRole(ops), asyncRoute(async (req, res) => {
   res.json(await fleetAdmin.adminListSubscriptions(db, {
     ownerUid: req.query.ownerUid ? String(req.query.ownerUid) : undefined,
+    kind: req.query.kind ? String(req.query.kind) : undefined,
   }));
 }));
 router.get('/admin/fleet-ops-report', authenticate, requireRole(ops), asyncRoute(async (_req, res) => {

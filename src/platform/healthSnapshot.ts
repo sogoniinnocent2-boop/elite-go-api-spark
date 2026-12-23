@@ -33,7 +33,8 @@ export function buildHealthPayload(now = new Date()) {
       stagingProjectNumber: EXPECTED_STAGING_PROJECT_NUMBER,
       stagingAndroidAppId: EXPECTED_STAGING_ANDROID_APP_ID,
       legacyCloudProjectId: PRODUCTION_FIREBASE_PROJECT_ID,
-      note: 'Emulator pilots use szengo-3c533 + emulator hosts. Staging cloud uses elitego-staging. Do not confuse Firebase Console "Production" Auth label with Elite Go production customers.',
+      founderProductionProjectIdConfigured: !!String(process.env.FOUNDER_PRODUCTION_FIREBASE_PROJECT_ID || '').trim(),
+      note: 'Emulator pilots use szengo-3c533 + emulator hosts. Staging cloud uses elitego-staging. Production project ID is founder-named and is not assumed from the legacy ID.',
     },
     authenticationArchitecture: {
       accountIdentity: 'Firebase Auth email/password (Android + Admin). Google Sign-In may be enabled in Console but is not required for Driver OTP.',

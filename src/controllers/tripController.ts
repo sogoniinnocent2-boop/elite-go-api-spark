@@ -14,6 +14,7 @@ import {
   proposeTripFare,
   increaseTripFare,
   confirmCashTip,
+  confirmCashCollection,
   consentShareSolo,
   markPassengerReady,
   createTripRequest,
@@ -35,6 +36,7 @@ import {
   passengerScheduleCentre,
 } from '../services/scheduleCentreService';
 import { listJourneyGuardAlerts, runJourneyGuardScan } from '../services/journeyGuardService';
+import { issuePickupQr, verifyPickupQrTrusted } from '../services/pickupQr';
 
 function hashToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken).digest('hex');
@@ -294,7 +296,6 @@ export async function resolveTripShare(req: Request, res: Response): Promise<voi
 
     const waiting = waitingSnapshotFromTrip(tripData, Date.now());
     const publicTripInfo = {
-      tripId: tripData.tripId || shareData.tripId,
       status: escapeHtml(tripData.status),
       pickupLocation: tripData.pickupLocation ? { address: escapeHtml(tripData.pickupLocation.address) } : null,
       destination: tripData.destination ? { address: escapeHtml(tripData.destination.address) } : null,
@@ -304,16 +305,12 @@ export async function resolveTripShare(req: Request, res: Response): Promise<voi
       contactName: escapeHtml(shareData.contactName),
       expiresAt: shareData.expiresAt,
       arrivedAt: tripData.arrivedAt ?? null,
+      lastLocationUpdatedAt: minimizedDriverLocation?.updatedAt ?? null,
       waiting: {
         phase: waiting.phase,
-        waitingComplimentaryMs: waiting.waitingComplimentaryMs,
-        waitingBillableMs: waiting.waitingBillableMs,
-        waitingChargesCents: waiting.waitingChargesCents,
-        waitingRateCentsPerMin: waiting.waitingRateCentsPerMin,
         remainingComplimentaryMs: waiting.remainingComplimentaryMs,
         waitingStartedAt: waiting.waitingStartedAt,
-        waitingEndedAt: waiting.waitingEndedAt,
-        note: waiting.note,
+        note: waiting.note ? escapeHtml(waiting.note) : null,
       },
     };
 
@@ -386,6 +383,27 @@ export async function verifyPickupPin(req: AuthenticatedRequest, res: Response):
   }
 }
 
+/** Passenger: obtain a fresh short-lived pickup QR credential for their active booking. */
+export async function issuePickupQrCredential(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const result = await issuePickupQr(String(req.params.tripId || ''), req.uid!);
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json(result);
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+/** Driver: verify a scanned passenger QR. Same boarding result as the 4-digit PIN. */
+export async function verifyPickupQr(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const result = await verifyPickupQrTrusted(String(req.body.tripId), req.uid!, req.body.token);
+    res.status(200).json(result);
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
 export async function createTrip(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const result = await createTripRequest({
@@ -416,7 +434,10 @@ export async function createTrip(req: AuthenticatedRequest, res: Response): Prom
       paymentProvider: req.body.paymentProvider,
       paymentMethodId: req.body.paymentMethodId,
       paymentAuthorizationReference: req.body.paymentAuthorizationReference,
-      promoCode: req.body.promoCode
+      promoCode: req.body.promoCode,
+      bookedForOther: req.body.bookedForOther,
+      travellerName: req.body.travellerName,
+      travellerPhone: req.body.travellerPhone
     });
     res.status(result.isExisting ? 200 : 201).json(result);
   } catch (error: any) {
@@ -444,6 +465,16 @@ export async function confirmTip(req: AuthenticatedRequest, res: Response): Prom
     const tripId = String(req.params.tripId || '').trim();
     const result = await confirmCashTip(tripId, req.uid!);
     res.status(200).json(result);
+  } catch (error: any) {
+    mapApiError(error, res);
+  }
+}
+
+/** POST /trips/:tripId/cash/confirm — the assigned driver confirms the cash fare was collected. */
+export async function confirmCashFare(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const tripId = String(req.params.tripId || '').trim();
+    res.status(200).json(await confirmCashCollection(tripId, req.uid!));
   } catch (error: any) {
     mapApiError(error, res);
   }
