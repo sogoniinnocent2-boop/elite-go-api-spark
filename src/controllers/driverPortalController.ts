@@ -135,6 +135,25 @@ export async function postHeartbeat(req: Request, res: Response) {
           Date.now() - (eligibilityRecheckAt.get(driverUid) ?? 0) >= ELIGIBILITY_RECHECK_MS;
         if (dueForRecheck) {
           try {
+            const { loadTrustedEmailState } = await import('../services/emailVerificationService');
+            const emailState = await loadTrustedEmailState(driverUid);
+            if (!emailState.emailVerified) {
+              res.status(403).json({
+                error:
+                  'Verify your email address before going online. Email verification cannot be skipped, and Elite Go will not treat an unverified mailbox as verified.',
+                code: 'EMAIL_UNVERIFIED',
+                emailVerificationStatus: 'PENDING',
+              });
+              return;
+            }
+          } catch (emailErr: any) {
+            res.status(503).json({
+              error: 'Email verification status could not be confirmed. Please try again.',
+              code: 'EMAIL_VERIFICATION_UNAVAILABLE',
+            });
+            return;
+          }
+          try {
             await assertDriverOtpSession(driverUid);
           } catch (otpErr: any) {
             if (otpErr?.code === 'OTP_REQUIRED') {

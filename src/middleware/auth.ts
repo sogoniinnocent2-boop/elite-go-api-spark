@@ -21,7 +21,9 @@ export async function authenticate(req: AuthenticatedRequest, res: Response, nex
       req.user = {
         uid,
         email: `${uid}@example.com`,
-        auth_time: Math.floor(Date.now() / 1000)
+        auth_time: Math.floor(Date.now() / 1000),
+        // Test-only default: existing suites simulate a verified mailbox. Unverified cases set x-mock-email-unverified.
+        email_verified: req.headers['x-mock-email-unverified'] !== '1',
       } as admin.auth.DecodedIdToken;
       req.uid = uid;
       return next();

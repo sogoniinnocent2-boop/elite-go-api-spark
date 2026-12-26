@@ -29,6 +29,7 @@ export function taxiUserProfile(input: {
     role: input.role,
     verificationStatus: 'PENDING' as const,
     isTermsAccepted: input.isTermsAccepted === true,
+    emailVerificationStatus: 'PENDING' as const,
     createdAt: Date.now(),
   };
 }

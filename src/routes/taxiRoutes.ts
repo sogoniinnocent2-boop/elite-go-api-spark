@@ -115,6 +115,12 @@ router.post('/operators', authenticate, asyncRoute(async (req, res) => {
       role: taxiRole,
       isTermsAccepted: true,
     }), { merge: true });
+    try {
+      const { syncTrustedEmailStatusToProfile } = await import('../services/emailVerificationService');
+      await syncTrustedEmailStatusToProfile(req.uid!, req);
+    } catch {
+      /* profile remains pending until the provider confirms verification */
+    }
   }
   res.status(201).json(operator);
 }));
@@ -232,7 +238,7 @@ router.post('/pilot/ensure-ops-admin', asyncRoute(async (_req, res) => {
 router.post('/fleet/drivers/:applicationId/consent', authenticate, asyncRoute(async (req, res) => {
   res.json(await taxi.consentFleetDriver(db, req.uid!, req.params.applicationId, req.body || {}, {
     email: req.user?.email ?? null,
-    emailVerified: req.user?.email_verified === true,
+    emailVerified: (await (await import('../services/emailVerificationService')).loadTrustedEmailState(req.uid!, req)).emailVerified,
   }));
 }));
 
@@ -426,6 +432,17 @@ router.get('/performance', authenticate, asyncRoute(async (req, res) => {
 }));
 
 router.post('/availability', authenticate, asyncRoute(async (req, res) => {
+  if (req.body?.online === true) {
+    const { loadTrustedEmailState } = await import('../services/emailVerificationService');
+    const emailState = await loadTrustedEmailState(req.uid!, req);
+    if (!emailState.emailVerified) {
+      throw new TaxiError(
+        403,
+        'EMAIL_UNVERIFIED',
+        'Verify your email address before going online. Elite Go will not treat an unverified mailbox as verified.'
+      );
+    }
+  }
   res.json(await taxi.setAvailability(db, req.uid!, req.body?.online === true));
 }));
 

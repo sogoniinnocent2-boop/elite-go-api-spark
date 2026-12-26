@@ -10,6 +10,7 @@ import {
   type OtpChannel,
 } from '../services/driverOtpService';
 import { otpDeliveryReadiness } from '../taxi/deliveryProviders';
+import { classifyDeliveryStatus, deliveryWasConfirmed } from '../services/registrationPolicy';
 
 function sendErr(res: Response, error: any) {
   const status = typeof error?.status === 'number' ? error.status : 500;
@@ -49,7 +50,25 @@ export async function otpStartHandler(req: AuthenticatedRequest, res: Response):
       channel,
       ...meta,
     });
-    res.status(201).json(result);
+    const deliveryClassification = classifyDeliveryStatus({
+      status: result.deliveryStatus,
+      provider: result.deliveryProvider,
+    });
+    res.status(201).json({
+      ...result,
+      deliveryClassification,
+      delivered: deliveryWasConfirmed(deliveryClassification),
+      deliveryMessage:
+        deliveryClassification === 'SENT'
+          ? 'The OTP provider accepted the message.'
+          : deliveryClassification === 'QUEUED'
+            ? 'The OTP was queued, not confirmed as delivered.'
+            : deliveryClassification === 'DRY_RUN'
+              ? 'The OTP was not delivered. This environment is in dry-run.'
+              : deliveryClassification === 'FAILED'
+                ? 'The OTP delivery failed.'
+                : 'The OTP provider is unavailable. Do not wait for a code.',
+    });
   } catch (error: any) {
     sendErr(res, error);
   }

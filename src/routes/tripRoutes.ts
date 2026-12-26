@@ -37,6 +37,7 @@ import {
   tripChatAccess
 } from '../controllers/tripController';
 import { authenticate } from '../middleware/auth';
+import { requireEmailVerified } from '../middleware/emailVerified';
 import { requirePassenger, requireDriver } from '../middleware/roles';
 import {
   sensitiveOperationLimiter,
@@ -78,6 +79,7 @@ function validateBody(schema: any) {
 router.post(
   '/',
   authenticate,
+  requireEmailVerified,
   requirePassenger(),
   sensitiveOperationLimiter,
   validateBody(createTripSchema),
@@ -142,7 +144,7 @@ router.post(
   validateBody(tripFareIncreaseSchema),
   increaseFare
 );
-router.post('/:tripId/accept', authenticate, requireDriver(), sensitiveOperationLimiter, acceptTrip);
+router.post('/:tripId/accept', authenticate, requireEmailVerified, requireDriver(), sensitiveOperationLimiter, acceptTrip);
 router.post('/:tripId/decline', authenticate, requireDriver(), sensitiveOperationLimiter, declineTrip);
 router.post('/:tripId/arrive', authenticate, requireDriver(), sensitiveOperationLimiter, markArrived);
 router.post(
