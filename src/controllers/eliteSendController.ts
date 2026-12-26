@@ -97,6 +97,8 @@ export async function createEliteSend(req: AuthenticatedRequest, res: Response) 
       idempotencyKey: req.body.idempotencyKey,
       paymentMethod: req.body.paymentMethod,
     });
+    const { dispatchEliteSendCreated } = await import('../services/emailDispatch');
+    dispatchEliteSendCreated(req.uid!, result as Record<string, any>);
     res.status(201).json(result);
   } catch (e: any) {
     mapError(e, res);

@@ -147,8 +147,8 @@ export function taxiNotificationProviders() {
     ? 'SMS provider env present — dry-run adapter only; paid Twilio send BLOCKED. OTP still requires an explicit taxi OTP sender path.'
     : 'SMS OTP BLOCKED: TWILIO env not configured. Do not fake SMS delivery.';
   const emailNote = smtp
-    ? 'SMTP env present — dry-run adapter only; paid email send BLOCKED.'
-    : 'Email UNAVAILABLE: SMTP env not configured.';
+    ? 'SMTP mailbox credentials present. Live send still requires EMAIL_PROVIDER=smtp and EMAIL_LIVE_SEND/OTP_LIVE_SEND. SMTP acceptance is not inbox delivery.'
+    : 'Email UNAVAILABLE: SMTP mailbox passwords are not configured.';
   const waNote = wa
     ? 'WhatsApp Cloud API env present — dry-run adapter only; paid Meta send BLOCKED until LIVE_SEND + template approval.'
     : 'WhatsApp UNAVAILABLE: WA_PHONE_NUMBER_ID / WA_ACCESS_TOKEN / WA_WEBHOOK_VERIFY_TOKEN not configured.';

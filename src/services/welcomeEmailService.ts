@@ -405,7 +405,15 @@ export async function buildWelcomeMessage(
     htmlBody: welcomeHtml(text, audience),
     attachments: [attachment],
     idempotencyKey: welcomeIdempotencyKey(audience, recipient.uid),
-    metadata: { category: 'TRANSACTIONAL_WELCOME', audience, uid: recipient.uid },
+    metadata: {
+      category: 'TRANSACTIONAL_WELCOME',
+      eventType: audience === 'DRIVER' ? 'DRIVER_WELCOME' : 'PASSENGER_WELCOME',
+      audience,
+      mailbox: audience === 'DRIVER' ? 'drivers' : 'noreply',
+      from: audience === 'DRIVER' ? 'drivers@elitego.co.za' : 'noreply@elitego.co.za',
+      uid: recipient.uid,
+      recipientUid: recipient.uid,
+    },
   };
 }
 

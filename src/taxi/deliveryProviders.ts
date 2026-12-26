@@ -83,10 +83,18 @@ export function twilioEnvPresent(): boolean {
 }
 
 export function smtpEnvPresent(): boolean {
+  const mailboxPass = Boolean(
+    process.env.SMTP_PASS_NOREPLY ||
+      process.env.SMTP_PASS_DRIVERS ||
+      process.env.SMTP_PASS_PASSENGERS ||
+      process.env.SMTP_PASS_PAYMENTS ||
+      process.env.SMTP_PASS_SAFETY
+  );
   return (
-    !!(process.env.EMAIL_SMTP_HOST || process.env.SMTP_HOST) &&
-    !!(process.env.EMAIL_SMTP_USER || process.env.SMTP_USER) &&
-    !!(process.env.EMAIL_SMTP_PASS || process.env.SMTP_PASS)
+    mailboxPass ||
+    (!!(process.env.EMAIL_SMTP_HOST || process.env.SMTP_HOST) &&
+      !!(process.env.EMAIL_SMTP_USER || process.env.SMTP_USER) &&
+      !!(process.env.EMAIL_SMTP_PASS || process.env.SMTP_PASS))
   );
 }
 
@@ -502,7 +510,7 @@ export function otpDeliveryReadiness() {
     ].filter(Boolean),
     missingForLiveEmail: [
       !resendPresent && !sendgridPresent && !smtpPresent ? 'RESEND_API_KEY or SENDGRID_API_KEY or SMTP_*' : null,
-      !process.env.EMAIL_PROVIDER ? 'EMAIL_PROVIDER (resend|sendgrid|webhook)' : null,
+      !process.env.EMAIL_PROVIDER ? 'EMAIL_PROVIDER (smtp|resend|sendgrid|webhook)' : null,
       !process.env.EMAIL_FROM ? 'EMAIL_FROM' : null,
       !liveOtp ? 'OTP_LIVE_SEND or LIVE_SEND or EMAIL_LIVE_SEND (=1, owner-authorized)' : null,
     ].filter(Boolean),

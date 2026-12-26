@@ -377,6 +377,8 @@ export async function verifyPickupPin(req: AuthenticatedRequest, res: Response):
 
   try {
     const result = await verifyPickupPinTrusted(String(tripId), driverUid, String(pin));
+    const { dispatchTripEvent } = await import('../services/emailDispatch');
+    dispatchTripEvent(String(tripId), 'STARTED');
     res.status(200).json(result);
   } catch (error: any) {
     mapApiError(error, res);
@@ -398,6 +400,8 @@ export async function issuePickupQrCredential(req: AuthenticatedRequest, res: Re
 export async function verifyPickupQr(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const result = await verifyPickupQrTrusted(String(req.body.tripId), req.uid!, req.body.token);
+    const { dispatchTripEvent } = await import('../services/emailDispatch');
+    dispatchTripEvent(String(req.body.tripId), 'STARTED');
     res.status(200).json(result);
   } catch (error: any) {
     mapApiError(error, res);
@@ -436,6 +440,8 @@ export async function createTrip(req: AuthenticatedRequest, res: Response): Prom
       paymentAuthorizationReference: req.body.paymentAuthorizationReference,
       promoCode: req.body.promoCode
     });
+    const { dispatchBookingCreated } = await import('../services/emailDispatch');
+    dispatchBookingCreated(result as Record<string, any>, req.uid!);
     res.status(result.isExisting ? 200 : 201).json(result);
   } catch (error: any) {
     mapApiError(error, res);
@@ -471,6 +477,8 @@ export async function confirmCash(req: AuthenticatedRequest, res: Response): Pro
   try {
     const tripId = String(req.params.tripId || '').trim();
     const result = await confirmCashCollection(tripId, req.uid!);
+    const { dispatchTripEvent } = await import('../services/emailDispatch');
+    dispatchTripEvent(tripId, 'CASH');
     res.status(200).json(result);
   } catch (error: any) {
     mapApiError(error, res);
@@ -590,6 +598,8 @@ export async function acceptTrip(req: AuthenticatedRequest, res: Response): Prom
       fareCents: Number.isInteger(req.body?.expectedFareCents) ? req.body.expectedFareCents : undefined,
       offerVersion: Number.isInteger(req.body?.expectedOfferVersion) ? req.body.expectedOfferVersion : undefined,
     });
+    const { dispatchTripEvent } = await import('../services/emailDispatch');
+    dispatchTripEvent(tripId, 'ACCEPTED');
     res.status(200).json(result);
   } catch (error: any) {
     mapApiError(error, res);
@@ -707,6 +717,8 @@ export async function markArrived(req: AuthenticatedRequest, res: Response): Pro
     const tripId = String(req.params.tripId || '').trim();
     const reportUnverified = req.body?.reportUnverified === true;
     const result = await markDriverArrived(tripId, req.uid!, { reportUnverified });
+    const { dispatchTripEvent } = await import('../services/emailDispatch');
+    dispatchTripEvent(tripId, 'ARRIVED');
     res.status(200).json(result);
   } catch (error: any) {
     mapApiError(error, res);
@@ -727,6 +739,8 @@ export async function completeTrip(req: AuthenticatedRequest, res: Response): Pr
   try {
     const tripId = String(req.params.tripId || '').trim();
     const result = await completeTripTrusted(tripId, req.uid!);
+    const { dispatchTripEvent } = await import('../services/emailDispatch');
+    dispatchTripEvent(tripId, 'COMPLETED');
     res.status(200).json(result);
   } catch (error: any) {
     mapApiError(error, res);
@@ -761,6 +775,8 @@ export async function cancelTrip(req: AuthenticatedRequest, res: Response): Prom
         { merge: true }
       );
     }
+    const { dispatchTripEvent } = await import('../services/emailDispatch');
+    dispatchTripEvent(tripId, 'CANCELLED');
     res.status(200).json({ ...result, reasonCode: reasonCode || null });
   } catch (error: any) {
     mapApiError(error, res);

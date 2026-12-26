@@ -6,6 +6,7 @@
  * - `resend` (`RESEND_API_KEY` + `EMAIL_FROM`)
  * - `sendgrid` (`SENDGRID_API_KEY` + `EMAIL_FROM`)
  * - `webhook` (`EMAIL_WEBHOOK_URL` + optional `EMAIL_WEBHOOK_TOKEN` + `EMAIL_FROM`)
+ * - `smtp` (mail.elitego.co.za:465 implicit TLS, department mailboxes)
  * - `dev-console` (safe queue-only development/test adapter)
  *
  * Credentials are read exclusively from process.env and are NEVER persisted in Firestore,
@@ -14,12 +15,26 @@
 
 import crypto from 'crypto';
 import { db } from '../config/firebase';
+import { sendSmtpMail } from './smtpClient';
+import {
+  SMTP_MAILBOXES,
+  anySmtpMailboxConfigured,
+  mailboxConfigured,
+  mailboxPassword,
+  mailboxUser,
+  resolveMailboxId,
+  smtpMailboxPresence,
+  type SmtpMailboxId,
+} from './smtpMailboxes';
 
 export type EmailDeliveryStatus =
   | 'QUEUED'
+  | 'SENDING'
   | 'RETRY_PENDING'
+  | 'SMTP_ACCEPTED'
   | 'ACCEPTED' // provider accepted the send request (not necessarily mailbox-delivered)
   | 'SENT'     // provider confirmed acceptance/send
+  | 'DELIVERY_CONFIRMED'
   | 'DELIVERED' // webhook confirmed mailbox delivery
   | 'BOUNCED'   // webhook/provider reported hard bounce or complaint
   | 'FAILED'
@@ -39,6 +54,7 @@ export interface EmailMessage {
   attachments?: EmailAttachment[];
   idempotencyKey: string;
   metadata?: Record<string, string>;
+  mailbox?: SmtpMailboxId;
 }
 
 export interface EmailSendResult {
@@ -109,7 +125,7 @@ export class DevConsoleEmailProvider implements EmailProvider {
         attachmentNames: (message.attachments ?? []).map((a) => a.filename),
         attachmentBytes: (message.attachments ?? []).reduce((n, a) => n + a.content.length, 0),
         metadata: message.metadata ?? {},
-        textBodyPreview: message.textBody.slice(0, 200),
+        textBodyPreview: message.metadata?.sensitive === '1' ? '[redacted]' : message.textBody.slice(0, 200),
         createdAt: attemptedAt,
         updatedAt: attemptedAt,
         evidence: 'DEV_CONSOLE_QUEUE_ONLY — no SMTP/API provider configured',
@@ -445,9 +461,68 @@ export function resolveEmailProvider(): EmailProvider {
     return new WebhookEmailProvider(url, fromAddress, process.env.EMAIL_WEBHOOK_TOKEN?.trim());
   }
   if (providerName === 'smtp') {
-    return new UnconfiguredSmtpEmailProvider();
+    if (!anySmtpMailboxConfigured()) {
+      return new UnconfiguredSmtpEmailProvider(
+        'smtp-unconfigured',
+        'SMTP mailbox passwords are not configured. No email was sent.'
+      );
+    }
+    if (!liveEmailSendAuthorized()) {
+      return new DevConsoleEmailProvider();
+    }
+    return new SmtpEmailProvider();
   }
   return new DevConsoleEmailProvider();
+}
+
+export class SmtpEmailProvider implements EmailProvider {
+  readonly name = 'smtp';
+
+  async send(message: EmailMessage): Promise<EmailSendResult> {
+    const attemptedAt = Date.now();
+    const mailbox = resolveMailboxId(message.mailbox || message.metadata?.mailbox);
+    if (!mailboxConfigured(mailbox)) {
+      return {
+        status: 'FAILED',
+        provider: this.name,
+        providerMessageId: null,
+        evidence: 'SMTP_MAILBOX_UNCONFIGURED',
+        errorMessage: `SMTP mailbox ${mailbox} is not configured.`,
+        retryable: false,
+        attemptedAt,
+      };
+    }
+    const result = await sendSmtpMail({
+      user: mailboxUser(mailbox),
+      pass: mailboxPassword(mailbox),
+      from: SMTP_MAILBOXES[mailbox].address,
+      to: message.to,
+      subject: message.subject,
+      textBody: message.textBody,
+      htmlBody: message.htmlBody,
+      attachments: message.attachments,
+    });
+    if (result.accepted) {
+      return {
+        status: 'SMTP_ACCEPTED',
+        provider: this.name,
+        providerMessageId: result.messageId,
+        evidence: result.evidence,
+        errorMessage: null,
+        retryable: false,
+        attemptedAt,
+      };
+    }
+    return {
+      status: 'FAILED',
+      provider: this.name,
+      providerMessageId: null,
+      evidence: result.evidence,
+      errorMessage: result.errorMessage,
+      retryable: result.retryable,
+      attemptedAt,
+    };
+  }
 }
 
 export interface EmailDeliveryLog {
@@ -465,6 +540,12 @@ export interface EmailDeliveryLog {
   createdAt: number;
   updatedAt: number;
   metadata: Record<string, string>;
+  eventType?: string | null;
+  mailbox?: string | null;
+  from?: string | null;
+  relatedId?: string | null;
+  recipientUid?: string | null;
+  audience?: string | null;
 }
 
 const MAX_EMAIL_ATTEMPTS = 3;
@@ -495,7 +576,9 @@ export async function sendEmailWithRetry(
     if (
       prev.status === 'SENT' ||
       prev.status === 'ACCEPTED' ||
+      prev.status === 'SMTP_ACCEPTED' ||
       prev.status === 'DELIVERED' ||
+      prev.status === 'DELIVERY_CONFIRMED' ||
       prev.status === 'BOUNCED'
     ) {
       return prev;
@@ -553,12 +636,7 @@ export async function sendEmailWithRetry(
     return suppressedLog;
   }
 
-  const result = await provider.send(message);
-
-  let status: EmailDeliveryStatus = result.status;
-  if (result.status === 'FAILED' && result.retryable === true && attemptCount < MAX_EMAIL_ATTEMPTS) {
-    status = 'RETRY_PENDING';
-    const backoffMs = Math.pow(2, attemptCount) * 30_000;
+  if (message.metadata?.sensitive !== '1') {
     await outboxRef.set(
       {
         queueId: logId,
@@ -569,15 +647,47 @@ export async function sendEmailWithRetry(
         textBody: message.textBody,
         htmlBody: message.htmlBody ?? null,
         metadata: message.metadata ?? {},
-        status: 'RETRY_PENDING',
-        attemptCount,
-        nextAttemptAtMs: result.attemptedAt + backoffMs,
-        lastError: result.errorMessage,
-        updatedAt: result.attemptedAt,
+        status: 'SENDING',
+        updatedAt: Date.now(),
       },
       { merge: true }
     );
-  } else if (result.status === 'ACCEPTED' || result.status === 'SENT' || (result.status === 'FAILED' && !result.retryable)) {
+  }
+  await logRef.set({ status: 'SENDING', updatedAt: Date.now(), attemptCount }, { merge: true });
+  const result = await provider.send(message);
+
+  let status: EmailDeliveryStatus = result.status;
+  if (result.status === 'FAILED' && result.retryable === true && attemptCount < MAX_EMAIL_ATTEMPTS) {
+    if (message.metadata?.sensitive === '1') {
+      status = 'FAILED';
+    } else {
+      status = 'RETRY_PENDING';
+      const backoffMs = Math.pow(2, attemptCount) * 30_000;
+      await outboxRef.set(
+        {
+          queueId: logId,
+          idempotencyKey: message.idempotencyKey,
+          to: message.to,
+          toMasked: maskEmail(message.to),
+          subject: message.subject,
+          textBody: message.textBody,
+          htmlBody: message.htmlBody ?? null,
+          metadata: message.metadata ?? {},
+          status: 'RETRY_PENDING',
+          attemptCount,
+          nextAttemptAtMs: result.attemptedAt + backoffMs,
+          lastError: result.errorMessage,
+          updatedAt: result.attemptedAt,
+        },
+        { merge: true }
+      );
+    }
+  } else if (
+    result.status === 'ACCEPTED' ||
+    result.status === 'SENT' ||
+    result.status === 'SMTP_ACCEPTED' ||
+    (result.status === 'FAILED' && !result.retryable)
+  ) {
     await outboxRef.set(
       {
         queueId: logId,
@@ -606,10 +716,77 @@ export async function sendEmailWithRetry(
     createdAt,
     updatedAt: result.attemptedAt,
     metadata: message.metadata ?? {},
+    eventType: message.metadata?.eventType || message.metadata?.category || null,
+    mailbox: message.metadata?.mailbox || message.mailbox || 'noreply',
+    from: message.metadata?.from || null,
+    relatedId: message.metadata?.relatedId || null,
+    recipientUid: message.metadata?.recipientUid || null,
+    audience: message.metadata?.audience || null,
   };
 
   await logRef.set(log);
   return log;
+}
+
+export async function listEmailDeliveryLogs(limit = 50): Promise<Array<Record<string, unknown>>> {
+  const snap = await db.collection('emailDeliveryLogs').orderBy('updatedAt', 'desc').limit(Math.min(100, Math.max(1, limit))).get();
+  return snap.docs.map((doc) => {
+    const data = doc.data() || {};
+    const sensitive = String(data.metadata?.sensitive || '') === '1';
+    return {
+      logId: data.logId || doc.id,
+      eventType: data.eventType || data.metadata?.eventType || null,
+      audience: data.audience || data.metadata?.audience || null,
+      to: data.to || data.toMasked || null,
+      toMasked: data.toMasked || null,
+      from: data.from || data.metadata?.from || null,
+      mailbox: data.mailbox || data.metadata?.mailbox || null,
+      relatedId: data.relatedId || data.metadata?.relatedId || null,
+      recipientUid: data.recipientUid || data.metadata?.recipientUid || null,
+      subject: sensitive ? '[sensitive notification]' : data.subject || null,
+      status: data.status || 'UNKNOWN',
+      provider: data.provider || null,
+      providerMessageId: data.providerMessageId || null,
+      evidence: data.evidence || null,
+      errorMessage: data.errorMessage || null,
+      attemptCount: data.attemptCount || 1,
+      createdAt: data.createdAt || null,
+      updatedAt: data.updatedAt || null,
+    };
+  });
+}
+
+export async function retryEmailDelivery(logId: string): Promise<EmailDeliveryLog> {
+  const snap = await db.collection('emailDeliveryLogs').doc(logId).get();
+  if (!snap.exists) {
+    const err: any = new Error('Email log not found.');
+    err.status = 404;
+    throw err;
+  }
+  const prev = snap.data() as EmailDeliveryLog;
+  if (String(prev.metadata?.sensitive || '') === '1') {
+    const err: any = new Error('Sensitive messages cannot be retried from stored content. Ask the user to request a new code.');
+    err.status = 409;
+    throw err;
+  }
+  const outbox = await db.collection('emailOutbox').doc(logId).get();
+  const payload = outbox.exists ? outbox.data() || {} : {};
+  const to = typeof payload.to === 'string' ? payload.to : prev.to;
+  const textBody = typeof payload.textBody === 'string' ? payload.textBody : '';
+  if (!textBody) {
+    const err: any = new Error('Retry payload is unavailable for this email.');
+    err.status = 409;
+    throw err;
+  }
+  await snap.ref.set({ status: 'QUEUED', attemptCount: 0, updatedAt: Date.now() }, { merge: true });
+  return sendEmailWithRetry({
+    to,
+    subject: prev.subject,
+    textBody,
+    htmlBody: typeof payload.htmlBody === 'string' ? payload.htmlBody : undefined,
+    idempotencyKey: `${prev.idempotencyKey}:retry:${Date.now()}`,
+    metadata: prev.metadata || {},
+  });
 }
 
 /** Retries pending emailOutbox items whose backoff has elapsed. */
@@ -644,10 +821,11 @@ export async function processEmailOutboxTick(
         htmlBody: typeof d.htmlBody === 'string' ? d.htmlBody : undefined,
         idempotencyKey: d.idempotencyKey,
         metadata: (d.metadata ?? {}) as Record<string, string>,
+        mailbox: ((d.metadata ?? {}) as Record<string, string>).mailbox as any,
       },
       provider
     );
-    if (log.status === 'ACCEPTED' || log.status === 'SENT') summary.sent += 1;
+    if (log.status === 'ACCEPTED' || log.status === 'SENT' || log.status === 'SMTP_ACCEPTED') summary.sent += 1;
     else if (log.status === 'FAILED' || log.status === 'BOUNCED') summary.failed += 1;
   }
   return summary;
@@ -664,7 +842,7 @@ export async function recordEmailProviderEvent(params: {
   const now = Date.now();
   let updated = false;
   let suppressed = false;
-  const targetStatus: EmailDeliveryStatus = params.event === 'DELIVERED' ? 'DELIVERED' : 'BOUNCED';
+  const targetStatus: EmailDeliveryStatus = params.event === 'DELIVERED' ? 'DELIVERY_CONFIRMED' : 'BOUNCED';
 
   if (params.idempotencyKey) {
     const logId = crypto.createHash('sha256').update(params.idempotencyKey).digest('hex').slice(0, 24);
@@ -732,6 +910,8 @@ export function describeEmailProviderStatus() {
     configuredProvider: configured,
     resolvedProvider: provider.name,
     liveConfigured:
-      provider.name === 'resend' || provider.name === 'sendgrid' || provider.name === 'webhook',
+      provider.name === 'resend' || provider.name === 'sendgrid' || provider.name === 'webhook' || provider.name === 'smtp',
+    smtpMailboxes: smtpMailboxPresence(),
+    note: 'SMTP_ACCEPTED means the mail server accepted the message. It is not inbox delivery.',
   };
 }

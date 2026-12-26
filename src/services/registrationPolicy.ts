@@ -140,8 +140,16 @@ export function classifyDeliveryStatus(input: {
   }
   if (status === 'FAILED' || status === 'BOUNCED' || status === 'SUPPRESSED') return 'FAILED';
   if (provider.includes('dev-console') || evidence.includes('DEV_CONSOLE')) return 'QUEUED';
-  if (status === 'QUEUED' || status === 'RETRY_PENDING' || status === 'UNKNOWN') return 'QUEUED';
-  if (status === 'ACCEPTED' || status === 'SENT' || status === 'DELIVERED') return 'SENT';
+  if (status === 'QUEUED' || status === 'SENDING' || status === 'RETRY_PENDING' || status === 'UNKNOWN') return 'QUEUED';
+  if (
+    status === 'ACCEPTED' ||
+    status === 'SMTP_ACCEPTED' ||
+    status === 'SENT' ||
+    status === 'DELIVERED' ||
+    status === 'DELIVERY_CONFIRMED'
+  ) {
+    return 'SENT';
+  }
   return 'UNAVAILABLE';
 }
 

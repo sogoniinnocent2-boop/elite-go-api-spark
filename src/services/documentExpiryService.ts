@@ -382,9 +382,14 @@ export async function deliverDocumentReminder(params: {
           idempotencyKey: documentIdempotencyKey(uid, kind, expiryDate, level),
           metadata: {
             category: 'TRANSACTIONAL_DOCUMENT',
+            eventType: 'DRIVER_DOCUMENT_REMINDER',
+            audience: 'DRIVER',
+            mailbox: 'drivers',
+            from: 'drivers@elitego.co.za',
             templateId: rendered.templateId,
             templateVersion: String(rendered.templateVersion),
             uid,
+            recipientUid: uid,
           },
         },
         params.emailProvider

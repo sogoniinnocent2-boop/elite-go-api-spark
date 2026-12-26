@@ -87,6 +87,17 @@ export async function triggerPassengerSos(req: AuthenticatedRequest, res: Respon
       console.warn('[SOS] notifySafetySosToOps failed:', notifyErr?.message);
     }
 
+    try {
+      const { dispatchSupportOrSafety } = await import('../services/emailDispatch');
+      dispatchSupportOrSafety({
+        uid: passengerUid,
+        caseId: result.incidentId,
+        safety: true,
+      });
+    } catch {
+      /* SOS response must not fail because email is unavailable */
+    }
+
     res.status(200).json(result);
   } catch (error: any) {
     const msg = error.message || '';

@@ -122,6 +122,8 @@ router.post('/operators', authenticate, asyncRoute(async (req, res) => {
       /* profile remains pending until the provider confirms verification */
     }
   }
+  const { dispatchTaxiOrFleetRegistration } = await import('../services/emailDispatch');
+  dispatchTaxiOrFleetRegistration('TAXI', req.uid!, String(operator.operatorId || operator.id || req.uid));
   res.status(201).json(operator);
 }));
 
@@ -134,7 +136,10 @@ router.get('/workspace', authenticate, asyncRoute(async (req, res) => {
 }));
 
 router.post('/fleets', authenticate, asyncRoute(async (req, res) => {
-  res.status(201).json(await taxi.registerFleet(db, req.uid!, req.body || {}));
+  const fleet = await taxi.registerFleet(db, req.uid!, req.body || {});
+  const { dispatchTaxiOrFleetRegistration } = await import('../services/emailDispatch');
+  dispatchTaxiOrFleetRegistration('FLEET', req.uid!, String((fleet as any).fleetId || (fleet as any).id || req.uid));
+  res.status(201).json(fleet);
 }));
 
 router.get('/fleet', authenticate, asyncRoute(async (req, res) => {
@@ -886,7 +891,19 @@ router.post('/admin/ranks', authenticate, requireRole(ops), asyncRoute(async (re
 }));
 
 router.post('/admin/operators/:operatorId/review', authenticate, requireRole(review), asyncRoute(async (req, res) => {
-  res.json(await taxi.reviewOperator(db, req.uid!, req.params.operatorId, req.body || {}));
+  const operator = await taxi.reviewOperator(db, req.uid!, req.params.operatorId, req.body || {});
+  const { enqueueEmailEvent } = await import('../services/emailEventService');
+  const kind = String((operator as any).accountKind || '') === 'FLEET_OWNER' ? 'FLEET_DECISION' : 'TAXI_DECISION';
+  void enqueueEmailEvent({
+    type: kind,
+    uid: String((operator as any).uid || req.params.operatorId),
+    to: typeof (operator as any).email === 'string' ? (operator as any).email : null,
+    relatedId: req.params.operatorId,
+    idempotencyKey: `operator-review:${req.params.operatorId}:${String((operator as any).accountStatus || '')}:${String((operator as any).reviewedAt || Date.now())}`,
+    intro: `Elite Go updated your ${kind === 'FLEET_DECISION' ? 'fleet' : 'taxi'} application. Status: ${String((operator as any).accountStatus || 'updated')}.`,
+    bodyText: String((operator as any).activationBlockedReason || (operator as any).reviewReason || ''),
+  });
+  res.json(operator);
 }));
 
 router.post('/admin/inspections', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
@@ -943,7 +960,19 @@ router.get('/admin/vehicles/:vehicleId', authenticate, requireRole(safety), asyn
   res.json(await fleetAdmin.adminGetVehicle(db, req.params.vehicleId));
 }));
 router.post('/admin/vehicles/:vehicleId/documents/review', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
-  res.json(await fleetAdmin.adminReviewVehicleDocuments(db, req.uid!, req.params.vehicleId, req.body || {}));
+  const reviewed = await fleetAdmin.adminReviewVehicleDocuments(db, req.uid!, req.params.vehicleId, req.body || {});
+  const { enqueueEmailEvent } = await import('../services/emailEventService');
+  const ownerUid = String((reviewed as any).ownerUid || (reviewed as any).fleetId || '');
+  if (ownerUid) {
+    void enqueueEmailEvent({
+      type: 'VEHICLE_REGISTERED',
+      uid: ownerUid,
+      relatedId: req.params.vehicleId,
+      idempotencyKey: `vehicle-docs-review:${req.params.vehicleId}:${String((reviewed as any).updatedAt || (reviewed as any).reviewedAt || 'latest')}`,
+      intro: 'Elite Go reviewed documents for a fleet vehicle.',
+    });
+  }
+  res.json(reviewed);
 }));
 router.get('/admin/assignments', authenticate, requireRole(support), asyncRoute(async (req, res) => {
   res.json(await fleetAdmin.adminListAssignments(db, {

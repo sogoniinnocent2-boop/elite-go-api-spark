@@ -26,6 +26,8 @@ import {
   verificationStatusPayload,
 } from '../services/emailVerificationService';
 import { isFirestoreQuotaError, noteFirestoreQuotaExhausted } from '../platform/firestoreQuotaGuard';
+import { verifyEmailVerificationOtp } from '../services/emailOtpService';
+import { requestPasswordReset } from '../services/passwordResetService';
 
 const router = Router();
 
@@ -76,6 +78,12 @@ function registrationError(res: Response, error: unknown): void {
   res.status(500).json({ error: 'Something went wrong. Please try again.' });
 }
 
+router.post('/password-reset', sensitiveOperationLimiter, (req: Request, res: Response) => {
+  requestPasswordReset(req.body?.email)
+    .then((result) => res.json(result))
+    .catch((error) => registrationError(res, error));
+});
+
 router.post('/register', authenticate, sensitiveOperationLimiter, (req: AuthenticatedRequest, res: Response) => {
   registerAccount({
     uid: req.uid!,
@@ -110,6 +118,12 @@ router.get('/verification-status', authenticate, (req: AuthenticatedRequest, res
 
 router.post('/verification/resend', authenticate, sensitiveOperationLimiter, (req: AuthenticatedRequest, res: Response) => {
   resendEmailVerification(req.uid!, req)
+    .then((result) => res.json(result))
+    .catch((error) => registrationError(res, error));
+});
+
+router.post('/verification/otp', authenticate, sensitiveOperationLimiter, (req: AuthenticatedRequest, res: Response) => {
+  verifyEmailVerificationOtp(req.uid!, req.body?.code)
     .then((result) => res.json(result))
     .catch((error) => registrationError(res, error));
 });

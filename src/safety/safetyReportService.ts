@@ -181,6 +181,18 @@ export async function createSafetyLinkedSupportCase(input: CreateSafetySupportCa
     console.warn('[createSafetyLinkedSupportCase] notify failed:', (err as Error)?.message);
   }
 
+  try {
+    const { dispatchSupportOrSafety } = await import('../services/emailDispatch');
+    dispatchSupportOrSafety({
+      uid: input.reporterUid,
+      caseId: id,
+      safety: normalized.isSafetyReport,
+      reference: referenceNumber,
+    });
+  } catch (err) {
+    console.warn('[createSafetyLinkedSupportCase] email ack failed:', (err as Error)?.message);
+  }
+
   return record;
 }
 

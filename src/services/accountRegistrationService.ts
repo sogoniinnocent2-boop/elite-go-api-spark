@@ -14,6 +14,7 @@ import {
   STAFF_ROLES,
 } from './registrationPolicy';
 import { loadTrustedEmailState } from './emailVerificationService';
+import { dispatchDriverDocumentsSubmitted, dispatchRegistrationEmails } from './emailDispatch';
 import { AuthenticatedRequest } from '../middleware/auth';
 
 export class RegistrationError extends Error {
@@ -363,6 +364,12 @@ export async function registerAccount(input: {
   });
 
   const saved = (await userRef.get()).data() || profile;
+  dispatchRegistrationEmails({
+    uid,
+    accountType,
+    replayed,
+    emailVerified: authState.emailVerified,
+  });
   return {
     replayed,
     created: !replayed,
@@ -416,6 +423,7 @@ export async function attachDriverRegistrationDocuments(uid: string, body: Recor
     patch['vehicleInfo.licenceDiscPath'] = String(body.licenceDiscPath);
   }
   await userRef.update(patch);
+  dispatchDriverDocumentsSubmitted(uid);
   const saved = (await userRef.get()).data() || {};
   return {
     uid,

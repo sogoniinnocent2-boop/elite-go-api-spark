@@ -89,9 +89,12 @@ function assertOtpDeliveryUsable(params: {
   const provider = String(params.deliveryProvider || '').toLowerCase();
   const evidence = String(params.deliveryEvidence || '').toUpperCase();
   const confirmation = String(params.providerConfirmation || '').trim();
-  const live = liveSendAuthorized('OTP');
+  const live =
+    params.channel === 'EMAIL'
+      ? liveSendAuthorized('OTP') || process.env.EMAIL_LIVE_SEND === '1'
+      : liveSendAuthorized('OTP');
 
-  if (status === 'ACCEPTED' || status === 'SENT' || status === 'DELIVERED') {
+  if (status === 'ACCEPTED' || status === 'SMTP_ACCEPTED' || status === 'SENT' || status === 'DELIVERED' || status === 'DELIVERY_CONFIRMED') {
     return;
   }
 
@@ -199,6 +202,10 @@ async function deliverEmailOtp(email: string, code: string, uid: string, challen
     idempotencyKey: `driver-otp:${challengeId}`,
     metadata: {
       purpose: 'DRIVER_OTP',
+      eventType: 'EMAIL_OTP',
+      mailbox: 'noreply',
+      audience: 'OTP',
+      sensitive: '1',
       uidHash: crypto.createHash('sha256').update(uid).digest('hex').slice(0, 16),
     },
   });

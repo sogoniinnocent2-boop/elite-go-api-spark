@@ -10,7 +10,14 @@ import { db } from '../config/firebase';
 import { getPickupHoursConfig, setPickupHoursConfig } from '../services/pickupHoursService';
 import { PlayError, upsertQuestion } from '../services/elitePlay/elitePlayService';
 import { getDailyChallengeNotificationAdminReport } from '../services/elitePlay/dailyChallengeNotificationService';
-import { describeEmailProviderStatus, recordEmailProviderEvent } from '../services/emailService';
+import {
+  describeEmailProviderStatus,
+  listEmailDeliveryLogs,
+  recordEmailProviderEvent,
+  retryEmailDelivery,
+} from '../services/emailService';
+import { mailboxPassword, mailboxUser, SMTP_MAILBOXES, type SmtpMailboxId } from '../services/smtpMailboxes';
+import { probeSmtpMailbox } from '../services/smtpClient';
 import { listRecentSchedulerRuns } from '../services/schedulerLeaseService';
 import {
   DOCUMENT_EMAIL_TEMPLATES,
@@ -25,6 +32,7 @@ import { getVehiclePolicyConfig, setVehiclePolicyConfig } from '../services/vehi
 const router = Router();
 const contentAdmin = requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN']);
 const founderAdmin = requireRole(['SUPER_ADMIN', 'FOUNDER']);
+const emailOpsAdmin = requireRole(['SUPER_ADMIN', 'FOUNDER', 'OPERATIONS_ADMIN']);
 
 function adminUid(req: AuthenticatedRequest): string {
   return req.uid || req.user?.uid || 'unknown';
@@ -33,6 +41,11 @@ function adminUid(req: AuthenticatedRequest): string {
 function handle(res: Response, err: unknown): void {
   if (err instanceof PlayError) {
     res.status(err.status).json({ error: err.message, code: err.code });
+    return;
+  }
+  const status = Number((err as { status?: number })?.status || 0);
+  if (status >= 400 && status < 600) {
+    res.status(status).json({ error: (err as { message?: string }).message || 'Request failed.' });
     return;
   }
   console.error('[AdminPlatform] error:', err instanceof Error ? err.message : err);
@@ -222,23 +235,57 @@ router.put('/play/daily-notifications', authenticate, contentAdmin, async (req: 
   }
 });
 
-router.get('/email/status', authenticate, founderAdmin, async (_req: AuthenticatedRequest, res: Response) => {
+router.get('/email/status', authenticate, emailOpsAdmin, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const logsSnap = await db.collection('emailDeliveryLogs').orderBy('updatedAt', 'desc').limit(30).get().catch(() => null);
-    const logs = (logsSnap?.docs ?? []).map((d) => {
-      const data = d.data() ?? {};
-      return {
-        logId: data.logId,
-        status: data.status,
-        provider: data.provider,
-        toMasked: data.toMasked ?? null,
-        subject: data.subject,
-        attemptCount: data.attemptCount ?? 1,
-        evidence: data.evidence ?? null,
-        updatedAt: data.updatedAt ?? null,
-      };
+    const limit = Number(req.query.limit) || 50;
+    const logs = await listEmailDeliveryLogs(limit).catch(() => []);
+    res.json({
+      provider: describeEmailProviderStatus(),
+      recentLogs: logs,
+      note: 'SMTP_ACCEPTED means the mail server accepted the message. It is not inbox delivery. OTP values and mailbox passwords are never returned.',
     });
-    res.json({ provider: describeEmailProviderStatus(), recentLogs: logs });
+  } catch (err) {
+    handle(res, err);
+  }
+});
+
+router.post('/email/logs/:logId/retry', authenticate, emailOpsAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const log = await retryEmailDelivery(String(req.params.logId || ''));
+    res.json({
+      logId: log.logId,
+      status: log.status,
+      evidence: log.evidence,
+      errorMessage: log.errorMessage,
+      note: 'Retry requested. SMTP acceptance is not inbox delivery.',
+    });
+  } catch (err) {
+    handle(res, err);
+  }
+});
+
+router.post('/email/smtp-probe', authenticate, founderAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const mailbox = String(req.body?.mailbox || 'noreply') as SmtpMailboxId;
+    if (!SMTP_MAILBOXES[mailbox]) {
+      return void res.status(400).json({ error: 'Unknown mailbox.' });
+    }
+    if (!mailboxPassword(mailbox)) {
+      return void res.status(409).json({
+        accepted: false,
+        mailbox,
+        evidence: 'SMTP_MAILBOX_UNCONFIGURED',
+        message: 'Mailbox password is not configured. No probe was sent.',
+      });
+    }
+    const result = await probeSmtpMailbox(mailboxUser(mailbox), mailboxPassword(mailbox));
+    res.json({
+      mailbox,
+      accepted: result.accepted,
+      evidence: result.evidence,
+      errorMessage: result.errorMessage,
+      note: 'A probe authenticates to SMTP. It is not proof that a later message reached an inbox.',
+    });
   } catch (err) {
     handle(res, err);
   }

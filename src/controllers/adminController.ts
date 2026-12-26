@@ -69,6 +69,9 @@ export async function approveDriverApplication(req: AuthenticatedRequest, res: R
     gateBypassReason: force ? block : null,
   });
 
+  const { dispatchDriverDecision } = await import('../services/emailDispatch');
+  dispatchDriverDecision(trimmedDriverUid, true);
+
   res.status(200).json({ success: true, verificationStatus: 'APPROVED', driverUid: trimmedDriverUid });
 }
 
@@ -119,6 +122,9 @@ export async function rejectDriverApplication(req: AuthenticatedRequest, res: Re
   });
 
   await logAdminAction(adminUid, 'DRIVER_REJECTED', 'users', trimmedDriverUid, { rejectionReason: trimmedReason });
+
+  const { dispatchDriverDecision } = await import('../services/emailDispatch');
+  dispatchDriverDecision(trimmedDriverUid, false, trimmedReason);
 
   res.status(200).json({ success: true, verificationStatus: 'REJECTED', driverUid: trimmedDriverUid });
 }
@@ -196,6 +202,9 @@ export async function updateDriverAccountStatus(req: AuthenticatedRequest, res: 
     previousStatus: userData.accountStatus || userData.status || null,
     forcedOffline: forceOffline,
   });
+
+  const { dispatchDriverAccountStatus } = await import('../services/emailDispatch');
+  dispatchDriverAccountStatus(trimmedUid, newStatus, trimmedReason);
 
   res.status(200).json({
     success: true,
