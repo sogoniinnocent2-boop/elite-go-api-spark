@@ -30,7 +30,7 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -63,7 +63,8 @@ jobs:
             coverage
             firebase-debug.log
             firestore-debug.log
-          if-no-files-found: warn
+          include-hidden-files: true
+          if-no-files-found: error
 
   staging-deploy:
     needs: build-test-security
@@ -140,6 +141,7 @@ jobs:
         with:
           name: api-release-readiness-${{ github.run_number }}
           path: .ci-artifacts
+          include-hidden-files: true
           if-no-files-found: error
       - name: Stop on failed test/build/smoke
         if: ${{ needs.build-test-security.result != 'success' || steps.smoke.outcome != 'success' }}

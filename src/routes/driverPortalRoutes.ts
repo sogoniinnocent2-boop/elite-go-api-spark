@@ -60,7 +60,7 @@ function validateBody(schema: any) {
   return (req: Request, res: Response, next: NextFunction): void => {
     const result = schema.safeParse(req.body);
     if (!result.success) {
-      res.status(400).json({ error: 'Validation error', details: result.error.errors });
+      res.status(400).json({ error: 'Validation error', details: result.error.issues });
       return;
     }
     req.body = result.data;

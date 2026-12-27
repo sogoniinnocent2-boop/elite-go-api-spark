@@ -64,10 +64,10 @@ function validateBody(schema: any) {
   return (req: Request, res: Response, next: NextFunction): void => {
     const result = schema.safeParse(req.body);
     if (!result.success) {
-      console.error('[createTrip validation]', JSON.stringify(result.error.errors));
+      console.error('[createTrip validation]', JSON.stringify(result.error.issues));
       res.status(400).json({
-        error: `Validation error: ${result.error.errors.map((e: any) => `${(e.path || []).join('.')}: ${e.message}`).join('; ')}`,
-        details: result.error.errors
+        error: `Validation error: ${result.error.issues.map((e: any) => `${(e.path || []).join('.')}: ${e.message}`).join('; ')}`,
+        details: result.error.issues
       });
       return;
     }
