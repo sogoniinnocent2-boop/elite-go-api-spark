@@ -1,0 +1,11 @@
+rules_version = '2';
+// Emulator-only rules for API Jest isolation.
+// Admin SDK access bypasses these rules. Client SDK access is denied.
+// These rules are not a production or staging deployment artifact.
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

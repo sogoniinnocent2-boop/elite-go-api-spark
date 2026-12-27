@@ -45,6 +45,8 @@ jobs:
           test -f tests/setup.ts
           test -f tests/jest.afterEnv.ts
           test -f tests/helpers/emulatorReachable.ts
+          test -f firestore.rules
+          test -f storage.rules
           grep -q "Refusing to run tests against a live Firebase project" tests/setup.ts
           grep -q "127.0.0.1" tests/setup.ts
       - name: Start Firestore emulator and run tests
