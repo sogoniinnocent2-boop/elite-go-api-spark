@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { FieldValue, type Query } from 'firebase-admin/firestore';
 import { db } from '../config/firebase';
+import { AuthenticatedRequest } from '../middleware/auth';
 import { assertActiveAdmin, assertIsDriver } from '../middleware/roles';
 import {
   getDriverPreferences,
@@ -136,7 +137,9 @@ export async function postHeartbeat(req: Request, res: Response) {
         if (dueForRecheck) {
           try {
             const { loadTrustedEmailState } = await import('../services/emailVerificationService');
-            const emailState = await loadTrustedEmailState(driverUid);
+            // Pass the authenticated request so test mock tokens resolve the same trusted email
+            // state as other protected routes. Production still reads Firebase Auth.
+            const emailState = await loadTrustedEmailState(driverUid, req as AuthenticatedRequest);
             if (!emailState.emailVerified) {
               res.status(403).json({
                 error:
