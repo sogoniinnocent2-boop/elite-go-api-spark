@@ -1,0 +1,146 @@
+name: API staging pipeline
+
+on:
+  push:
+    branches: [main, fix/driver-wallet-trip-earnings, phase/2-production-readiness]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      deploy_staging:
+        description: Deploy this commit to Railway staging after tests pass
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  source-validation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Source validation
+        run: bash scripts/ci/verify_staging_source.sh
+
+  build-test-security:
+    needs: source-validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+      - name: Install
+        run: npm ci
+      - name: Typecheck and compile
+        run: npm run build
+      - name: Confirm Jest isolation files
+        run: |
+          set -euo pipefail
+          test -f tests/setup.ts
+          test -f tests/jest.afterEnv.ts
+          test -f tests/helpers/emulatorReachable.ts
+          grep -q "Refusing to run tests against a live Firebase project" tests/setup.ts
+          grep -q "127.0.0.1" tests/setup.ts
+      - name: Start Firestore emulator and run tests
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-artifacts
+          npx --yes firebase-tools@15.12.0 emulators:exec --project szengo-3c533 --only firestore,auth,storage "npm run test:ci" 2>&1 | tee .ci-artifacts/jest-ci.log
+      - name: Dependency audit
+        run: npm audit --audit-level=high
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: api-test-output-${{ github.run_number }}
+          path: |
+            .ci-artifacts
+            coverage
+            firebase-debug.log
+            firestore-debug.log
+          if-no-files-found: warn
+
+  staging-deploy:
+    needs: build-test-security
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy_staging
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require Railway token
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+        run: |
+          if [ -z "${RAILWAY_TOKEN:-}" ]; then
+            echo "FAIL: RAILWAY_TOKEN is not configured. Staging deploy refused."
+            exit 1
+          fi
+      - name: Deploy API to Railway staging
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+        run: |
+          npm i -g @railway/cli
+          railway up --service elite-go-api --environment staging --detach
+
+  smoke-and-readiness:
+    needs: [source-validation, build-test-security, staging-deploy]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Health contract and smoke
+        id: smoke
+        continue-on-error: true
+        run: |
+          bash scripts/ci/contract_health.sh
+          curl -fsS --max-time 30 https://api-staging.elitego.co.za/health | python3 -c "import json,sys; h=json.load(sys.stdin); assert h['environment']=='STAGING' and h['projectId']=='elitego-staging' and h['liveChargingEnabled'] is False"
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 https://api-staging.elitego.co.za/api/v1/admin/command-centre)
+          test "$code" = "401" -o "$code" = "403"
+      - name: Readiness
+        env:
+          GATE_SOURCE_VALIDATION: ${{ needs.source-validation.result == 'success' && 'PASS' || 'FAIL' }}
+          GATE_BUILD: ${{ needs.build-test-security.result == 'success' && 'PASS' || 'FAIL' }}
+          GATE_UNIT_AND_INTEGRATION_TESTS: ${{ needs.build-test-security.result == 'success' && 'PASS' || 'FAIL' }}
+          GATE_SECURITY_AND_DEPENDENCY_CHECKS: ${{ needs.build-test-security.result == 'success' && 'PASS' || 'FAIL' }}
+          GATE_CONFIGURATION_VERIFICATION: ${{ steps.smoke.outcome == 'success' && 'PASS' || 'FAIL' }}
+          GATE_STAGING_DEPLOYMENT: ${{ needs.staging-deploy.result == 'success' && 'PASS' || (needs.staging-deploy.result == 'skipped' && 'NOT_RUN' || 'FAIL') }}
+          GATE_SMOKE_TESTS: ${{ steps.smoke.outcome == 'success' && 'PASS' || 'FAIL' }}
+          GATE_REGRESSION_TESTS: ${{ needs.build-test-security.result == 'success' && 'PASS' || 'FAIL' }}
+          CI_ARTIFACT_DIR: .ci-artifacts
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from datetime import datetime, timezone
+          from pathlib import Path
+          gates = {k[5:].lower(): os.environ[k] for k in os.environ if k.startswith("GATE_")}
+          failed = [k for k,v in gates.items() if v == "FAIL"]
+          incomplete = [k for k,v in gates.items() if v in {"NOT_RUN","BLOCKED"}]
+          overall = "FAIL" if failed else ("INCOMPLETE" if incomplete else "PASS")
+          Path(".ci-artifacts").mkdir(exist_ok=True)
+          report = {
+            "generatedAt": datetime.now(timezone.utc).isoformat(),
+            "environment": "STAGING",
+            "productionDeployAllowed": False,
+            "overall": overall,
+            "gates": gates,
+            "failedGates": failed,
+            "incompleteGates": incomplete,
+          }
+          Path(".ci-artifacts/release-readiness.json").write_text(json.dumps(report, indent=2)+"\n")
+          print(json.dumps(report, indent=2))
+          raise SystemExit(1 if failed else 0)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: api-release-readiness-${{ github.run_number }}
+          path: .ci-artifacts
+          if-no-files-found: error
+      - name: Stop on failed test/build/smoke
+        if: ${{ needs.build-test-security.result != 'success' || steps.smoke.outcome != 'success' }}
+        run: exit 1

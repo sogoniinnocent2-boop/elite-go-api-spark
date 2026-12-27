@@ -10,6 +10,7 @@
     "start": "node dist/server.js",
     "dev": "ts-node-dev --respawn --transpile-only src/server.ts",
     "test": "jest --runInBand --forceExit",
+    "test:ci": "jest --runInBand --forceExit --ci",
     "test:detect-open-handles": "jest --runInBand --detectOpenHandles",
     "test:offer-safety": "jest --runInBand --forceExit --testPathPattern=offerSafetyRegression && jest --runInBand --forceExit --testPathPattern=offerTtlLifecycle && jest --runInBand --forceExit --testPathPattern=buildOfferTtlConsistency"
   },
