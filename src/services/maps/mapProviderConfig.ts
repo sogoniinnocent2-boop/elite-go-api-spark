@@ -39,11 +39,17 @@ export function routeBaseUrl(): string {
 
 /**
  * Raster XYZ template with {z}/{x}/{y}.
- * Pilot default = Elite Go API tile proxy (PC fetches Esri; phones use adb-reverse).
+ * Pilot default = Elite Go API tile proxy (API fetches OSM Standard; clients never call OSM directly).
  */
 export function tileUrlTemplate(): string | null {
   if (process.env.MAPS_TILE_URL_TEMPLATE) return process.env.MAPS_TILE_URL_TEMPLATE;
   if (isEmulatorPilotRuntime()) return '/api/v1/maps/tiles/{z}/{x}/{y}';
+  return null;
+}
+
+/** MapLibre style JSON served by this API. Clients never call OpenFreeMap directly. */
+export function vectorStyleUrl(): string | null {
+  if (isEmulatorPilotRuntime()) return '/api/v1/maps/style/bright';
   return null;
 }
 
@@ -71,18 +77,19 @@ export function buildMapProvidersDocument() {
       mau100000: { tiles: 'commercial contract required', geocode: 'commercial contract required' },
     },
     renderer: {
-      current: 'osmdroid',
-      evaluated: ['osmdroid', 'maplibre-native'],
-      mapLibreApproved: false,
-      mapLibreStatus: 'EVALUATED_NOT_MIGRATED',
+      current: 'maplibre',
+      evaluated: ['osmdroid', 'maplibre-native', 'maplibre-gl-js'],
+      mapLibreApproved: true,
+      mapLibreStatus: 'STAGING_VECTOR_BRIGHT',
       note:
-        'OSMDroid preserved. MapLibre Native evaluated as preferred next renderer — migration requires founder approval after device comparison.',
+        'Staging uses MapLibre with the OpenFreeMap Bright vector style, proxied by the Elite Go API. Raster OSM tiles remain available for older clients.',
     },
     providers: {
       tiles: {
-        active: process.env.MAPS_TILE_PROVIDER || 'esri_via_api_proxy',
-        candidates: ['esri_via_api_proxy', 'geoapify', 'self_hosted'],
+        active: process.env.MAPS_TILE_PROVIDER || 'openfreemap_bright_via_api_proxy',
+        candidates: ['openfreemap_bright_via_api_proxy', 'osm_standard_via_api_proxy', 'esri_via_api_proxy', 'geoapify', 'self_hosted'],
         geoapifyKeyConfigured: geoapifyConfigured,
+        styleUrl: vectorStyleUrl(),
       },
       geocode: {
         active: process.env.MAPS_GEOCODE_PROVIDER || 'nominatim_via_api_proxy',
@@ -105,11 +112,12 @@ export function buildMapProvidersDocument() {
       urlTemplate: tile,
       minZoom: 1,
       maxZoom: 19,
-      attribution: 'Tiles © Esri · © OpenStreetMap contributors',
+      attribution: 'OpenFreeMap © OpenMapTiles Data from OpenStreetMap',
       userAgentHint: 'EliteGoApp/1.0 (support@elitego.co.za)',
+      styleUrl: vectorStyleUrl(),
       note:
         mode === 'PILOT_PUBLIC'
-          ? 'PILOT_PUBLIC tiles via /api/v1/maps/tiles (Esri upstream on API host) — not for production scale.'
+          ? 'PILOT_PUBLIC vector style via /api/v1/maps/style/bright (OpenFreeMap Bright upstream on API host). Raster /maps/tiles remains for older clients. Public OpenFreeMap has no SLA. Clients must not call OpenFreeMap, OSM, or Esri directly, and must not invert or recolour the basemap.'
           : tile
             ? 'Configured tile template.'
             : 'Tiles disabled until Phase 1 hosted provider approval.',

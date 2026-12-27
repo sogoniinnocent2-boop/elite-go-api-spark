@@ -45,7 +45,7 @@ export const publicResolverLimiter = rateLimit({
 /** Basemap tiles: many concurrent fetches per map viewport; IP-keyed for unauthenticated osmdroid. */
 export const mapsTileLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: 240,
+  max: 800,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many map tile requests. Slow down.', code: 'TILE_RATE_LIMITED' }

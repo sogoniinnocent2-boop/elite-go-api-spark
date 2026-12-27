@@ -2,6 +2,27 @@ import { Request, Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/auth';
 import { buildMapProvidersDocument } from '../services/maps/mapProviderConfig';
 import * as maps from '../services/maps/mapProxyService';
+import * as vectorMaps from '../services/maps/mapVectorProxy';
+
+function mapsPublicBase(req: Request): string {
+  const forwarded = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim();
+  const proto = forwarded || req.protocol || 'https';
+  return `${proto}://${req.get('host')}/api/v1/maps`;
+}
+
+function sendMapAsset(
+  res: Response,
+  asset: { bytes: Buffer; contentType: string; cached: boolean },
+  maxAgeSeconds: number
+) {
+  res.setHeader('Content-Type', asset.contentType);
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  res.setHeader('Cache-Control', `public, max-age=${maxAgeSeconds}`);
+  res.setHeader('X-EliteGo-Tile-Cache', asset.cached ? 'HIT' : 'MISS');
+  res.status(200).send(asset.bytes);
+}
 
 function mapErr(e: any, res: Response) {
   if (e instanceof maps.MapsProxyError) {
@@ -19,9 +40,33 @@ export async function getBasemapTile(req: Request, res: Response) {
     const y = Number(req.params.y);
     const tile = await maps.fetchBasemapTile(z, x, y);
     res.setHeader('Content-Type', tile.contentType);
-    res.setHeader('Cache-Control', 'public, max-age=21600');
+    // Helmet defaults CORP to same-origin, which blocks Leaflet <img> tiles on the website origin.
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('Cache-Control', 'public, max-age=604800');
     res.setHeader('X-EliteGo-Tile-Cache', tile.cached ? 'HIT' : 'MISS');
     res.status(200).send(tile.bytes);
+  } catch (e: any) {
+    mapErr(e, res);
+  }
+}
+
+/** Public MapLibre style JSON. Clients never call OpenFreeMap directly. */
+export async function getVectorStyle(req: Request, res: Response) {
+  try {
+    const style = await vectorMaps.fetchVectorStyle(mapsPublicBase(req));
+    sendMapAsset(res, style, 3600);
+  } catch (e: any) {
+    mapErr(e, res);
+  }
+}
+
+/** Public vector tiles, TileJSON, glyphs, and sprites rewritten onto this API. */
+export async function getVectorAsset(req: Request, res: Response) {
+  try {
+    const assetPath = String(req.params[0] || req.path.replace(/^\/ofm\/?/, ''));
+    const asset = await vectorMaps.fetchVectorAsset(assetPath, mapsPublicBase(req));
+    const maxAge = asset.contentType.includes('json') ? 3600 : 86400;
+    sendMapAsset(res, asset, maxAge);
   } catch (e: any) {
     mapErr(e, res);
   }

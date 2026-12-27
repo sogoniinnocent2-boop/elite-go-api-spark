@@ -414,18 +414,33 @@ function extractOsrmSteps(route: any): RouteStep[] {
   return out.filter((s) => s.maneuverType !== 'arrive' || out.length === 1);
 }
 
-const TILE_TTL_MS = 6 * 60 * 60 * 1000;
+/** OSMF tile policy asks caches to honour headers or keep tiles at least 7 days. */
+const TILE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const TILE_MAX_CACHE = 512;
 const tileCache = new Map<string, { expiresAt: number; bytes: Buffer; contentType: string }>();
 
-/** Esri World Street Map — ArcGIS path is z/y/x. Used only as pilot upstream behind our proxy. */
-function esriStreetTileUrl(z: number, x: number, y: number): string {
-  return `https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${z}/${y}/${x}`;
+/**
+ * OpenStreetMap Standard (Carto) raster tiles.
+ * Esri World Street Map was the previous upstream; it renders as an illustrated beige street map.
+ * Clients still load tiles only through this Elite Go proxy — they never call OSM or Esri directly.
+ */
+function osmStandardTileUrl(z: number, x: number, y: number): string {
+  return `https://tile.openstreetmap.org/${z}/${x}/${y}.png`;
+}
+
+function isPng(bytes: Buffer): boolean {
+  return (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  );
 }
 
 /**
- * Pilot basemap tile proxy: phones load tiles via adb-reverse → Elite Go API → Esri.
- * Avoids Samsung/carrier CDN blocks that return empty Esri placeholders on-device.
+ * Pilot basemap tile proxy: phones/web load tiles via Elite Go API → OSM Standard.
+ * Avoids on-device CDN blocks and keeps provider keys off clients.
  * No auth — osmdroid cannot attach Bearer; gated to emulator/pilot runtime + IP rate limit.
  */
 export async function fetchBasemapTile(
@@ -458,22 +473,22 @@ export async function fetchBasemapTile(
   }
 
   // Do not use Nominatim throttleUpstream — tiles need parallel viewport fetches.
-  const url = esriStreetTileUrl(z, x, y);
+  const url = osmStandardTileUrl(z, x, y);
   const res = await fetch(url, {
     method: 'GET',
     headers: {
       'User-Agent': mapsUserAgent(),
-      Accept: 'image/jpeg,image/png,image/*,*/*'
+      Accept: 'image/png,image/*;q=0.8,*/*;q=0.5'
     },
     signal: AbortSignal.timeout(12_000)
   });
   if (!res.ok) {
     throw new MapsProxyError(502, 'TILE_UPSTREAM_FAILED', `Upstream tile HTTP ${res.status}`);
   }
-  const contentType = res.headers.get('content-type') || 'image/jpeg';
+  const contentType = res.headers.get('content-type') || 'image/png';
   const ab = await res.arrayBuffer();
   const bytes = Buffer.from(ab);
-  if (bytes.length < 64) {
+  if (bytes.length < 64 || !isPng(bytes)) {
     throw new MapsProxyError(502, 'TILE_UPSTREAM_EMPTY', 'Upstream returned an empty or stub tile.');
   }
   if (tileCache.size >= TILE_MAX_CACHE) {

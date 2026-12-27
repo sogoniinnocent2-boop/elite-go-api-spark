@@ -8,8 +8,11 @@ const router = Router();
 /** Any authenticated Elite Go role (passenger, driver, taxi, …). Taxi UI must still avoid maps. */
 const auth = [authenticate];
 
-/** Unauthenticated XYZ tiles for osmdroid — pilot only (service enforces EMULATOR_PILOT). */
+/** Unauthenticated XYZ tiles for older raster clients — pilot only. */
 router.get('/tiles/:z/:x/:y', mapsTileLimiter, c.getBasemapTile);
+/** Unauthenticated MapLibre style + vector assets — same pilot gate as raster tiles. */
+router.get('/style/bright', mapsTileLimiter, c.getVectorStyle);
+router.get('/ofm/*', mapsTileLimiter, c.getVectorAsset);
 
 router.get('/providers', ...auth, c.getMapProviders);
 router.get('/places/categories', ...auth, c.listPlaceCategories);
