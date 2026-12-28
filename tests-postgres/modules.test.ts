@@ -161,6 +161,24 @@ describe('Additional modules on PostgreSQL', () => {
     }
   });
 
+  it('runs ride schedulers on PostgreSQL', async () => {
+    const { activateDueScheduledTrips } = await import('../src/services/tripLifecycle');
+    const { runEliteRidesMaintenance } = await import('../src/services/driverJourneyService');
+    const { runPickupReminderTick } = await import('../src/services/pickupReminderService');
+    const { processDeferredNotificationsTick } = await import('../src/services/notificationService');
+    const { runScheduledJobWithLease } = await import('../src/services/schedulerLeaseService');
+    const p = await passenger('sched');
+    const now = Date.now();
+    const ref = db.collection('trips').doc('sched-due');
+    await ref.set({ passengerUid: p.uid, status: 'SCHEDULED', bookingType: 'SCHEDULED', scheduledFor: now + 60_000, pickupLocation: PICKUP, destination: DEST, createdAt: now });
+    const result = await runScheduledJobWithLease({ jobName: 'scheduled-trip-activation', run: () => activateDueScheduledTrips(now) });
+    expect(result.status).not.toBe('FAILED');
+    expect((await ref.get()).data()?.status).toBe('REQUESTED');
+    await runEliteRidesMaintenance();
+    await runPickupReminderTick();
+    await processDeferredNotificationsTick();
+  });
+
   it('keeps projections consistent', async () => {
     expect((await sql('SELECT * FROM projection_failures')).rows).toEqual([]);
   });

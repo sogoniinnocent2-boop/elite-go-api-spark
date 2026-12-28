@@ -134,6 +134,8 @@ async function clear(uid: string) {
   await db.doc(`taxi_fleets/${uid}`).delete();
   await db.doc(`taxi_operators/${uid}`).delete();
   await db.doc(`admin_users/${uid}`).delete();
+  const quotes = await db.collection('fareQuotes').where('passengerUid', '==', uid).get();
+  for (const quote of quotes.docs) await quote.ref.delete();
 }
 
 /** Creates or resets the five staging personas. Passwords are returned once and never stored in plain text. */

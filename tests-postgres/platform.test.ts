@@ -154,8 +154,18 @@ describe('PostgreSQL taxi, fleet, admin and staging personas', () => {
     const blocked = await request(app).post('/api/v1/driver/heartbeat').set(sessions.ELITE_DRIVER.auth).send({ isOnline: true });
     expect(blocked.body.code).toBe('STAGING_TEST_READ_ONLY');
     expect((await request(app).post('/api/v1/trips').set(sessions.PASSENGER.auth).send({})).status).toBe(403);
+    const route = await request(app).post('/api/v1/maps/route/driving').set(sessions.PASSENGER.auth).send({});
+    expect(route.body.code).not.toBe('STAGING_TEST_READ_ONLY');
+    ok(await request(app).post('/api/v1/auth/otp/logout').set(sessions.ELITE_DRIVER.auth).send({}));
+    ok(await request(app).post('/api/v1/passenger/fare-quote').set(sessions.PASSENGER.auth).send({
+      pickup: { address: 'Sandton City', latitude: -26.1076, longitude: 28.0567 },
+      destination: { address: 'Rosebank', latitude: -26.1467, longitude: 28.0436 },
+      distanceKm: 6,
+      selectedCategory: 'standard',
+    }), 201);
 
     const reset = ok(await request(app).post('/api/v1/admin/staging-personas/reset').set(founder.auth).send({}));
+    expect((await db.collection('fareQuotes').where('passengerUid', '==', sessions.PASSENGER.uid).get()).size).toBe(0);
     expect(reset.personas.every((x: any) => !x.password)).toBe(true);
     expect((await request(app).get('/api/v1/auth/me').set(sessions.PASSENGER.auth)).status).toBe(401);
     ok(await request(app).post('/api/v1/auth/login').send({ email: sessions.PASSENGER.email, password: sessions.PASSENGER.password }));

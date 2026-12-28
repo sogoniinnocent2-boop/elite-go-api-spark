@@ -8,7 +8,20 @@ export interface AuthenticatedRequest extends Request {
   uid?: string;
 }
 
-const FIXTURE_WRITES = new Set(['/api/v1/data/get', '/api/v1/data/query', '/api/v1/auth/sessions/revoke-all']);
+// Lookups and session cleanup only. None of these create bookings, trips or payments.
+const FIXTURE_WRITES = new Set([
+  '/api/v1/data/get',
+  '/api/v1/data/query',
+  '/api/v1/auth/sessions/revoke-all',
+  '/api/v1/auth/otp/logout',
+  '/api/v1/maps/places/search',
+  '/api/v1/maps/geocode/search',
+  '/api/v1/maps/geocode/reverse',
+  '/api/v1/maps/geocode/lookup',
+  '/api/v1/maps/route/driving',
+  '/api/v1/passenger/fare-quote',
+  '/api/v1/growth/passenger/promo-preview',
+]);
 
 function fixtureRequestAllowed(req: Request): boolean {
   const path = req.originalUrl.split('?')[0];
