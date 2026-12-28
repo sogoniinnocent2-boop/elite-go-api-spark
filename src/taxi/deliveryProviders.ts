@@ -487,9 +487,9 @@ export function otpDeliveryReadiness() {
       credentialsPresent: twilioPresent,
       activeProvider: resolveSmsProvider('OTP').name,
       note: twilioPresent
-        ? liveOtp
+        ? liveOtp && process.env.SMS_LIVE_SEND === '1'
           ? 'Twilio live adapter selected for OTP.'
-          : 'Twilio credentials present but LIVE_SEND/OTP_LIVE_SEND not authorized — dry-run only.'
+          : 'Twilio credentials present but SMS_LIVE_SEND or OTP_LIVE_SEND not authorized — dry-run only.'
         : 'Twilio env incomplete — SMS UNAVAILABLE.',
     },
     email: {

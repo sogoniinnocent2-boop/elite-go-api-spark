@@ -148,12 +148,16 @@ export function taxiNotificationProviders() {
   const smsNote = twilio
     ? 'SMS provider env present — dry-run adapter only; paid Twilio send BLOCKED. OTP still requires an explicit taxi OTP sender path.'
     : 'SMS OTP BLOCKED: TWILIO env not configured. Do not fake SMS delivery.';
-  const emailLive =
-    smtp &&
-    String(process.env.EMAIL_PROVIDER || '').toLowerCase() === 'smtp' &&
-    (process.env.EMAIL_LIVE_SEND === '1' || process.env.OTP_LIVE_SEND === '1' || process.env.LIVE_SEND === '1');
+  const emailProvider = String(process.env.EMAIL_PROVIDER || '').toLowerCase();
+  const liveGate = process.env.EMAIL_LIVE_SEND === '1' || process.env.OTP_LIVE_SEND === '1' || process.env.LIVE_SEND === '1';
+  const bridge = emailProvider === 'webhook' && /^https?:\/\//i.test(String(process.env.EMAIL_WEBHOOK_URL || '')) && liveGate;
+  const emailLive = smtp && emailProvider === 'smtp' && liveGate;
   const emailUnreachable = smtpTransportKnownUnreachable();
-  const emailNote = smtp
+  const emailNote = bridge
+    ? emailUnreachable
+      ? 'The HTTPS mail bridge is not reachable. No email is being sent.'
+      : 'Email goes through the HTTPS mail bridge to the Elite Go mail server. Acceptance is not inbox delivery.'
+    : smtp
     ? emailUnreachable
       ? 'SMTP mailboxes are configured, but this host cannot reach the mail server. No inbox delivery is claimed.'
       : emailLive
@@ -174,7 +178,11 @@ export function taxiNotificationProviders() {
   return {
     sms: twilio ? ('DRY_RUN_CONFIGURED' as const) : ('UNAVAILABLE' as const),
     push: onEmulator ? ('EMULATOR_SKIP' as const) : pushConfigured ? ('CREDENTIALS_PRESENT' as const) : ('UNAVAILABLE' as const),
-    email: !smtp
+    email: bridge
+      ? emailUnreachable
+        ? ('MAIL_BRIDGE_UNREACHABLE' as const)
+        : ('MAIL_BRIDGE_CONFIGURED' as const)
+      : !smtp
       ? ('UNAVAILABLE' as const)
       : emailUnreachable
         ? ('SMTP_UNREACHABLE' as const)

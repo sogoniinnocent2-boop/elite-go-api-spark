@@ -35,7 +35,7 @@ export function buildHealthPayload(now = new Date()) {
     legacyEnvironmentLabel: emulator ? ('EMULATOR_PILOT' as const) : ('NON_EMULATOR' as const),
     projectId: postgres ? null : process.env.FIREBASE_PROJECT_ID || null,
     stagingProjectIdConfigured: !postgres && !!process.env.STAGING_FIREBASE_PROJECT_ID,
-    projectExpectations: {
+    projectExpectations: postgres ? null : {
       emulatorProjectId: EXPECTED_LOCAL_EMULATOR_PROJECT_ID,
       stagingProjectId: EXPECTED_STAGING_FIREBASE_PROJECT_ID,
       stagingProjectNumber: EXPECTED_STAGING_PROJECT_NUMBER,
@@ -47,10 +47,12 @@ export function buildHealthPayload(now = new Date()) {
       accountIdentity: postgres
         ? 'Elite Go API email/password with Argon2id and rotating refresh sessions in PostgreSQL.'
         : 'Firebase Auth email/password (Android + Admin). Google Sign-In may be enabled in Console but is not required for Driver OTP.',
-      driverStepUpOtp: 'Custom Elite Go API OTP (hashed at rest). SMS via Twilio only when OTP_LIVE_SEND authorized; email via EMAIL_PROVIDER when live email gate authorized.',
+      driverStepUpOtp: 'Custom Elite Go API OTP (hashed at rest). SMS via Twilio only when SMS_LIVE_SEND is authorized; email via EMAIL_PROVIDER when live email gate authorized.',
       firebasePhoneAuthInApp: false,
-      firebasePhoneAuthConsoleMayBeEnabled: true,
-      note: 'Firebase Phone Auth SMS quota (Spark 10/day) does not power Driver OTP. Do not run Firebase Phone OTP and Twilio Driver OTP as competing sign-in paths.',
+      firebasePhoneAuthConsoleMayBeEnabled: !postgres,
+      note: postgres
+        ? 'Sign-in and driver step-up codes are issued and verified by the Elite Go API.'
+        : 'Firebase Phone Auth SMS quota (Spark 10/day) does not power Driver OTP. Do not run Firebase Phone OTP and Twilio Driver OTP as competing sign-in paths.',
       otpLiveSendAuthorized: liveSendAuthorized('OTP'),
     },
     identityVerification: identityMode,
@@ -68,7 +70,7 @@ export function buildHealthPayload(now = new Date()) {
     payments: 'SANDBOX_ONLY' as const,
     liveChargingEnabled: LIVE_CHARGING_ENABLED,
     paymentProviders: paymentProviderReadiness(),
-    firestoreQuota: {
+    firestoreQuota: postgres ? null : {
       paused: isFirestoreQuotaPaused(now.getTime()),
       pauseRemainingSeconds: Math.ceil(firestoreQuotaPauseRemainingMs(now.getTime()) / 1000),
       resetHint: 'Spark free-tier daily quotas typically reset around midnight America/Los_Angeles',
