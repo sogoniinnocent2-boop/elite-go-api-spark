@@ -4,7 +4,7 @@
  * without provider evidence refunds stay REQUESTED / PENDING_PROVIDER — never invented SUCCEEDED.
  */
 import crypto from 'crypto';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { db } from '../config/firebase';
 import { LIVE_CHARGING_ENABLED } from '../platform/liveGates';
 import { resolvePaystackMode, paystackSecretKey } from '../platform/paystackProvider';
@@ -196,6 +196,15 @@ export async function requestTripRefund(input: {
     createdAt: now,
   });
 
+  void import('./emailDispatch').then(({ dispatchRefundEmail }) => {
+    dispatchRefundEmail({
+      uid: String(trip.passengerUid || ''),
+      refundId,
+      kind: 'INITIATED',
+      sandbox: !LIVE_CHARGING_ENABLED,
+    });
+  }).catch(() => undefined);
+
   return { refund, created: true };
 }
 
@@ -252,6 +261,14 @@ async function requestEliteTripRefund(
     note: null,
   };
   await db.collection(COL).doc(refundId).set(refund);
+  void import('./emailDispatch').then(({ dispatchRefundEmail }) => {
+    dispatchRefundEmail({
+      uid: String(trip.passengerUid || ''),
+      refundId,
+      kind: 'INITIATED',
+      sandbox: !LIVE_CHARGING_ENABLED,
+    });
+  }).catch(() => undefined);
 
   await creditEliteRefund({
     uid: String(trip.passengerUid),
@@ -483,6 +500,15 @@ async function finalizeTripRefundSuccess(params: {
   } catch {
     /* notification failures must not undo refund */
   }
+
+  void import('./emailDispatch').then(({ dispatchRefundEmail }) => {
+    dispatchRefundEmail({
+      uid: String(updated.passengerUid || refund.passengerUid || ''),
+      refundId: updated.refundId,
+      kind: 'COMPLETED',
+      sandbox: !LIVE_CHARGING_ENABLED,
+    });
+  }).catch(() => undefined);
 
   return updated;
 }

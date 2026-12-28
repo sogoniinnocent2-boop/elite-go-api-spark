@@ -9,8 +9,14 @@ import {
   listIdentityChallenges,
   maybeIssueIdentityChallenge,
   submitIdentityChallengeSelfie,
+  IDENTITY_CHALLENGES,
   type IdentityChallengeTrigger,
 } from '../services/identityChallengeService';
+import { db } from '../config/firebase';
+import {
+  readIdentityShieldMediaByToken,
+  storeIdentityShieldSelfie,
+} from '../services/identityShieldMediaStore';
 
 function sendErr(res: Response, error: any) {
   const status = error?.status || 500;
@@ -58,6 +64,64 @@ export async function identityChallengeMaybeIssueHandler(req: AuthenticatedReque
       deviceFingerprint: req.body?.deviceFingerprint ? String(req.body.deviceFingerprint) : null,
     });
     res.json(result);
+  } catch (error: any) {
+    sendErr(res, error);
+  }
+}
+
+export async function identityChallengeSelfieUploadHandler(
+  req: AuthenticatedRequest,
+  res: Response
+): Promise<void> {
+  try {
+    const driverUid = req.uid || '';
+    const challengeId = String(req.params.challengeId || '');
+    if (!challengeId) {
+      res.status(400).json({ error: 'challengeId is required.', code: 'CHALLENGE_REQUIRED' });
+      return;
+    }
+    const snap = await db.collection(IDENTITY_CHALLENGES).doc(challengeId).get();
+    if (!snap.exists) {
+      res.status(404).json({ error: 'Challenge not found.', code: 'NOT_FOUND' });
+      return;
+    }
+    const row = snap.data() || {};
+    if (String(row.driverUid || '') !== driverUid) {
+      res.status(403).json({ error: 'Challenge does not belong to this driver.', code: 'FORBIDDEN' });
+      return;
+    }
+    const status = String(row.status || '');
+    if (!['PENDING', 'RETRY_REQUIRED', 'FAILED'].includes(status)) {
+      res.status(409).json({
+        error: `Challenge is not open for selfie upload (status=${status}).`,
+        code: 'NOT_OPEN',
+      });
+      return;
+    }
+    const bytes = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    const stored = await storeIdentityShieldSelfie({
+      driverUid,
+      challengeId,
+      bytes,
+      contentTypeHint: req.headers['content-type'] ? String(req.headers['content-type']) : null,
+    });
+    res.status(201).json(stored);
+  } catch (error: any) {
+    sendErr(res, error);
+  }
+}
+
+export async function identityShieldMediaHandler(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const media = await readIdentityShieldMediaByToken(String(req.params.token || ''));
+    if (!media) {
+      res.status(404).json({ error: 'Evidence link is invalid or expired.' });
+      return;
+    }
+    res.setHeader('Content-Type', media.contentType);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.status(200).send(media.bytes);
   } catch (error: any) {
     sendErr(res, error);
   }

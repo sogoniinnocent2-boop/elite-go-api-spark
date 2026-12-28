@@ -4,7 +4,7 @@
  */
 
 import crypto from 'crypto';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { db, admin } from '../config/firebase';
 
 export const OFFER_OUTCOMES = [
@@ -365,6 +365,10 @@ export async function upsertOfferEvent(params: {
       ...(params.meta ?? {}),
     });
   });
+  if (params.outcome === 'OFFERED') {
+    const { dispatchDriverBookingReceived } = await import('./emailDispatch');
+    dispatchDriverBookingReceived(params.driverUid, params.tripId);
+  }
 }
 
 /**
@@ -824,14 +828,12 @@ export async function confirmDriverDocumentUpload(params: {
   const check = validateDocumentConfirmInput({ ...params, driverUid: params.driverUid });
   if (!check.ok) throw new Error(check.error);
 
-  // Best-effort existence check (works when Storage is available; skip hard-fail on emulator gaps)
-  let storageVerified = false;
-  try {
-    const bucket = admin.storage().bucket();
-    const [exists] = await bucket.file(params.storagePath).exists();
-    storageVerified = !!exists;
-  } catch {
-    storageVerified = false;
+  const { driverDocumentMediaExists, storageDriverDocumentExists } = await import('./driverDocumentMediaStore');
+  const storageVerified =
+    (await driverDocumentMediaExists(params.driverUid, params.storagePath)) ||
+    (await storageDriverDocumentExists(params.storagePath));
+  if (!storageVerified) {
+    throw new Error('The document did not reach Elite Go. Upload it again.');
   }
 
   const userRef = db.collection('users').doc(params.driverUid);

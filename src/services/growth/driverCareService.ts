@@ -12,7 +12,7 @@
  */
 
 import crypto from 'crypto';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../../db/firestoreCompat';
 import { db } from '../../config/firebase';
 import { getDriverBalance, getDriverTransactions } from '../ledgerService';
 import { getWorkSessionSummary, listDriverExpenses } from '../driverExperienceService';

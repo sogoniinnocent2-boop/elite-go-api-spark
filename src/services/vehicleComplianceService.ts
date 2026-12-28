@@ -2,7 +2,7 @@
  * Vehicle compliance expiry monitoring — Firestore sync, reminders, admin desk, overrides.
  */
 
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { db } from '../config/firebase';
 import { logAdminAction } from '../audit/auditLogger';
 import { sendNotificationToUser } from './notificationService';

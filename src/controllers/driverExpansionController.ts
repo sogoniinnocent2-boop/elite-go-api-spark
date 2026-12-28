@@ -17,6 +17,7 @@ import {
   getShiftPlanner,
   upsertPersonalAvailability,
   listBenefits,
+  adminPatchBenefitProvider,
   adminUpsertBenefitProvider,
   reportBenefitIssue,
   createFairnessDispute,
@@ -458,6 +459,19 @@ export async function adminBenefitsUpsert(req: Request, res: Response) {
     res.status(201).json(await adminUpsertBenefitProvider(adminUid, req.body ?? {}));
   } catch (e: any) {
     res.status(400).json({ error: e.message });
+  }
+}
+
+export async function adminBenefitsPatch(req: Request, res: Response) {
+  const adminUid = uid(req);
+  if (!adminUid || !(await assertAdmin(adminUid, ['OPERATIONS_ADMIN', 'MARKETING_ADMIN', 'FINANCE_ADMIN']))) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+  try {
+    res.json(await adminPatchBenefitProvider(adminUid, req.params.providerId, req.body ?? {}));
+  } catch (e: any) {
+    res.status(statusOf(e)).json({ error: e.message });
   }
 }
 

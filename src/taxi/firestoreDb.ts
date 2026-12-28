@@ -1,5 +1,5 @@
 import { db as firestore } from '../config/firebase';
-import { TaxiDb, TaxiTx } from './db';
+import { TaxiDb, TaxiTx, taxiWhereList, type TaxiWhere } from './db';
 import {
   isFirestoreQuotaError,
   noteFirestoreQuotaExhausted,
@@ -31,9 +31,15 @@ export function createFirestoreTaxiDb(): TaxiDb {
         await firestore.collection(col).doc(id).set(data);
       });
     },
-    async list(col) {
+    async list(col, where?: TaxiWhere | TaxiWhere[]) {
       return withQuotaGuard(async () => {
-        const snap = await firestore.collection(col).limit(300).get();
+        const conditions = taxiWhereList(where);
+        if (conditions.some((c) => c.value === undefined)) return [];
+        let query: FirebaseFirestore.Query = firestore.collection(col);
+        for (const condition of conditions) {
+          query = query.where(condition.field, '==', condition.value as any);
+        }
+        const snap = await query.limit(300).get();
         return snap.docs.map((d) => ({ id: d.id, data: d.data() as Record<string, any> }));
       });
     },

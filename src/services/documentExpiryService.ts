@@ -9,7 +9,7 @@
  */
 
 import { admin, db } from '../config/firebase';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { ACTIVE_DRIVER_STATUSES } from './tripLifecycle';
 import { loadDriverDiscs } from './driverOnlineEligibility';
 import { sendNotificationToUser } from './notificationService';

@@ -1,4 +1,4 @@
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { admin, db } from '../config/firebase';
 import { IdentityError, maskedProfileFields, recordOwnIdentity, firestoreIdentityStore } from './identityService';
 import { evaluateDeclaredVehicle, VehicleEligibilityError } from './registrationVehicleEligibility';
@@ -392,35 +392,54 @@ export async function attachDriverRegistrationDocuments(uid: string, body: Recor
     throw new RegistrationError(403, 'ROLE_MISMATCH', 'Only an Elite Driver account can attach these documents.');
   }
   const patch: Record<string, unknown> = { updatedAt: FieldValue.serverTimestamp() };
-  if (body.idDocumentPath != null) {
-    if (!isAllowedDriverDocumentPath(uid, body.idDocumentPath)) {
-      throw new RegistrationError(400, 'INVALID_DOCUMENT_PATH', 'Identity document path is not allowed.');
+  const { assertDriverDocumentPresent } = await import('./driverDocumentMediaStore');
+  const requirePresent = async (path: unknown, message: string) => {
+    if (!isAllowedDriverDocumentPath(uid, path)) {
+      throw new RegistrationError(400, 'INVALID_DOCUMENT_PATH', message);
     }
+    try {
+      await assertDriverDocumentPresent(uid, String(path));
+    } catch (error: any) {
+      throw new RegistrationError(
+        error?.status || 400,
+        error?.code || 'DOCUMENT_OBJECT_MISSING',
+        error?.message || 'The document did not reach Elite Go. Upload it again.'
+      );
+    }
+  };
+  if (body.idDocumentPath != null) {
+    await requirePresent(body.idDocumentPath, 'Identity document path is not allowed.');
     patch.idDocumentPath = String(body.idDocumentPath);
   }
   if (body.selfiePath != null) {
-    if (!isAllowedDriverDocumentPath(uid, body.selfiePath)) {
-      throw new RegistrationError(400, 'INVALID_DOCUMENT_PATH', 'Selfie path is not allowed.');
-    }
+    await requirePresent(body.selfiePath, 'Selfie path is not allowed.');
     patch.selfiePath = String(body.selfiePath);
   }
   if (body.licenceDocumentPath != null) {
-    if (!isAllowedDriverDocumentPath(uid, body.licenceDocumentPath)) {
-      throw new RegistrationError(400, 'INVALID_DOCUMENT_PATH', 'Licence document path is not allowed.');
-    }
+    await requirePresent(body.licenceDocumentPath, 'Licence document path is not allowed.');
     patch['licenceInfo.licenceDocumentPath'] = String(body.licenceDocumentPath);
   }
   if (body.prdpDocumentPath != null) {
-    if (!isAllowedDriverDocumentPath(uid, body.prdpDocumentPath)) {
-      throw new RegistrationError(400, 'INVALID_DOCUMENT_PATH', 'PrDP document path is not allowed.');
-    }
+    await requirePresent(body.prdpDocumentPath, 'PrDP document path is not allowed.');
     patch['licenceInfo.prdpDocumentPath'] = String(body.prdpDocumentPath);
   }
   if (body.licenceDiscPath != null) {
-    if (!isAllowedDriverDocumentPath(uid, body.licenceDiscPath)) {
-      throw new RegistrationError(400, 'INVALID_DOCUMENT_PATH', 'Licence disc path is not allowed.');
-    }
+    await requirePresent(body.licenceDiscPath, 'Licence disc path is not allowed.');
     patch['vehicleInfo.licenceDiscPath'] = String(body.licenceDiscPath);
+  }
+  const replacements: Array<[string, unknown, string, string]> = [
+    ['idDocumentPath', user.idDocumentPath, 'identity', 'identityVerificationStatus'],
+    ['licenceDocumentPath', user.licenceInfo?.licenceDocumentPath, 'licence', 'licenceInfo.licenceReviewStatus'],
+    ['prdpDocumentPath', user.licenceInfo?.prdpDocumentPath, 'prdp', 'licenceInfo.prdpReviewStatus'],
+    ['licenceDiscPath', user.vehicleInfo?.licenceDiscPath, 'vehicle', 'vehicleInfo.vehicleApprovalStatus'],
+  ];
+  for (const [field, previous, slot, statusField] of replacements) {
+    if (body[field] == null || !previous || String(previous) === String(body[field])) continue;
+    patch[statusField] = 'PENDING';
+    if (user.documentReview?.[slot]) {
+      patch[`documentReview.${slot}`] = { status: 'PENDING', storagePath: String(body[field]), replacedAt: Date.now() };
+      patch['documentReview.overallStatus'] = 'PENDING_REVIEW';
+    }
   }
   await userRef.update(patch);
   dispatchDriverDocumentsSubmitted(uid);

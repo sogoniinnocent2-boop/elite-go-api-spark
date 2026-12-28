@@ -4,7 +4,7 @@
  */
 
 import { db } from '../config/firebase';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { categoryForEvent, isCriticalSafetyEvent, isDeferrableEvent, type AlertCategory } from './alertChannels';
 
 export const DEFAULT_TIMEZONE = 'Africa/Johannesburg';

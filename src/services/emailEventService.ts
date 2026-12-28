@@ -80,8 +80,32 @@ export async function enqueueEmailEvent(input: EmailEventInput): Promise<EmailDe
   }
 }
 
+const ADMIN_EVENT_ROLES: Record<string, string[]> = {
+  ADMIN_SAFETY: ['SUPER_ADMIN', 'FOUNDER', 'FOUNDER_DELEGATE', 'SAFETY_OFFICER'],
+  ADMIN_SECURITY: ['SUPER_ADMIN', 'FOUNDER', 'FOUNDER_DELEGATE', 'SAFETY_OFFICER'],
+  ADMIN_EMAIL_FAILURE: ['SUPER_ADMIN', 'FOUNDER', 'OPERATIONS_ADMIN'],
+  ADMIN_NEW_DRIVER: ['SUPER_ADMIN', 'FOUNDER', 'OPERATIONS_ADMIN'],
+  ADMIN_NEW_TAXI: ['SUPER_ADMIN', 'FOUNDER', 'OPERATIONS_ADMIN'],
+  ADMIN_NEW_FLEET: ['SUPER_ADMIN', 'FOUNDER', 'OPERATIONS_ADMIN'],
+  ADMIN_PENDING_APPROVAL: ['SUPER_ADMIN', 'FOUNDER', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER'],
+};
+
+const CONFIDENTIAL_ADMIN_EVENTS = new Set(['ADMIN_SAFETY', 'ADMIN_SECURITY']);
+
+async function roleBasedAdminRecipients(eventType: string): Promise<string[]> {
+  const roles = new Set(ADMIN_EVENT_ROLES[eventType] || ['SUPER_ADMIN', 'FOUNDER', 'OPERATIONS_ADMIN']);
+  const snap = await db.collection('admin_users').where('isActive', '==', true).get();
+  const emails = snap.docs
+    .map((doc) => doc.data() || {})
+    .filter((row) => row.status === 'ACTIVE' && roles.has(String(row.role || '')))
+    .map((row) => String(row.email || '').trim().toLowerCase())
+    .filter((email) => isValidEmailAddress(email));
+  const extra = CONFIDENTIAL_ADMIN_EVENTS.has(eventType) ? [] : adminAlertRecipients();
+  return [...new Set([...emails, ...extra])];
+}
+
 export async function enqueueAdminEmailEvent(input: Omit<EmailEventInput, 'to'>): Promise<void> {
-  const recipients = adminAlertRecipients();
+  const recipients = await roleBasedAdminRecipients(input.type);
   for (const to of recipients) {
     await enqueueEmailEvent({
       ...input,

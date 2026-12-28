@@ -1,3 +1,4 @@
+import { isStagingTestFixture } from './stagingTestFixture';
 /**
  * M26 — Driver OTP Authentication (server-authoritative).
  *
@@ -15,7 +16,7 @@
  */
 
 import crypto from 'crypto';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { db } from '../config/firebase';
 import { sendEmailWithRetry, maskEmail, isValidEmailAddress } from './emailService';
 import { liveSendAuthorized, resolveSmsProvider } from '../taxi/deliveryProviders';
@@ -225,7 +226,7 @@ export async function getDriverOtpStatus(uid: string): Promise<{
   }
   const user = userSnap.data()!;
   const role = String(user.role || '');
-  const required = DRIVER_OTP_ROLES.has(role);
+  const required = DRIVER_OTP_ROLES.has(role) && !isStagingTestFixture(user);
   if (!required) {
     return { required: false, role, verified: true, sessionExpiresAt: null, availableChannels: [] };
   }
@@ -587,6 +588,19 @@ export async function verifyDriverOtpChallenge(params: {
   }
 
   return { verified: true, sessionExpiresAt, suspiciousDeviceChange };
+}
+
+export async function endOwnDriverOtpSession(uid: string, reason: 'LOGOUT' = 'LOGOUT'): Promise<{ ended: boolean }> {
+  const ref = db.collection(OTP_SESSIONS).doc(uid);
+  const snap = await ref.get();
+  if (!snap.exists || snap.data()?.verified !== true) return { ended: true };
+  await ref.set({ verified: false, endedAt: Date.now(), endedReason: reason, expiresAt: 0 }, { merge: true });
+  const userRef = db.collection('users').doc(uid);
+  if ((await userRef.get()).exists) {
+    await userRef.set({ isOnline: false, matchingLocation: FieldValue.delete() }, { merge: true });
+  }
+  await writeOtpEvent({ type: 'OTP_SESSION_ENDED', uid, reason });
+  return { ended: true };
 }
 
 export async function revokeDriverOtpSession(params: {

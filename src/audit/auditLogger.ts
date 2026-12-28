@@ -1,5 +1,5 @@
 import { db } from '../config/firebase';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 
 export async function logAdminAction(adminUid: string, action: string, targetCollection: string, targetId: string, details: any) {
   try {
@@ -11,6 +11,7 @@ export async function logAdminAction(adminUid: string, action: string, targetCol
       targetCollection,
       targetId,
       timestamp: FieldValue.serverTimestamp(),
+      outcome: 'SUCCESS',
       details
     });
   } catch (err) {

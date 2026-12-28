@@ -9,6 +9,7 @@ import * as taxi from '../taxi/engine';
 import * as fleetAdmin from '../taxi/adminFleetDesk';
 import * as associations from '../taxi/associations';
 import * as passenger from '../taxi/passengerServices';
+import * as schoolSafe from '../taxi/schoolSafeguarding';
 import * as journey from '../taxi/journey';
 import {
   TAXI_ADMIN_CASH_ROLES,
@@ -123,13 +124,42 @@ router.post('/operators', authenticate, asyncRoute(async (req, res) => {
     }
   }
   const { dispatchTaxiOrFleetRegistration } = await import('../services/emailDispatch');
-  dispatchTaxiOrFleetRegistration('TAXI', req.uid!, String(operator.operatorId || operator.id || req.uid));
+  const registrationKind = String(operator.accountKind || '') === 'FLEET_OWNER' ? 'FLEET' : 'TAXI';
+  dispatchTaxiOrFleetRegistration(registrationKind, req.uid!, String(operator.operatorId || operator.id || req.uid));
   res.status(201).json(operator);
 }));
 
 router.get('/operators/me', authenticate, asyncRoute(async (req, res) => {
   res.json({ operator: await taxi.myOperator(db, req.uid!) });
 }));
+
+function streamDocument(load: (req: AuthenticatedRequest, files: typeof import('../services/adminDocumentFile')) => Promise<import('../services/adminDocumentFile').DocumentFile>) {
+  return async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const file = await load(req, await import('../services/adminDocumentFile'));
+      res.setHeader('Content-Type', file.contentType);
+      res.setHeader('Content-Length', String(file.bytes.length));
+      res.setHeader('Cache-Control', 'no-store, private');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+      res.setHeader('Content-Disposition', `${file.inline ? 'inline' : 'attachment'}; filename="${file.fileName.replace(/[^A-Za-z0-9._-]/g, '_')}"`);
+      res.status(200).send(file.bytes);
+    } catch (e: any) {
+      const status = typeof e?.status === 'number' ? e.status : 500;
+      res.status(status).json({ error: status === 500 ? 'Could not read the document.' : e.message, code: e?.code ?? 'ERROR' });
+    }
+  };
+}
+const reasonOf = (req: AuthenticatedRequest) => (typeof req.query.reason === 'string' ? req.query.reason : undefined);
+
+router.post('/operators/documents', authenticate, asyncRoute(async (req, res) => {
+  const { verifyStoredOperatorDocument } = await import('../services/adminDocumentFile');
+  const saved = await taxi.submitOperatorDocuments(db, req.uid!, req.body || {}, { verifyUploadedObject: verifyStoredOperatorDocument });
+  res.status(saved.replayed ? 200 : 201).json(saved);
+}));
+
+router.get('/operators/me/documents/:kind/file', authenticate, streamDocument(async (req, files) =>
+  files.readOwnOperatorDocumentFile({ requesterUid: req.uid!, kind: req.params.kind, operator: await db.get(taxi.COL.operators, req.uid!) })));
 
 router.get('/workspace', authenticate, asyncRoute(async (req, res) => {
   res.json(await passenger.myWorkspace(db, req.uid!));
@@ -243,7 +273,9 @@ router.post('/pilot/ensure-ops-admin', asyncRoute(async (_req, res) => {
 router.post('/fleet/drivers/:applicationId/consent', authenticate, asyncRoute(async (req, res) => {
   res.json(await taxi.consentFleetDriver(db, req.uid!, req.params.applicationId, req.body || {}, {
     email: req.user?.email ?? null,
-    emailVerified: (await (await import('../services/emailVerificationService')).loadTrustedEmailState(req.uid!, req)).emailVerified,
+    emailVerified: (await (await import('../services/emailVerificationPolicy')).emailVerificationSatisfied(
+      await (await import('../services/emailVerificationService')).loadTrustedEmailState(req.uid!, req)
+    )),
   }));
 }));
 
@@ -439,8 +471,9 @@ router.get('/performance', authenticate, asyncRoute(async (req, res) => {
 router.post('/availability', authenticate, asyncRoute(async (req, res) => {
   if (req.body?.online === true) {
     const { loadTrustedEmailState } = await import('../services/emailVerificationService');
+    const { emailVerificationSatisfied } = await import('../services/emailVerificationPolicy');
     const emailState = await loadTrustedEmailState(req.uid!, req);
-    if (!emailState.emailVerified) {
+    if (!emailVerificationSatisfied(emailState)) {
       throw new TaxiError(
         403,
         'EMAIL_UNVERIFIED',
@@ -547,7 +580,7 @@ router.post('/school/contracts/:contractId/confirm', authenticate, asyncRoute(as
 }));
 
 router.post('/school/contracts/:contractId/payment', authenticate, asyncRoute(async (req, res) => {
-  res.json(await passenger.confirmSchoolPayment(db, req.uid!, req.params.contractId, req.body?.reference || ''));
+  res.json(await passenger.confirmSchoolPayment(db, req.uid!, req.params.contractId, req.body || {}));
 }));
 
 router.post('/school/contracts/:contractId/attendance', authenticate, asyncRoute(async (req, res) => {
@@ -562,6 +595,46 @@ router.post('/school/contracts/:contractId/absence', authenticate, asyncRoute(as
   res.status(201).json(await passenger.reportSchoolAbsence(db, req.uid!, req.params.contractId, req.body || {}));
 }));
 
+router.post('/school/contracts/:contractId/daily-pin', authenticate, asyncRoute(async (req, res) => {
+  res.status(201).json(await schoolSafe.issueSchoolDailyPin(db, req.uid!, req.params.contractId, req.body || {}));
+}));
+
+router.post('/school/contracts/:contractId/exceptions', authenticate, asyncRoute(async (req, res) => {
+  res.status(201).json(await schoolSafe.reportSchoolException(db, req.uid!, req.params.contractId, req.body || {}));
+}));
+
+router.get('/school/contracts/:contractId/exceptions', authenticate, asyncRoute(async (req, res) => {
+  res.json({ exceptions: await schoolSafe.listSchoolExceptions(db, req.uid!, req.params.contractId, false) });
+}));
+
+router.post('/school/learners/:learnerId/emergency-contacts', authenticate, asyncRoute(async (req, res) => {
+  res.status(201).json(await schoolSafe.saveLearnerEmergencyContact(db, req.uid!, req.params.learnerId, req.body || {}));
+}));
+
+router.get('/school/learners/:learnerId/emergency-contacts', authenticate, asyncRoute(async (req, res) => {
+  res.json({ contacts: await schoolSafe.listLearnerEmergencyContacts(db, req.uid!, req.params.learnerId, false) });
+}));
+
+router.post('/school/learners/:learnerId/consent/revoke', authenticate, asyncRoute(async (req, res) => {
+  res.json(await schoolSafe.revokeSchoolConsent(db, req.uid!, req.params.learnerId, String(req.body?.reason || '')));
+}));
+
+router.post('/school/incidents', authenticate, asyncRoute(async (req, res) => {
+  res.status(201).json(await schoolSafe.reportSchoolIncident(db, req.uid!, req.body || {}));
+}));
+
+router.get('/school/incidents/:incidentId', authenticate, asyncRoute(async (req, res) => {
+  res.json(await schoolSafe.getSchoolIncident(db, req.uid!, req.params.incidentId, false));
+}));
+
+router.post('/school/contracts/:contractId/payment/corrections', authenticate, asyncRoute(async (req, res) => {
+  res.status(201).json(await schoolSafe.requestSchoolPaymentCorrection(db, req.uid!, req.params.contractId, req.body || {}));
+}));
+
+router.get('/school/contracts/:contractId/payment/history', authenticate, asyncRoute(async (req, res) => {
+  res.json(await schoolSafe.paymentCorrectionHistory(db, req.uid!, req.params.contractId, false));
+}));
+
 router.get('/school/manifest', authenticate, asyncRoute(async (req, res) => {
   res.json(await passenger.schoolDailyManifest(db, req.uid!, String(req.query.date || '')));
 }));
@@ -572,6 +645,10 @@ router.get('/school/calendars', authenticate, asyncRoute(async (req, res) => {
 
 router.post('/work/employers', authenticate, asyncRoute(async (req, res) => {
   res.status(201).json(await passenger.saveEmployer(db, req.uid!, req.body || {}));
+}));
+
+router.post('/work/employers/:employerId/consent/revoke', authenticate, asyncRoute(async (req, res) => {
+  res.json(await schoolSafe.revokeWorkConsent(db, req.uid!, req.params.employerId, String(req.body?.reason || '')));
 }));
 
 router.get('/work/employers', authenticate, asyncRoute(async (req, res) => {
@@ -648,7 +725,10 @@ router.get('/providers', authenticate, asyncRoute(async (_req, res) => {
 }));
 
 router.post('/complaints', authenticate, taxiComplaintLimiter, asyncRoute(async (req, res) => {
-  res.status(201).json(await passenger.createComplaint(db, req.uid!, req.body || {}));
+  const complaint = await passenger.createComplaint(db, req.uid!, req.body || {});
+  const { dispatchComplaintAck } = await import('../services/emailDispatch');
+  dispatchComplaintAck(req.uid!, String((complaint as any).complaintId || ''), String((complaint as any).category || ''));
+  res.status(201).json(complaint);
 }));
 
 router.get('/complaints/mine', authenticate, asyncRoute(async (req, res) => {
@@ -729,6 +809,30 @@ router.post('/admin/school-calendars', authenticate, requireRole(ops), asyncRout
 
 router.get('/admin/school-calendars', authenticate, requireRole(passengerView), asyncRoute(async (_req, res) => {
   res.json(await passenger.adminListSchoolCalendars(db));
+}));
+
+router.post('/admin/school/incidents/:incidentId', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
+  res.json(await schoolSafe.adminHandleSchoolIncident(db, req.uid!, req.params.incidentId, req.body || {}));
+}));
+
+router.post('/admin/school/exceptions/:exceptionId', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
+  res.json(await schoolSafe.adminHandleSchoolException(db, req.uid!, req.params.exceptionId, req.body || {}));
+}));
+
+router.get('/admin/school/contracts/:contractId/exceptions', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
+  res.json({ exceptions: await schoolSafe.listSchoolExceptions(db, req.uid!, req.params.contractId, true) });
+}));
+
+router.get('/admin/school/learners/:learnerId/emergency-contacts', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
+  res.json({ contacts: await schoolSafe.listLearnerEmergencyContacts(db, req.uid!, req.params.learnerId, true) });
+}));
+
+router.post('/admin/school/payment-corrections/:correctionId', authenticate, requireRole(ops), asyncRoute(async (req, res) => {
+  res.json(await schoolSafe.approveSchoolPaymentCorrection(db, req.uid!, req.params.correctionId, req.body || {}));
+}));
+
+router.get('/admin/school/contracts/:contractId/payment/history', authenticate, requireRole(support), asyncRoute(async (req, res) => {
+  res.json(await schoolSafe.paymentCorrectionHistory(db, req.uid!, req.params.contractId, true));
 }));
 
 router.post('/bookings/hold', authenticate, asyncRoute(async (req, res) => {
@@ -906,6 +1010,9 @@ router.post('/admin/operators/:operatorId/review', authenticate, requireRole(rev
   res.json(operator);
 }));
 
+router.get('/admin/operators/:operatorId/documents/:kind/file', authenticate, requireRole(review), streamDocument(async (req, files) =>
+  files.readOperatorDocumentFile({ adminUid: req.uid!, operatorId: req.params.operatorId, kind: req.params.kind, operator: await db.get(taxi.COL.operators, req.params.operatorId), reason: reasonOf(req) })));
+
 router.post('/admin/inspections', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
   res.status(201).json(await taxi.recordInspection(db, req.uid!, req.body || {}));
 }));
@@ -922,7 +1029,28 @@ router.post('/admin/subscriptions/:subscriptionId/record-payment', authenticate,
 router.get('/admin/operators', authenticate, requireRole(support), asyncRoute(async (_req, res) => {
   const rows = await taxi.listForAdmin(db, 'taxi_operators');
   res.json({
-    operators: rows.map((row) => taxi.publicOperator(row)),
+    operators: rows.map((row) => {
+      const { documentStoragePaths, documentMeta, ...safe } = taxi.publicOperator(row);
+      const kinds = ['identity', 'drivingLicence', 'prdp', 'operatingLicence', 'association', 'businessRegistration'];
+      return {
+        ...safe,
+        documentFiles: Object.fromEntries(kinds.map((k) => [k, Boolean(documentStoragePaths?.[k])])),
+        documentVersions: Object.fromEntries(kinds.filter((k) => documentMeta?.[k]).map((k) => [k, {
+          uploadedAt: documentMeta[k].uploadedAt ?? null,
+          replacementCount: Number(documentMeta[k].replacementCount || 0),
+          contentType: documentMeta[k].contentType ?? null,
+          sizeBytes: documentMeta[k].sizeBytes ?? null,
+        }])),
+        consentSummary: {
+          isTermsAccepted: row.isTermsAccepted === true,
+          isPrivacyAcknowledged: row.isPrivacyAcknowledged === true,
+          termsVersion: row.termsVersion || null,
+          privacyVersion: row.privacyVersion || null,
+          acceptedAt: row.acceptedAt || null,
+          consentRecordCount: Array.isArray(row.consentRecordIds) ? row.consentRecordIds.length : 0,
+        },
+      };
+    }),
   });
 }));
 
@@ -959,6 +1087,11 @@ router.get('/admin/vehicles', authenticate, requireRole(support), asyncRoute(asy
 router.get('/admin/vehicles/:vehicleId', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
   res.json(await fleetAdmin.adminGetVehicle(db, req.params.vehicleId));
 }));
+router.post('/admin/vehicles/:vehicleId/eligibility-review', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
+  res.json(await taxi.resolveVehicleEligibilityReview(db, req.uid!, req.params.vehicleId, req.body || {}));
+}));
+router.get('/admin/vehicles/:vehicleId/documents/:kind/file', authenticate, requireRole(safety), streamDocument(async (req, files) =>
+  files.readVehicleDocumentFile({ adminUid: req.uid!, vehicleId: req.params.vehicleId, kind: req.params.kind, vehicle: await db.get(taxi.COL.vehicles, req.params.vehicleId), reason: reasonOf(req) })));
 router.post('/admin/vehicles/:vehicleId/documents/review', authenticate, requireRole(safety), asyncRoute(async (req, res) => {
   const reviewed = await fleetAdmin.adminReviewVehicleDocuments(db, req.uid!, req.params.vehicleId, req.body || {});
   const { enqueueEmailEvent } = await import('../services/emailEventService');

@@ -12,6 +12,7 @@ export function liveSendAuthorized(purpose: 'OTP' | 'INVITE' | 'GENERAL' = 'GENE
   const eliteEnv = String(process.env.ELITE_ENV || '').toUpperCase();
   const live =
     process.env.LIVE_SEND === '1' ||
+    process.env.EMAIL_LIVE_SEND === '1' ||
     (purpose === 'OTP' && process.env.OTP_LIVE_SEND === '1');
   if (!live) return false;
   if (eliteEnv === 'EMULATOR_PILOT' && process.env.OTP_LIVE_SEND_FORCE !== '1') {
@@ -515,7 +516,7 @@ export function otpDeliveryReadiness() {
       !liveOtp ? 'OTP_LIVE_SEND or LIVE_SEND or EMAIL_LIVE_SEND (=1, owner-authorized)' : null,
     ].filter(Boolean),
     stagingTestDestinations: {
-      emails: ['theelitecrew911@gmail.com', 'sogoniinnocent2@gmail.com'],
+      emails: ['theelitecrew911@gmail.com', 'sogoniinnocent2@gmail.com', 'sogoniraphael@gmail.com', 'nkatso98@gmail.com'],
       smsE164: '+27663778578',
       note: 'Owner-authorized staging destinations only. Separate OTP challenges per destination. Live send remains off until owner enables OTP_LIVE_SEND.',
     },

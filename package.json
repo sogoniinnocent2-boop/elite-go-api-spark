@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "description": "Production-grade Node.js / TypeScript / Express backend API replacing Firebase Cloud Functions for Elite Go",
   "main": "dist/server.js",
+  "engines": {
+    "node": ">=24.7.0"
+  },
   "scripts": {
     "build": "tsc",
     "build:verify": "npm run build && node scripts/verifyOfferTtlConsistency.js",
@@ -10,6 +13,7 @@
     "start": "node dist/server.js",
     "dev": "ts-node-dev --respawn --transpile-only src/server.ts",
     "test": "jest --runInBand --forceExit",
+    "test:postgres": "jest -c jest.postgres.config.js --runInBand --forceExit",
     "test:ci": "jest --runInBand --forceExit --ci",
     "test:detect-open-handles": "jest --runInBand --detectOpenHandles",
     "test:offer-safety": "jest --runInBand --forceExit --testPathPattern=offerSafetyRegression && jest --runInBand --forceExit --testPathPattern=offerTtlLifecycle && jest --runInBand --forceExit --testPathPattern=buildOfferTtlConsistency"
@@ -22,16 +26,19 @@
     "firebase-admin": "^12.1.0",
     "helmet": "^7.1.0",
     "pdfkit": "^0.20.2",
+    "pg": "^8.23.1",
     "qrcode": "^1.5.4",
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4",
     "@firebase/rules-unit-testing": "^6.0.0",
     "@types/cors": "^2.8.17",
     "@types/express": "^4.17.21",
     "@types/jest": "^29.5.12",
     "@types/node": "^20.11.24",
     "@types/pdfkit": "^0.17.7",
+    "@types/pg": "^8.23.1",
     "@types/qrcode": "^1.5.6",
     "@types/supertest": "^6.0.2",
     "firebase": "^13.5.1",

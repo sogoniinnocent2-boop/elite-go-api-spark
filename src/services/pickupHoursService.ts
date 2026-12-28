@@ -7,7 +7,7 @@
  */
 
 import { db } from '../config/firebase';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { ACTIVE_DRIVER_STATUSES } from './tripLifecycle';
 import { evaluateEliteDriverEligibility, loadDriverDiscs } from './driverOnlineEligibility';
 import { getNotificationPreferences } from './notificationPreferences';

@@ -5,7 +5,7 @@
  */
 
 import crypto from 'crypto';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { db } from '../config/firebase';
 import { getDriverBalance, getDriverTransactions } from './ledgerService';
 import { isExcludedFromBusinessReporting } from './ledgerReporting';
@@ -500,7 +500,7 @@ export async function confirmVaultUpload(
     throw new Error('Unsupported mimeType.');
   }
   try {
-    const { getStorage } = await import('firebase-admin/storage');
+    const { getStorage } = await import('../db/storageCompat');
     const [exists] = await getStorage().bucket().file(path).exists();
     if (!exists) throw new Error('Storage object does not exist.');
   } catch (e: any) {
@@ -789,6 +789,42 @@ export async function listBenefits(activeOnly = true) {
     providers: rows,
     note: 'Only Admin-verified listings are shown. No fabricated partnerships.',
   };
+}
+
+const BENEFIT_PATCHABLE: Record<string, (v: unknown) => unknown> = {
+  name: (v) => String(v ?? '').trim().slice(0, 120),
+  category: (v) => String(v || 'OTHER').slice(0, 40),
+  description: (v) => String(v ?? '').slice(0, 2000),
+  contactPhone: (v) => String(v ?? '').slice(0, 30),
+  contactEmail: (v) => String(v ?? '').slice(0, 120),
+  terms: (v) => String(v ?? '').slice(0, 2000),
+  validityUntil: (v) => (typeof v === 'number' ? v : null),
+  discountSummary: (v) => String(v ?? '').slice(0, 300),
+  verified: (v) => v === true,
+  isActive: (v) => v !== false,
+};
+
+/** Partial update of one existing listing. Only the supplied fields change; nothing is defaulted or blanked. */
+export async function adminPatchBenefitProvider(adminUid: string, providerId: string, body: Record<string, unknown>) {
+  const ref = db.collection('driverBenefitsProviders').doc(String(providerId || '').trim() || '_missing_');
+  const snap = await ref.get();
+  if (!snap.exists) throw Object.assign(new Error('Benefit provider not found.'), { status: 404 });
+  const patch: Record<string, unknown> = {};
+  for (const [key, clean] of Object.entries(BENEFIT_PATCHABLE)) {
+    if (Object.prototype.hasOwnProperty.call(body ?? {}, key)) patch[key] = clean(body[key]);
+  }
+  if (Object.keys(patch).length === 0) throw Object.assign(new Error('Nothing to update.'), { status: 400 });
+  if ('name' in patch && !patch.name) throw Object.assign(new Error('name cannot be empty.'), { status: 400 });
+  patch.updatedAt = Date.now();
+  patch.updatedByUid = adminUid;
+  await ref.set(patch, { merge: true });
+  const auditDetails: Record<string, unknown> = {
+    providerId: ref.id,
+    fields: Object.keys(patch).filter((k) => k !== 'updatedAt' && k !== 'updatedByUid'),
+  };
+  if (typeof patch.verified === 'boolean') auditDetails.verified = patch.verified;
+  await audit('BENEFIT_PROVIDER_PATCH', adminUid, auditDetails);
+  return (await ref.get()).data();
 }
 
 export async function adminUpsertBenefitProvider(adminUid: string, body: any) {

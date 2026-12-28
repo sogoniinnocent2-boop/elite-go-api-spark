@@ -29,6 +29,7 @@ import {
   deleteFounderVaultHandler,
   listAdminNotificationLogs
 } from '../controllers/adminController';
+import { getAdminCommandCentre } from '../controllers/founderCommandCentreController';
 import {
   listPassengerSupportCases,
   listPassengerSosIncidents,
@@ -87,6 +88,8 @@ import {
   shieldFindingsHandler,
   shieldOverviewHandler,
   shieldRiskScanHandler,
+  fraudAlertsHandler,
+  fraudScanHandler,
   shieldTrustPassportHandler,
 } from '../controllers/eliteShieldController';
 import {
@@ -146,6 +149,12 @@ router.get(
   authenticate,
   requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'FOUNDER', 'SAFETY_OFFICER', 'SUPPORT_AGENT', 'FINANCE_ADMIN', 'MARKETING_ADMIN']),
   getAdminAnalytics
+);
+router.get(
+  '/command-centre',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'FOUNDER', 'SAFETY_OFFICER', 'SUPPORT_AGENT', 'FINANCE_ADMIN', 'MARKETING_ADMIN']),
+  getAdminCommandCentre
 );
 router.get(
   '/drivers',
@@ -418,6 +427,8 @@ router.get('/elite-shield/overview', ...shieldAuth, shieldOverviewHandler);
 router.get('/elite-shield/findings', ...shieldAuth, shieldFindingsHandler);
 router.post('/elite-shield/findings/:findingId/decide', ...shieldAuth, shieldDecideFindingHandler);
 router.post('/elite-shield/risk-scan', ...shieldFounderScan, shieldRiskScanHandler);
+router.get('/elite-shield/fraud-alerts', ...shieldAuth, fraudAlertsHandler);
+router.post('/elite-shield/fraud-scan', ...shieldFounderScan, fraudScanHandler);
 router.get('/elite-shield/documents', ...shieldAuth, shieldDocumentsHandler);
 router.get('/elite-shield/appeals', ...shieldAuth, shieldAppealsHandler);
 router.get('/elite-shield/trust/:uid', ...shieldAuth, shieldTrustPassportHandler);

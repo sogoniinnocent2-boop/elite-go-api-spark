@@ -9,7 +9,7 @@
  * Reservation, release and consumption are Firestore transactions over the promotion document,
  * so two simultaneous bookings can never both take the last redemption.
  */
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { db } from '../config/firebase';
 import {
   evaluatePromoCode,

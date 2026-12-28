@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'crypto';
 import { TaxiDb } from './db';
+import { isPostgresBackend } from '../db/backendMode';
 import {
   BookingStatus,
   CashStatus,
@@ -39,6 +40,7 @@ import {
 } from '../validation/identity';
 import { newPasswordProblem } from '../validation/password';
 import { IDENTITY_COLLECTION, IdentityStore, buildPrivateRecord } from '../services/identityService';
+import { isStagingTestFixture, stagingFixtureEligibilityNote } from '../services/stagingTestFixture';
 
 export const COL = {
   config: 'taxi_commercial_config',
@@ -88,6 +90,12 @@ export const COL = {
   complaints: 'taxi_complaints',
   passengerAdminState: 'taxi_passenger_admin_state',
   schoolCalendars: 'taxi_school_calendars',
+  consentRecords: 'taxi_consent_records',
+  schoolDailyPins: 'taxi_school_daily_pins',
+  schoolExceptions: 'taxi_school_exceptions',
+  learnerEmergencyContacts: 'taxi_learner_emergency_contacts',
+  schoolIncidents: 'taxi_school_incidents',
+  paymentCorrections: 'taxi_payment_corrections',
 } as const;
 
 export { APPROVED_INDEPENDENT_MONTHLY_CENTS, APPROVED_FLEET_VEHICLE_MONTHLY_CENTS };
@@ -407,6 +415,9 @@ export async function registerOperator(db: TaxiDb, uid: string, body: Record<str
     throw new TaxiError(400, 'ROLE_MIXED', 'A fleet owner is not registered as the driver. Add drivers after the business is verified.');
   }
   const experienceIn = body.experience && typeof body.experience === 'object' ? body.experience : {};
+  if (existing?.accountStatus === 'SUSPENDED') {
+    throw new TaxiError(403, 'OPERATOR_SUSPENDED', 'This operator account is suspended. Contact Elite Go support.');
+  }
   const keepActive = existing?.accountStatus === 'ACTIVE';
   let identityFields: Record<string, any>;
   if (hasIdentityNumber(body) || !existing?.identityRef) {
@@ -506,9 +517,23 @@ export async function registerOperator(db: TaxiDb, uid: string, body: Record<str
     activationBlockedReason: keepActive
       ? ''
       : 'Submitted for review. Selecting a service does not approve it. Documents, Fresh Taxi inspection and membership are still outstanding.',
+    isTermsAccepted: body.isTermsAccepted === true || existing?.isTermsAccepted === true,
+    isPrivacyAcknowledged: body.isPrivacyAcknowledged === true || existing?.isPrivacyAcknowledged === true,
+    termsVersion: clip(body.termsVersion, 40) || existing?.termsVersion || null,
+    privacyVersion: clip(body.privacyVersion, 40) || existing?.privacyVersion || null,
+    acceptedAt: body.isTermsAccepted === true ? now() : existing?.acceptedAt || null,
+    ...(existing?.documentStoragePaths ? {
+      documentStoragePaths: existing.documentStoragePaths,
+      documentMeta: existing.documentMeta || {},
+      documentHistory: existing.documentHistory || [],
+      documentRejectionReasons: existing.documentRejectionReasons || {},
+    } : {}),
     updatedAt: now(),
     createdAt: existing?.createdAt || now(),
   };
+  for (const kind of Object.keys(existing?.documentStoragePaths || {})) {
+    if (existing?.documents?.[kind]) (operator.documents as Record<string, string>)[kind] = existing.documents[kind];
+  }
   await db.set(COL.operators, uid, operator);
   if (accountKind === 'FLEET_OWNER') {
     await registerFleet(db, uid, {
@@ -534,6 +559,11 @@ export async function myOperator(db: TaxiDb, uid: string) {
 
 export function publicOperator(operator: Record<string, any>) {
   return maskTaxiIdentity(operator);
+}
+
+function fleetDriverView(operator: Record<string, any>) {
+  const { documentStoragePaths, documentMeta, documentHistory, residentialAddress, emergencyContact, dateOfBirth, licenceNumber, prdpNumber, ...view } = publicOperator(operator);
+  return view;
 }
 
 export async function registerFleet(db: TaxiDb, uid: string, body: Record<string, any>) {
@@ -593,17 +623,17 @@ export async function fleetDashboard(db: TaxiDb, uid: string) {
     fleet.updatedAt = now();
     await db.set(COL.fleets, fleet.fleetId || uid, fleet);
   }
-  const vehicles = (await db.list(COL.vehicles)).map((row) => row.data).filter((row) => row.ownerUid === uid && row.fleetId === fleet.fleetId && row.operatingStatus !== 'DUPLICATE_HELD' && row.operatingStatus !== 'REMOVED');
-  const assignments = (await db.list(COL.assignments)).map((row) => row.data).filter((row) => row.ownerUid === uid);
+  const vehicles = (await db.list(COL.vehicles, { field: 'ownerUid', value: uid })).map((row) => row.data).filter((row) => row.ownerUid === uid && row.fleetId === fleet.fleetId && row.operatingStatus !== 'DUPLICATE_HELD' && row.operatingStatus !== 'REMOVED');
+  const assignments = (await db.list(COL.assignments, { field: 'ownerUid', value: uid })).map((row) => row.data).filter((row) => row.ownerUid === uid);
   const drivers = [];
   for (const assignment of assignments) {
     const operator = await db.get(COL.operators, assignment.driverUid);
-    if (operator) drivers.push({ assignmentStatus: assignment.status, vehicleId: assignment.vehicleId, operator: publicOperator(operator) });
+    if (operator) drivers.push({ assignmentStatus: assignment.status, vehicleId: assignment.vehicleId, operator: fleetDriverView(operator) });
   }
-  const invitations = (await db.list(COL.invitations)).map((row) => row.data).filter((row) => row.fleetId === fleet.fleetId);
-  const sponsoredDrivers = (await db.list(COL.sponsoredDrivers)).map((row) => row.data).filter((row) => row.fleetId === fleet.fleetId).map(maskTaxiIdentity);
+  const invitations = (await db.list(COL.invitations, { field: 'fleetId', value: fleet.fleetId })).map((row) => row.data).filter((row) => row.fleetId === fleet.fleetId);
+  const sponsoredDrivers = (await db.list(COL.sponsoredDrivers, { field: 'fleetId', value: fleet.fleetId })).map((row) => row.data).filter((row) => row.fleetId === fleet.fleetId).map(maskTaxiIdentity);
   const assignedDriverUids = new Set(assignments.filter((row) => row.status === 'ACTIVE').map((row) => row.driverUid));
-  const linkedDrivers = (await db.list(COL.operators))
+  const linkedDrivers = (await db.list(COL.operators, { field: 'sponsoredByFleetId', value: uid }))
     .map((row) => row.data)
     .filter(
       (row) =>
@@ -618,7 +648,7 @@ export async function fleetDashboard(db: TaxiDb, uid: string) {
         sponsoredByFleetId: operator.sponsoredByFleetId,
         fleetId: operator.fleetId || fleet.fleetId,
         hasActiveAssignment: assignedDriverUids.has(driverUid),
-        operator: publicOperator(operator),
+        operator: fleetDriverView(operator),
         // Operational membership visibility only — never payment secrets or provider credentials.
         membershipSummaryPromiseUid: driverUid,
       };
@@ -653,13 +683,18 @@ export async function fleetDashboard(db: TaxiDb, uid: string) {
       driverApplications: sponsoredDrivers.length,
     },
     sponsoredDrivers,
-    invitations,
+    invitations: invitations.map(({ tokenHash, ...row }) => row),
     subscription: await billingFor(db, uid),
     note: 'This desk shows only the signed-in fleet. Another fleet cannot read it. Vehicle approval is separate from the fleet application. Pending invitations are not accepted drivers. Linked drivers are not vehicle assignments.',
   };
 }
 
-import { classifyVehicleClass } from '../services/vehiclePolicy';
+import { coerceMinTaxiVehicleYear, evaluateTaxiVehicle } from '../services/vehiclePolicy';
+
+async function taxiVehicleCheck(db: TaxiDb, vehicle: Record<string, any>) {
+  const policy = await db.get('config', 'vehiclePolicy');
+  return evaluateTaxiVehicle(vehicle, coerceMinTaxiVehicleYear(policy?.minTaxiVehicleYear));
+}
 
 function registrationKey(value: unknown): string {
   return String(value || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 20);
@@ -689,6 +724,11 @@ export async function addVehicle(db: TaxiDb, uid: string, body: Record<string, a
   if (existing) {
     return { ...existing, replayed: true };
   }
+  const eligibility = await taxiVehicleCheck(db, { year: body.year, capacity, makeModel: body.makeModel });
+  if (!eligibility.eligible && !eligibility.manualReview) {
+    await audit(db, uid, 'VEHICLE_REJECTED_ELIGIBILITY', { registration, code: eligibility.code });
+    throw new TaxiError(422, eligibility.code, eligibility.message);
+  }
   const vehicleId = id('veh');
   const vehicle = {
     vehicleId,
@@ -700,14 +740,24 @@ export async function addVehicle(db: TaxiDb, uid: string, body: Record<string, a
     year: String(body.year || ''),
     colour: String(body.colour || ''),
     capacity,
-    vehicleClass: classifyVehicleClass({ capacity, vehicleClass: body.vehicleClass }),
-    taxiCategoryApproved: capacity >= 7 || body.taxiCategoryApproved === true,
+    vehicleClass: eligibility.vehicleClass,
+    taxiCategoryApproved: eligibility.eligible,
+    eligibilityCode: eligibility.code,
+    manualReviewRequired: eligibility.manualReview,
+    eligibility: {
+      outcome: eligibility.eligible ? 'ELIGIBLE' : 'MANUAL_REVIEW',
+      code: eligibility.code,
+      message: eligibility.message,
+      vehicleClass: eligibility.vehicleClass,
+      reasons: eligibility.eligible ? [] : [{ code: eligibility.code, message: eligibility.message, outcome: 'MANUAL_REVIEW' }],
+      evaluatedAt: now(),
+    },
     serviceType: ['LOCAL', 'LONG_DISTANCE', 'BOTH'].includes(body.serviceType) ? body.serviceType : 'LOCAL',
     servicesEligible: Array.isArray(body.servicesEligible)
       ? body.servicesEligible.filter((item: string) => TAXI_SERVICES.includes(item))
       : [],
     operatingLicenceNumber: String(body.operatingLicenceNumber || ''),
-    operatingStatus: 'INSPECTION_REQUIRED',
+    operatingStatus: eligibility.manualReview ? 'MANUAL_REVIEW_REQUIRED' : 'INSPECTION_REQUIRED',
     freshCertified: false,
     criticalDefectOpen: false,
     photoCount: Number(body.photoCount || 0),
@@ -734,12 +784,63 @@ export async function removeVehicle(db: TaxiDb, uid: string, vehicleId: string) 
   return vehicle;
 }
 
+export async function resolveVehicleEligibilityReview(db: TaxiDb, adminUid: string, vehicleId: string, body: Record<string, any>) {
+  const vehicle = await db.get(COL.vehicles, vehicleId);
+  if (!vehicle) throw new TaxiError(404, 'VEHICLE_NOT_FOUND', 'Vehicle not found.');
+  if (vehicle.manualReviewRequired !== true) throw new TaxiError(409, 'NOT_AWAITING_REVIEW', 'This vehicle is not awaiting an eligibility review.');
+  if (vehicle.ownerUid === adminUid) throw new TaxiError(403, 'SELF_REVIEW_FORBIDDEN', 'You cannot review your own vehicle.');
+  const decision = String(body.decision || '').toUpperCase();
+  if (decision !== 'APPROVE' && decision !== 'REJECT') throw new TaxiError(400, 'BAD_DECISION', 'Decision must be APPROVE or REJECT.');
+  const reason = clip(body.reason, 400);
+  if (reason.length < 10) throw new TaxiError(400, 'REASON_REQUIRED', 'A decision reason of at least 10 characters is required.');
+  const c = body.corrections && typeof body.corrections === 'object' ? body.corrections : {};
+  const year = c.year !== undefined ? String(c.year).trim() : vehicle.year;
+  const capacity = c.capacity !== undefined ? Number(c.capacity) : Number(vehicle.capacity);
+  if (!Number.isInteger(capacity) || capacity < 1 || capacity > 22) throw new TaxiError(400, 'BAD_CAPACITY', 'Seating capacity must be between 1 and 22.');
+  const makeModel = c.make !== undefined || c.model !== undefined ? [clip(c.make, 60), clip(c.model, 80)].filter(Boolean).join(' ') : vehicle.makeModel;
+  const evaluation = await taxiVehicleCheck(db, { year, capacity, makeModel });
+  if (decision === 'APPROVE' && !evaluation.eligible) {
+    await audit(db, adminUid, 'VEHICLE_ELIGIBILITY_APPROVAL_BLOCKED', { vehicleId, code: evaluation.code, reason });
+    throw new TaxiError(422, evaluation.code, evaluation.message);
+  }
+  const at = now();
+  const approved = decision === 'APPROVE';
+  if (approved) Object.assign(vehicle, { year, capacity, makeModel, vehicleClass: evaluation.vehicleClass });
+  Object.assign(vehicle, {
+    manualReviewRequired: false,
+    manualReviewReason: reason,
+    manualReviewBy: adminUid,
+    manualReviewAt: at,
+    taxiCategoryApproved: approved,
+    eligibilityCode: approved ? 'ADMIN_APPROVED' : 'ADMIN_REJECTED',
+    operatingStatus: approved ? 'INSPECTION_REQUIRED' : 'REJECTED_ELIGIBILITY',
+    eligibility: {
+      outcome: approved ? 'ELIGIBLE' : 'REJECTED',
+      code: approved ? 'ADMIN_APPROVED' : 'ADMIN_REJECTED',
+      message: reason,
+      vehicleClass: evaluation.vehicleClass,
+      reasons: approved ? [] : [{ code: 'ADMIN_REJECTED', message: reason, outcome: 'REJECTED' }],
+      evaluatedAt: at,
+    },
+    updatedAt: at,
+  });
+  await db.set(COL.vehicles, vehicleId, vehicle);
+  await audit(db, adminUid, approved ? 'VEHICLE_ELIGIBILITY_APPROVED' : 'VEHICLE_ELIGIBILITY_REJECTED', { vehicleId, reason, corrections: c });
+  return vehicle;
+}
+
 export async function recordInspection(db: TaxiDb, inspectorUid: string, body: Record<string, any>) {
   const vehicle = await db.get(COL.vehicles, body.vehicleId);
   if (!vehicle) throw new TaxiError(404, 'VEHICLE_NOT_FOUND', 'Vehicle not found.');
+  if (vehicle.manualReviewRequired === true) throw new TaxiError(409, 'ELIGIBILITY_REVIEW_PENDING', 'Resolve the vehicle eligibility review before recording an inspection.');
+  if (vehicle.operatingStatus === 'REJECTED_ELIGIBILITY') throw new TaxiError(409, 'ELIGIBILITY_REJECTED', 'This vehicle was rejected in eligibility review.');
   const defects = Array.isArray(body.defects) ? body.defects : [];
   const critical = defects.some((d: any) => d.severity === 'CRITICAL' && d.resolved !== true);
   const passed = body.outcome === 'PASS' && !critical;
+  if (passed) {
+    const eligibility = await taxiVehicleCheck(db, vehicle);
+    if (!eligibility.eligible) throw new TaxiError(422, eligibility.code, eligibility.message);
+  }
   const inspectionId = id('ins');
   const inspection = {
     inspectionId,
@@ -1003,7 +1104,15 @@ export async function reviewOperator(
   const operator = await db.get(COL.operators, operatorId);
   if (!operator) throw new TaxiError(404, 'OPERATOR_NOT_FOUND', 'Operator application not found.');
   const decision = String(body.decision || '');
+  const reviewedDocs = body.documents && typeof body.documents === 'object' ? body.documents : {};
+  const rejectionReasons: Record<string, string> = { ...(operator.documentRejectionReasons || {}) };
+  for (const [key, state] of Object.entries(reviewedDocs)) {
+    if (state === 'REJECTED') rejectionReasons[key] = clip(body.reason, 400) || 'Rejected during review.';
+    else if (state === 'VERIFIED') delete rejectionReasons[key];
+  }
+  operator.documentRejectionReasons = rejectionReasons;
   if (['REJECTED', 'MORE_INFORMATION_REQUIRED', 'SUSPENDED'].includes(decision)) {
+    if (operator.operationalStatus === 'ONLINE') operator.operationalStatus = 'OFFLINE';
     operator.accountStatus = decision;
     operator.applicationStatus = decision;
     operator.reviewReason = clip(body.reason, 400);
@@ -1255,6 +1364,15 @@ async function activateSubscriptionFromVerifiedPayment(
     settlementClass,
     reason: meta.reason || null,
   });
+  void import('../services/emailDispatch').then(({ dispatchMembershipPayment }) => {
+    dispatchMembershipPayment({
+      uid: String(sub.uid || ''),
+      relatedId: paymentId || subscriptionId,
+      kind: 'RECEIPT',
+      sandbox: true,
+      amountCents: Number(sub.amountCents) || null,
+    });
+  }).catch(() => undefined);
   return {
     ...sub,
     status: derivedBillingStatus(sub),
@@ -1456,6 +1574,15 @@ export async function initiateMembershipSandboxCheckout(
     subscriptionId: sub.subscriptionId,
     amountCents,
   });
+  void import('../services/emailDispatch').then(({ dispatchMembershipPayment }) => {
+    dispatchMembershipPayment({
+      uid,
+      relatedId: paymentId,
+      kind: 'INITIATED',
+      sandbox: true,
+      amountCents,
+    });
+  }).catch(() => undefined);
   return {
     ...publicPaymentView(payment, true),
     replayed: false,
@@ -1530,6 +1657,15 @@ export async function confirmMembershipSandboxCheckout(
     payment.events.push({ type: payment.status, at: now(), actorUid: uid, reason: payment.failureReason });
     await db.set(COL.payments, paymentId, payment);
     await audit(db, uid, 'MEMBERSHIP_SANDBOX_CHECKOUT_' + payment.status, { paymentId });
+    void import('../services/emailDispatch').then(({ dispatchMembershipPayment }) => {
+      dispatchMembershipPayment({
+        uid,
+        relatedId: paymentId,
+        kind: 'FAILED',
+        sandbox: true,
+        amountCents: Number(payment.amountCents) || null,
+      });
+    }).catch(() => undefined);
     return {
       payment: publicPaymentView(payment),
       subscription: await db.get(COL.subscriptions, payment.subscriptionId),
@@ -1626,6 +1762,15 @@ export async function cancelMembershipSandboxCheckout(db: TaxiDb, uid: string, p
   payment.events.push({ type: 'CANCELLED', at: now(), actorUid: uid, reason: payment.failureReason });
   await db.set(COL.payments, paymentId, payment);
   await audit(db, uid, 'MEMBERSHIP_SANDBOX_CHECKOUT_CANCELLED', { paymentId });
+  void import('../services/emailDispatch').then(({ dispatchMembershipPayment }) => {
+    dispatchMembershipPayment({
+      uid,
+      relatedId: paymentId,
+      kind: 'FAILED',
+      sandbox: true,
+      amountCents: Number(payment.amountCents) || null,
+    });
+  }).catch(() => undefined);
   return {
     payment: publicPaymentView(payment),
     subscription: await db.get(COL.subscriptions, payment.subscriptionId),
@@ -1863,6 +2008,8 @@ async function assertCanPublish(db: TaxiDb, uid: string, serviceType: string, ve
     documentsVerified: operator?.accountStatus === 'ACTIVE' || operator?.accountStatus === 'APPROVED_PENDING_PAYMENT',
   });
   if (!gate.allowed) throw new TaxiError(403, 'NOT_ELIGIBLE', gate.reason);
+  const vehicleCheck = await taxiVehicleCheck(db, vehicle);
+  if (!vehicleCheck.eligible) throw new TaxiError(403, vehicleCheck.code, vehicleCheck.message);
   return { operator, vehicle };
 }
 
@@ -2702,6 +2849,18 @@ export async function explainOnlineEligibility(db: TaxiDb, uid: string) {
   if (operator.accountKind === 'FLEET_OWNER') {
     return { allowed: false, code: 'FLEET_NOT_A_DRIVER', reason: 'A fleet owner does not go online. Register and assign an approved driver to an inspected vehicle.', nextStep: 'DRIVERS' };
   }
+  const profile = await db.get('users', uid);
+  if (isStagingTestFixture(profile) && ['TAXI_DRIVER', 'FLEET_DRIVER', 'INDEPENDENT_DRIVER', 'TAXI'].includes(String(profile?.role || '').toUpperCase())) {
+    return {
+      allowed: false,
+      code: 'STAGING_TEST_ACCOUNT',
+      reason: stagingFixtureEligibilityNote(),
+      nextStep: 'NONE',
+      subscriptionStatus: 'NOT_CHARGED',
+      stagingTestFixture: true,
+      legalVerification: false,
+    };
+  }
   const billing = await billingFor(db, uid);
   const paidSelf = billing.find((row) => row.status === 'SANDBOX_RECORDED' || row.status === 'ACTIVE');
   const covered = billing.find((row) => row.status === 'COVERED_BY_FLEET');
@@ -2709,9 +2868,15 @@ export async function explainOnlineEligibility(db: TaxiDb, uid: string) {
   const fleetAwaiting = billing.find((row) => row.status === 'FLEET_AWAITING_PAYMENT');
   const subscriptionStatus =
     paidSelf?.status || covered?.status || payable?.status || fleetAwaiting?.status || 'AWAITING_PAYMENT';
-  const vehicles = (await db.list(COL.vehicles)).map((row) => row.data);
+  const vehicles = (await db.list(COL.vehicles, { field: 'ownerUid', value: uid })).map((row) => row.data);
   const ownCertified = vehicles.some((row) => row.ownerUid === uid && isFreshCertifiedVehicle(row));
-  const assignments = (await db.list(COL.assignments)).map((row) => row.data).filter((row) => row.driverUid === uid && row.status === 'ACTIVE');
+  const assignments = (await db.list(COL.assignments, { field: 'driverUid', value: uid })).map((row) => row.data).filter((row) => row.driverUid === uid && row.status === 'ACTIVE');
+  for (const a of assignments) {
+    if (a.vehicleId && !vehicles.some((v) => v.vehicleId === a.vehicleId)) {
+      const assigned = await db.get(COL.vehicles, a.vehicleId);
+      if (assigned) vehicles.push(assigned);
+    }
+  }
   const assignedCertified = assignments.some((row) => isFreshCertifiedVehicle(vehicles.find((vehicle) => vehicle.vehicleId === row.vehicleId)));
   const vehicleReady = ownCertified || assignedCertified;
   const approvedAccount = operator.accountStatus === 'ACTIVE' || operator.accountStatus === 'APPROVED_PENDING_PAYMENT' || operator.applicationStatus === 'APPROVED';
@@ -2755,6 +2920,15 @@ export async function explainOnlineEligibility(db: TaxiDb, uid: string) {
       nextStep: 'VEHICLE',
       subscriptionStatus,
     };
+  }
+  const certified = vehicles.filter(
+    (row) =>
+      isFreshCertifiedVehicle(row) &&
+      (row.ownerUid === uid || assignments.some((a) => a.vehicleId === row.vehicleId))
+  );
+  const checks = await Promise.all(certified.map((row) => taxiVehicleCheck(db, row)));
+  if (!checks.some((c) => c.eligible)) {
+    return { allowed: false, code: checks[0].code, reason: checks[0].message, nextStep: 'VEHICLE', subscriptionStatus };
   }
   if (operator.accountStatus !== 'ACTIVE' && subscriptionStatus !== 'COVERED_BY_FLEET' && subscriptionStatus !== 'SANDBOX_RECORDED') {
     return { allowed: false, code: 'NOT_ACTIVE', reason: operator.activationBlockedReason || 'This taxi profile is not activated.', nextStep: 'VERIFICATION', subscriptionStatus };
@@ -2891,7 +3065,7 @@ export async function saveFavourite(db: TaxiDb, uid: string, routeId: string) {
 }
 
 export async function myNotifications(db: TaxiDb, uid: string) {
-  return (await db.list(COL.notifications))
+  return (await db.list(COL.notifications, { field: 'uid', value: uid }))
     .map((n) => n.data)
     .filter((n) => n.uid === uid)
     .sort((a, b) => b.createdAt - a.createdAt);
@@ -3183,7 +3357,7 @@ export async function activateFleetDriver(db: TaxiDb, body: Record<string, any>)
   if (!application || application.email !== email) {
     throw new TaxiError(403, 'EMAIL_MISMATCH', 'Use the email address on the fleet driver application.');
   }
-  const admin = await import('firebase-admin');
+  const { admin } = await import('../config/firebase');
   let user;
   try {
     user = await admin.auth().createUser({ email, password, displayName: application.fullName, emailVerified: true });
@@ -3519,6 +3693,9 @@ export async function claimFleetInvitationByToken(db: TaxiDb, driverUid: string,
 
 /** EMULATOR_PILOT / Jest only — advances the caller's own application after document submit. */
 export function isEmulatorPilotRuntime() {
+  const env = String(process.env.ELITE_ENV || process.env.EG_ENV || '').toUpperCase();
+  if (env === 'PRODUCTION' || process.env.NODE_ENV === 'production') return false;
+  if (process.env.ELITE_DATA_BACKEND === 'postgres' && process.env.NODE_ENV !== 'test') return false;
   return (
     process.env.USE_EMULATOR === 'true' ||
     !!process.env.FIRESTORE_EMULATOR_HOST ||
@@ -3562,7 +3739,7 @@ export async function pilotEnsureOpsAdmin() {
   if (!isEmulatorPilotRuntime()) {
     throw new TaxiError(403, 'PILOT_ONLY', 'ensure-ops-admin is available only in EMULATOR_PILOT / sandbox tests.');
   }
-  const admin = await import('firebase-admin');
+  const { admin } = await import('../config/firebase');
   const firestore = admin.firestore();
 
   async function ensureAdminUser(
@@ -3912,19 +4089,25 @@ export async function submitVehicleDocuments(db: TaxiDb, uid: string, vehicleId:
     if (!p.startsWith(expectedPrefix)) {
       throw new TaxiError(400, 'BAD_STORAGE_PATH', `Document path for ${kind} must be under ${expectedPrefix}`);
     }
+    if (isPostgresBackend()) {
+      const { privateFileMeta } = await import('../db/privateFiles');
+      if (!(await privateFileMeta(p))) throw new TaxiError(400, 'DOCUMENT_OBJECT_MISSING', `The ${kind} document did not reach Elite Go. Upload it again.`);
+    }
     nextPaths[kind] = p.slice(0, 240);
   }
+  const submitted = (kind: (typeof allowedKinds)[number]) =>
+    (nextPaths[kind] || (!isPostgresBackend() && body[kind]) ? 'SUBMITTED' : vehicle.documents?.[kind] || 'NOT_STARTED');
   vehicle.documents = {
-    licenceDisc: body.licenceDisc || nextPaths.licenceDisc ? 'SUBMITTED' : vehicle.documents?.licenceDisc || 'NOT_STARTED',
-    roadworthy: body.roadworthy || nextPaths.roadworthy ? 'SUBMITTED' : vehicle.documents?.roadworthy || 'NOT_STARTED',
-    ownership: body.ownership || nextPaths.ownership ? 'SUBMITTED' : vehicle.documents?.ownership || 'NOT_STARTED',
-    operatingAuthority: body.operatingAuthority || nextPaths.operatingAuthority ? 'SUBMITTED' : vehicle.documents?.operatingAuthority || 'NOT_STARTED',
+    licenceDisc: submitted('licenceDisc'),
+    roadworthy: submitted('roadworthy'),
+    ownership: submitted('ownership'),
+    operatingAuthority: submitted('operatingAuthority'),
   };
   vehicle.documentStoragePaths = nextPaths;
   vehicle.documentRequestId = key;
   // Uploading documents never grants Fresh Certification.
   vehicle.freshCertified = vehicle.operatingStatus === 'FRESH_CERTIFIED' ? vehicle.freshCertified === true : false;
-  if (vehicle.operatingStatus !== 'FRESH_CERTIFIED') vehicle.operatingStatus = 'INSPECTION_REQUIRED';
+  if (!['FRESH_CERTIFIED', 'MANUAL_REVIEW_REQUIRED', 'REJECTED_ELIGIBILITY'].includes(vehicle.operatingStatus)) vehicle.operatingStatus = 'INSPECTION_REQUIRED';
   vehicle.updatedAt = now();
   await db.set(COL.vehicles, vehicleId, vehicle);
   await audit(db, uid, 'VEHICLE_DOCUMENTS_SUBMITTED', { vehicleId, uploadedKinds: Object.keys(nextPaths) });
@@ -3932,6 +4115,145 @@ export async function submitVehicleDocuments(db: TaxiDb, uid: string, vehicleId:
     ...vehicle,
     replayed: false,
     note: 'Documents submitted. This is not a Fresh Taxi certificate.',
+  };
+}
+
+const SAFE_STORAGE_FILE = /^[A-Za-z0-9][A-Za-z0-9._\- ]{0,119}$/;
+const ALLOWED_OPERATOR_DOC_EXT = /\.(jpe?g|png|webp|pdf)$/i;
+
+export async function submitOperatorDocuments(
+  db: TaxiDb,
+  uid: string,
+  body: Record<string, any>,
+  opts?: { verifyUploadedObject?: (storagePath: string) => Promise<{ contentType: string; sizeBytes: number }> }
+) {
+  const operator = await db.get(COL.operators, uid);
+  if (!operator) throw new TaxiError(404, 'OPERATOR_NOT_FOUND', 'Operator application not found.');
+  if (operator.accountStatus === 'SUSPENDED') throw new TaxiError(403, 'OPERATOR_SUSPENDED', 'This operator account is suspended. Contact Elite Go support.');
+  const explicitKey = typeof body.clientRequestId === 'string' && body.clientRequestId.trim() ? body.clientRequestId.trim().slice(0, 80) : null;
+  if (explicitKey && operator.documentRequestId === explicitKey) {
+    return { ...publicOperator(operator), replayed: true };
+  }
+  const allowedKinds = ['identity', 'drivingLicence', 'prdp', 'operatingLicence', 'association', 'businessRegistration'] as const;
+  const mandatoryKinds = new Set(['identity', 'drivingLicence', 'prdp', 'operatingLicence']);
+  const pathsIn = body.documentStoragePaths && typeof body.documentStoragePaths === 'object' ? (body.documentStoragePaths as Record<string, unknown>) : {};
+  const priorPaths: Record<string, string> = operator.documentStoragePaths && typeof operator.documentStoragePaths === 'object' ? { ...operator.documentStoragePaths } : {};
+  const nextPaths: Record<string, string> = { ...priorPaths };
+  const priorMeta: Record<string, any> = operator.documentMeta && typeof operator.documentMeta === 'object' ? { ...operator.documentMeta } : {};
+  const nextMeta: Record<string, any> = { ...priorMeta };
+  const history: Array<Record<string, any>> = Array.isArray(operator.documentHistory) ? [...operator.documentHistory] : [];
+  const uploadedNow: string[] = [];
+  const submittedAt = now();
+
+  for (const key of Object.keys(pathsIn)) {
+    if (!(allowedKinds as readonly string[]).includes(key)) {
+      throw new TaxiError(400, 'UNKNOWN_DOCUMENT', `Unknown operator document category "${String(key).slice(0, 40)}".`);
+    }
+  }
+
+  for (const kind of allowedKinds) {
+    if (kind === 'businessRegistration' && operator.accountKind !== 'FLEET_OWNER') continue;
+    const raw = pathsIn[kind];
+    if (raw === undefined || raw === null || String(raw).trim() === '') continue;
+    const p = String(raw).trim();
+    if (p.includes('\\') || p.includes('%') || p.includes('..') || /^[a-z]+:\/\//i.test(p)) {
+      throw new TaxiError(400, 'BAD_STORAGE_PATH', `Document path for ${kind} contains invalid characters.`);
+    }
+    const parts = p.split('/');
+    const validFolder = parts[0] === 'taxi_documents' || parts[0] === 'driver_documents';
+    if (parts.length !== 3 || !validFolder || parts[1] !== uid || !SAFE_STORAGE_FILE.test(parts[2]) || !ALLOWED_OPERATOR_DOC_EXT.test(parts[2])) {
+      throw new TaxiError(
+        400,
+        'BAD_STORAGE_PATH',
+        `Document path for ${kind} must be an image or PDF under taxi_documents/${uid}/ or driver_documents/${uid}/.`
+      );
+    }
+    const cleanPath = p.slice(0, 240);
+    let verifiedMeta: { contentType: string; sizeBytes: number } | null = null;
+    if (opts?.verifyUploadedObject) {
+      try {
+        verifiedMeta = await opts.verifyUploadedObject(cleanPath);
+      } catch (err: any) {
+        const status = typeof err?.status === 'number' ? err.status : 400;
+        const code = typeof err?.code === 'string' ? err.code : 'DOCUMENT_VERIFICATION_FAILED';
+        throw new TaxiError(status, code, err?.message || `Uploaded file for ${kind} could not be verified in private storage.`);
+      }
+    }
+    const hadPrior = Boolean(priorPaths[kind]);
+    nextPaths[kind] = cleanPath;
+    nextMeta[kind] = {
+      storagePath: nextPaths[kind],
+      uploadedAt: submittedAt,
+      replacementCount: Number(priorMeta[kind]?.replacementCount || 0) + (hadPrior ? 1 : 0),
+      ...(verifiedMeta ? { contentType: verifiedMeta.contentType, sizeBytes: verifiedMeta.sizeBytes, storageVerified: true } : {}),
+    };
+    history.push({
+      action: hadPrior ? 'REPLACED' : 'UPLOADED',
+      kind,
+      at: submittedAt,
+      actorUid: uid,
+      ...(verifiedMeta ? { contentType: verifiedMeta.contentType, sizeBytes: verifiedMeta.sizeBytes } : {}),
+    });
+    uploadedNow.push(kind);
+  }
+
+  if (uploadedNow.length === 0) {
+    throw new TaxiError(400, 'NO_DOCUMENTS_SUPPLIED', 'Upload at least one valid operator document file.');
+  }
+
+  // Optional expiry updates supplied during renewal/resubmission (validated ISO YYYY-MM-DD).
+  const expiryUpdates: Array<['licenceExpiry' | 'prdpExpiry' | 'passportExpiry', string]> = [
+    ['licenceExpiry', 'driving licence expiry'],
+    ['prdpExpiry', 'PrDP expiry'],
+    ['passportExpiry', 'passport expiry'],
+  ];
+  for (const [field, label] of expiryUpdates) {
+    if (body[field] !== undefined && String(body[field]).trim() !== '') {
+      const val = String(body[field]).trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(val)) {
+        throw new TaxiError(400, 'BAD_EXPIRY_DATE', `Provide ${label} in YYYY-MM-DD format.`);
+      }
+      operator[field] = val;
+    }
+  }
+
+  // Only transition newly uploaded/replaced document categories to SUBMITTED; preserve unaffected VERIFIED documents.
+  const currentDocs: Record<string, string> = { ...(operator.documents || {}) };
+  const rejectionReasons: Record<string, string> = { ...(operator.documentRejectionReasons || {}) };
+  let replacedMandatory = false;
+  for (const kind of uploadedNow) {
+    currentDocs[kind] = 'SUBMITTED';
+    delete rejectionReasons[kind];
+    if (mandatoryKinds.has(kind)) replacedMandatory = true;
+  }
+
+  operator.documents = currentDocs;
+  operator.documentRejectionReasons = rejectionReasons;
+  operator.documentStoragePaths = nextPaths;
+  operator.documentMeta = nextMeta;
+  operator.documentHistory = history.slice(-60);
+  if (explicitKey) operator.documentRequestId = explicitKey;
+  operator.documentNote = 'Document files uploaded and recorded in private storage vault. Uploading does not equal approval; admin review is required.';
+  operator.accountStatus = 'UNDER_REVIEW';
+  operator.applicationStatus = 'SUBMITTED';
+  operator.activationBlockedReason = 'Submitted for review. Uploading or replacing documents does not approve your application.';
+
+  // Replacement in progress on a mandatory document must immediately suspend online operation.
+  if (replacedMandatory && operator.operationalStatus === 'ONLINE') {
+    operator.operationalStatus = 'OFFLINE';
+    operator.availabilityNote = 'Taken offline automatically while replacement compliance documents await review.';
+    await audit(db, 'system', 'AUTO_OFFLINE_DOCUMENT_REPLACEMENT', { operatorUid: uid, uploadedKinds: uploadedNow });
+  }
+
+  operator.updatedAt = submittedAt;
+  await db.set(COL.operators, uid, operator);
+  await syncFleetReview(db, operator);
+  await audit(db, uid, 'OPERATOR_DOCUMENTS_SUBMITTED', { uploadedKinds: uploadedNow });
+  return {
+    ...publicOperator(operator),
+    replayed: false,
+    uploadedKinds: uploadedNow,
+    note: 'Documents uploaded to secure vault and queued for review. Uploading is not approval.',
   };
 }
 

@@ -1,7 +1,7 @@
 import { Request, Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/auth';
 import { db } from '../config/firebase';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import crypto from 'crypto';
 import {
   acceptTripRequest,
@@ -630,6 +630,10 @@ export async function setBackup(req: AuthenticatedRequest, res: Response): Promi
   try {
     const tripId = String(req.params.tripId || '').trim();
     const backupDriverUid = String(req.body?.backupDriverUid || req.uid || '').trim();
+    if (backupDriverUid !== req.uid) {
+      res.status(403).json({ error: 'Drivers can only offer themselves as backup.', code: 'FORBIDDEN' });
+      return;
+    }
     const result = await setBackupDriverEligible(tripId, backupDriverUid);
     res.status(200).json(result);
   } catch (error: any) {
@@ -640,7 +644,7 @@ export async function setBackup(req: AuthenticatedRequest, res: Response): Promi
 export async function promoteBackup(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const tripId = String(req.params.tripId || '').trim();
-    const result = await promoteBackupDriver(tripId);
+    const result = await promoteBackupDriver(tripId, req.uid!);
     res.status(200).json(result);
   } catch (error: any) {
     mapApiError(error, res);

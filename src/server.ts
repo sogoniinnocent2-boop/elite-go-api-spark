@@ -19,8 +19,9 @@ const PORT = process.env.PORT || 3001;
 const HOST = '0.0.0.0';
 
 // Explicit USE_EMULATOR=false wins so LAN/cloud founder runs are not forced onto the pilot emulator suite.
+const postgresMode = String(process.env.ELITE_DATA_BACKEND || '').trim().toLowerCase() === 'postgres';
 const usingEmulator =
-  process.env.USE_EMULATOR === 'false'
+  postgresMode || process.env.USE_EMULATOR === 'false'
     ? false
     : process.env.USE_EMULATOR === 'true' || process.env.NODE_ENV === 'development';
 
@@ -55,8 +56,13 @@ if (usingEmulator) {
 
 // Fail closed on environment mismatches before Firebase Admin initialises or traffic is accepted.
 import('./platform/eliteEnvironment')
-  .then(({ assertEliteEnvironmentOrThrow }) => {
+  .then(async ({ assertEliteEnvironmentOrThrow }) => {
     assertEliteEnvironmentOrThrow();
+    if (postgresMode) {
+      const { runMigrations } = await import('./db/migrate');
+      const applied = await runMigrations();
+      console.log(`[postgres] schema ready${applied.length ? ` (applied ${applied.join(', ')})` : ''}`);
+    }
     return import('./config/firebase');
   })
   .then(() => import('./app'))
@@ -68,8 +74,9 @@ import('./platform/eliteEnvironment')
       // Staging defaults OFF: lease polls alone can exhaust Spark free-tier daily reads/writes and
       // take down Identity/registration. Opt in with STAGING_SCHEDULERS_ENABLED=true.
       const eliteEnv = String(process.env.ELITE_ENV || process.env.EG_ENV || '').trim().toUpperCase();
+      const schedulerFlag = String(process.env.STAGING_SCHEDULERS_ENABLED || '').toLowerCase();
       const stagingSchedulersEnabled =
-        eliteEnv !== 'STAGING' || String(process.env.STAGING_SCHEDULERS_ENABLED || '').toLowerCase() === 'true';
+        eliteEnv !== 'STAGING' || schedulerFlag === 'true' || (postgresMode && schedulerFlag !== 'false');
       if (eliteEnv === 'STAGING' && !stagingSchedulersEnabled) {
         console.warn(
           '[schedulers] Disabled on STAGING (set STAGING_SCHEDULERS_ENABLED=true to opt in). Protects Spark Firestore quota for Identity.'
@@ -81,10 +88,11 @@ import('./platform/eliteEnvironment')
         intervalMs: number,
         extractCount: (result: any) => number,
         run: () => Promise<any>,
-        runAtBootCatchup = false
+        runAtBootCatchup = false,
+        allowOnStaging = false
       ) => {
         if (!(intervalMs > 0)) return;
-        if (!stagingSchedulersEnabled) {
+        if (!stagingSchedulersEnabled && !allowOnStaging) {
           console.log(`[${jobName}] skipped (staging schedulers disabled)`);
           return;
         }
@@ -241,6 +249,31 @@ import('./platform/eliteEnvironment')
           const { runAutomatedStatementsTick } = await import('./services/statementService');
           return runAutomatedStatementsTick();
         }
+      );
+
+      if (postgresMode) {
+        scheduleTick(
+          'postgres-retention',
+          envMs('POSTGRES_RETENTION_TICK_MS', 6 * 3_600_000),
+          (n) => Number(n ?? 0),
+          async () => (await import('./db/retention')).runRetentionCleanup(),
+          true,
+          true
+        );
+      }
+
+      // Privacy recovery stays on even when other staging schedulers are off.
+      // It is hourly and only resumes already-requested account deletions.
+      scheduleTick(
+        'account-deletion-recovery',
+        envMs('ACCOUNT_DELETION_RECOVERY_MS', 3_600_000),
+        (s) => Number(s?.recoveredCount ?? 0),
+        async () => {
+          const { runOrphanedAccountDeletionsRecovery } = await import('./services/accountDeletionRecovery');
+          return runOrphanedAccountDeletionsRecovery();
+        },
+        true,
+        true
       );
     });
   })

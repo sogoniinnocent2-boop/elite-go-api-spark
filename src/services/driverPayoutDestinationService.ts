@@ -4,7 +4,7 @@
  * Does NOT initiate transfers — LIVE_CHARGING_ENABLED and Transfers eligibility still gate payouts.
  */
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'crypto';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { db } from '../config/firebase';
 import { payoutProviderReadiness } from './cashOutService';
 

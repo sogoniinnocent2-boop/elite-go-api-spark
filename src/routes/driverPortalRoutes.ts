@@ -34,6 +34,7 @@ import {
   adminListCampaigns,
   adminListAnnouncements,
   adminListDocumentReviews,
+  adminGetDocumentFile,
   adminPostDocumentReview,
   adminPatchDriverDispatchEligibility,
   adminMarkReferralRewarded,
@@ -196,6 +197,12 @@ router.get('/admin/announcements', authenticate, portalAdmin, adminListAnnouncem
 router.post('/admin/announcements', authenticate, portalAdmin, adminCreateAnnouncement);
 router.post('/admin/referral-rules', authenticate, portalAdmin, adminUpsertReferralRule);
 router.get('/admin/document-reviews', authenticate, portalAdmin, adminListDocumentReviews);
+router.get(
+  '/admin/document-reviews/:driverUid/file',
+  authenticate,
+  requireRole(['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER']),
+  adminGetDocumentFile
+);
 router.post(
   '/admin/document-reviews/:driverUid',
   authenticate,

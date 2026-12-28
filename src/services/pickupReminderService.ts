@@ -7,7 +7,7 @@
  * Uses sendNotificationToUser (SCHEDULED_RIDE_REMINDER) for inbox + FCM + idempotency.
  */
 
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { db } from '../config/firebase';
 import { sendNotificationToUser } from './notificationService';
 

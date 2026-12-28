@@ -1,10 +1,16 @@
-import * as admin from 'firebase-admin';
+import type * as FirebaseAdmin from 'firebase-admin';
+import { isPostgresBackend } from '../db/backendMode';
+import { platformAdmin } from '../db/platformAdmin';
 import {
   EXPECTED_LOCAL_EMULATOR_PROJECT_ID,
   PRODUCTION_FIREBASE_PROJECT_ID
 } from './projectIds';
 
 export { EXPECTED_LOCAL_EMULATOR_PROJECT_ID, PRODUCTION_FIREBASE_PROJECT_ID };
+
+const postgresMode = isPostgresBackend();
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const admin: typeof FirebaseAdmin = postgresMode ? (platformAdmin as any) : require('firebase-admin');
 
 function resolveProjectId(): string {
   const projectId = process.env.FIREBASE_PROJECT_ID || EXPECTED_LOCAL_EMULATOR_PROJECT_ID;
@@ -55,7 +61,7 @@ function resolveProjectId(): string {
  * Accept a service-account JSON via env — never log the value.
  * Prefer GOOGLE_APPLICATION_CREDENTIALS file path when already mounted as a secret file.
  */
-function resolveCredential(): admin.credential.Credential | undefined {
+function resolveCredential(): FirebaseAdmin.credential.Credential | undefined {
   const jsonRaw =
     process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
     process.env.GOOGLE_APPLICATION_CREDENTIALS_JSON ||
@@ -79,7 +85,7 @@ function resolveCredential(): admin.credential.Credential | undefined {
       throw new Error('service account JSON missing client_email/private_key');
     }
     // Normalise snake_case keys from downloaded Google JSON.
-    const cert: admin.ServiceAccount = {
+    const cert: FirebaseAdmin.ServiceAccount = {
       projectId: parsed.projectId || parsed.project_id,
       clientEmail,
       privateKey,
@@ -93,7 +99,7 @@ function resolveCredential(): admin.credential.Credential | undefined {
   }
 }
 
-if (!admin.apps.length) {
+if (!postgresMode && !admin.apps.length) {
   const projectId = resolveProjectId();
   // Explicit bucket so Storage emulator / Admin downloads work without ADC defaults.
   // Match Android google-services.json (`*.firebasestorage.app`). Legacy `*.appspot.com`
@@ -114,5 +120,5 @@ if (!admin.apps.length) {
   }
 }
 
-export const db = admin.firestore();
+export const db: FirebaseFirestore.Firestore = admin.firestore();
 export { admin };

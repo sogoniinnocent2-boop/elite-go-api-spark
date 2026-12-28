@@ -6,7 +6,7 @@
  * Never promises guaranteed trips, higher earnings, or regulatory privileges.
  */
 
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { db } from '../config/firebase';
 
 export type DriverClubLevel = 'NONE' | 'BRONZE' | 'SILVER' | 'GOLD' | 'PLATINUM';

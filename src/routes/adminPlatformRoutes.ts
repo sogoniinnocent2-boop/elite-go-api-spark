@@ -15,7 +15,9 @@ import {
   listEmailDeliveryLogs,
   recordEmailProviderEvent,
   retryEmailDelivery,
+  sendEmailWithRetry,
 } from '../services/emailService';
+import { renderEliteEmail } from '../services/eliteEmailTemplate';
 import { mailboxPassword, mailboxUser, SMTP_MAILBOXES, type SmtpMailboxId } from '../services/smtpMailboxes';
 import { probeSmtpMailbox } from '../services/smtpClient';
 import { listRecentSchedulerRuns } from '../services/schedulerLeaseService';
@@ -96,6 +98,9 @@ router.put('/vehicle-policy', authenticate, contentAdmin, async (req: Authentica
     if (minVehicleYear !== undefined && typeof minVehicleYear !== 'number') {
       return void res.status(400).json({ error: 'minVehicleYear must be a number.' });
     }
+    if (body.minTaxiVehicleYear !== undefined && typeof body.minTaxiVehicleYear !== 'number') {
+      return void res.status(400).json({ error: 'minTaxiVehicleYear must be a number.' });
+    }
     if (body.insuranceRequiredDefault !== undefined && typeof body.insuranceRequiredDefault !== 'boolean') {
       return void res.status(400).json({ error: 'insuranceRequiredDefault must be a boolean.' });
     }
@@ -103,6 +108,7 @@ router.put('/vehicle-policy', authenticate, contentAdmin, async (req: Authentica
       await setVehiclePolicyConfig(
         {
           minVehicleYear: minVehicleYear as number | undefined,
+          minTaxiVehicleYear: body.minTaxiVehicleYear as number | undefined,
           insuranceRequiredDefault:
             typeof body.insuranceRequiredDefault === 'boolean' ? body.insuranceRequiredDefault : undefined,
           reason: typeof body.reason === 'string' ? body.reason : undefined,
@@ -284,7 +290,59 @@ router.post('/email/smtp-probe', authenticate, founderAdmin, async (req: Authent
       accepted: result.accepted,
       evidence: result.evidence,
       errorMessage: result.errorMessage,
-      note: 'A probe authenticates to SMTP. It is not proof that a later message reached an inbox.',
+      note: 'A probe authenticates to SMTP and does not send mail. Authentication is not proof that a later message reached an inbox.',
+    });
+  } catch (err) {
+    handle(res, err);
+  }
+});
+
+router.post('/email/self-test', authenticate, founderAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const testRunId = String(req.body?.testRunId || `staging-${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
+    if (testRunId.length < 8) {
+      return void res.status(400).json({ error: 'testRunId must be at least 8 characters.' });
+    }
+    const results: Array<Record<string, string | null>> = [];
+    for (const mailbox of Object.keys(SMTP_MAILBOXES) as SmtpMailboxId[]) {
+      const box = SMTP_MAILBOXES[mailbox];
+      const rendered = renderEliteEmail({
+        heading: 'Elite Go mailbox self-test',
+        intro: `This staging self-test was sent from ${box.address} to the same departmental mailbox.`,
+        bodyText:
+          'HTML and plain-text parts are both included. SMTP acceptance is not inbox delivery. This message is not an OTP, password reset, or payment confirmation.',
+        footnote: 'Authorised staging mailbox self-test. Do not treat this as a customer transaction.',
+      });
+      const log = await sendEmailWithRetry({
+        to: box.address,
+        subject: `Elite Go staging self-test · ${mailbox}`,
+        textBody: rendered.textBody,
+        htmlBody: rendered.htmlBody,
+        idempotencyKey: `mailbox-self-test:${testRunId}:${mailbox}`,
+        mailbox,
+        metadata: {
+          eventType: 'MAILBOX_SELF_TEST',
+          audience: 'ADMIN',
+          mailbox,
+          from: box.address,
+          relatedId: testRunId,
+          sensitive: '0',
+        },
+      });
+      results.push({
+        mailbox,
+        from: box.address,
+        to: box.address,
+        status: log.status,
+        evidence: log.evidence,
+        providerMessageId: log.providerMessageId,
+        errorMessage: log.errorMessage,
+      });
+    }
+    res.json({
+      testRunId,
+      results,
+      note: 'SMTP_ACCEPTED means the departmental mail server accepted the message. Inbox delivery requires a later IMAP or provider receipt. Passwords are never returned.',
     });
   } catch (err) {
     handle(res, err);

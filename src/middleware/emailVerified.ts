@@ -1,6 +1,9 @@
 import { Response, NextFunction } from 'express';
 import { AuthenticatedRequest } from './auth';
-import { pendingVerificationMessage } from '../services/emailVerificationPolicy';
+import {
+  emailVerificationSatisfied,
+  pendingVerificationMessage,
+} from '../services/emailVerificationPolicy';
 import { loadTrustedEmailState } from '../services/emailVerificationService';
 
 /**
@@ -26,7 +29,7 @@ export async function requireEmailVerified(
       });
       return;
     }
-    if (!state.emailVerified) {
+    if (!emailVerificationSatisfied(state)) {
       const emailAvailable = state.emailDeliveryAvailable;
       res.status(403).json({
         error: pendingVerificationMessage(emailAvailable),

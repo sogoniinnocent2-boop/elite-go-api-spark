@@ -130,7 +130,7 @@ export async function listInbox(req: AuthenticatedRequest, res: Response): Promi
     res.status(200).json({
       items,
       unreadCount: items.filter((i: any) => i.read !== true).length,
-      note: 'Inbox sync is not proof of FCM delivery or that an alert was seen.',
+      note: 'Your Elite Go notifications appear here.',
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message ?? 'Failed to list notifications.' });

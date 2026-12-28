@@ -2,10 +2,13 @@ import { admin } from '../config/firebase';
 import { AuthenticatedRequest } from '../middleware/auth';
 import { describeEmailProviderStatus } from './emailService';
 import {
+  emailVerificationRequired,
   pendingVerificationMessage,
+  stagingVerificationBypassMessage,
   TrustedEmailState,
 } from './emailVerificationPolicy';
 import { db } from '../config/firebase';
+import { smtpTransportKnownUnreachable } from './smtpReachability';
 
 export type TrustedEmailLookup = TrustedEmailState & {
   emailDeliveryAvailable: boolean;
@@ -29,7 +32,8 @@ function mockTestState(uid: string, req?: AuthenticatedRequest): TrustedEmailLoo
 
 export function emailDeliveryAvailableNow(): boolean {
   const status = describeEmailProviderStatus();
-  return status.liveConfigured === true;
+  if (status.liveConfigured !== true) return false;
+  return !smtpTransportKnownUnreachable();
 }
 
 export async function loadTrustedEmailState(
@@ -41,6 +45,8 @@ export async function loadTrustedEmailState(
 
   const user = await admin.auth().getUser(uid);
   const verified = user.emailVerified === true && user.disabled !== true;
+  const { refreshSmtpReachability } = await import('./smtpReachability');
+  await refreshSmtpReachability().catch(() => null);
   return {
     email: user.email || null,
     emailVerified: verified,
@@ -52,16 +58,20 @@ export async function loadTrustedEmailState(
 
 export async function verificationStatusPayload(uid: string, req?: AuthenticatedRequest) {
   const state = await loadTrustedEmailState(uid, req);
+  const required = emailVerificationRequired();
   return {
     uid,
     email: state.email,
     emailVerified: state.emailVerified,
     emailVerificationStatus: state.emailVerificationStatus,
     emailDeliveryAvailable: state.emailDeliveryAvailable,
-    pending: !state.emailVerified,
+    verificationRequired: required,
+    pending: required && !state.emailVerified,
     message: state.emailVerified
       ? 'Email address is verified by the authentication provider.'
-      : pendingVerificationMessage(state.emailDeliveryAvailable),
+      : required
+        ? pendingVerificationMessage(state.emailDeliveryAvailable)
+        : stagingVerificationBypassMessage(),
   };
 }
 

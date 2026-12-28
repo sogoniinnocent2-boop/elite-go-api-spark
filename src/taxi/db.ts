@@ -1,12 +1,22 @@
+export interface TaxiWhere {
+  field: string;
+  value: unknown;
+}
+
 export interface TaxiTx {
   get(col: string, id: string): Promise<Record<string, any> | null>;
   set(col: string, id: string, data: Record<string, any>): void;
 }
 
+export function taxiWhereList(where?: TaxiWhere | TaxiWhere[]): TaxiWhere[] {
+  if (!where) return [];
+  return Array.isArray(where) ? where : [where];
+}
+
 export interface TaxiDb {
   get(col: string, id: string): Promise<Record<string, any> | null>;
   set(col: string, id: string, data: Record<string, any>): Promise<void>;
-  list(col: string): Promise<Array<{ id: string; data: Record<string, any> }>>;
+  list(col: string, where?: TaxiWhere | TaxiWhere[]): Promise<Array<{ id: string; data: Record<string, any> }>>;
   /** Single-field equality query — prefer over list()+filter to reduce Spark quota burn. */
   queryEq(
     col: string,
@@ -31,17 +41,21 @@ export function createMemoryDb(): TaxiDb {
     async set(col, id, doc) {
       data.set(key(col, id), clone(doc));
     },
-    async list(col) {
+    async list(col, where) {
       const prefix = `${col}/`;
+      const conditions = taxiWhereList(where);
+      if (conditions.some((c) => c.value === undefined)) return [];
       const rows: Array<{ id: string; data: Record<string, any> }> = [];
       for (const [k, v] of data) {
-        if (k.startsWith(prefix)) rows.push({ id: k.slice(prefix.length), data: clone(v) });
+        if (!k.startsWith(prefix)) continue;
+        const row = { id: k.slice(prefix.length), data: clone(v) };
+        if (conditions.every((c) => row.data?.[c.field] === c.value)) rows.push(row);
       }
       return rows;
     },
     async queryEq(col, field, value, limitCount = 100) {
-      const rows = await db.list(col);
-      return rows.filter((row) => row.data?.[field] === value).slice(0, limitCount);
+      const rows = await db.list(col, { field, value });
+      return rows.slice(0, limitCount);
     },
     transact(fn) {
       const run = async () => {

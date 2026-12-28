@@ -2,7 +2,7 @@
  * Ride Now trip chat — persisted under trips/{tripId}/messages with delivery + FCM notify.
  */
 import crypto from 'crypto';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { db } from '../config/firebase';
 
 const ACTIVE = new Set(['ACCEPTED', 'ARRIVED', 'IN_PROGRESS']);

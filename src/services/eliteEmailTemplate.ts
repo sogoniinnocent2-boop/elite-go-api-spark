@@ -52,7 +52,8 @@ export function renderEliteEmail(content: EliteEmailContent): { htmlBody: string
         </td></tr>
         <tr><td style="padding:18px 28px 26px;background:#EFE8D8;font-family:Arial,sans-serif;font-size:12px;color:${MUTED};">
           Elite Go · The Elite Crew (Pty) Ltd<br/>
-          Support: nina.v@example.com · Safety: zoe.r@example.net · Payments: zoe.m@example.net<br/>
+          Support: yosef.c@example.com · Drivers: xena.w@example.org · Passengers: zara.a@example.net<br/>
+          Payments: zoe.m@example.net · Safety: zoe.r@example.net<br/>
           © 2026 The Elite Crew (Pty) Ltd. This is an official Elite Go message.
         </td></tr>
       </table>
@@ -72,7 +73,7 @@ export function renderEliteEmail(content: EliteEmailContent): { htmlBody: string
     '',
     'Your journey. Your choice. Your Elite Go.',
     'Elite Go · The Elite Crew (Pty) Ltd',
-    'Support: nina.v@example.com',
+    'Support: yosef.c@example.com · Safety: zoe.r@example.net · Payments: zoe.m@example.net',
     '© 2026 The Elite Crew (Pty) Ltd',
   ]
     .filter((line, index, arr) => line !== '' || (index > 0 && arr[index - 1] !== ''))

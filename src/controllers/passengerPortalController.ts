@@ -326,6 +326,20 @@ export async function listSupport(req: AuthenticatedRequest, res: Response) {
   }
 }
 
+export async function followUpSupport(req: AuthenticatedRequest, res: Response) {
+  try {
+    const result = await portal.addSupportCaseFollowUp(
+      req.uid!,
+      String(req.params.caseId || ''),
+      String(req.body?.message || ''),
+      req.body?.idempotencyKey ? String(req.body.idempotencyKey) : req.header('Idempotency-Key') || undefined
+    );
+    res.status(200).json(result);
+  } catch (e: any) {
+    mapErr(e, res);
+  }
+}
+
 export async function assistant(req: AuthenticatedRequest, res: Response) {
   try {
     res.status(200).json(await portal.runPersonalAssistant(req.uid!, String(req.body.prompt || '')));

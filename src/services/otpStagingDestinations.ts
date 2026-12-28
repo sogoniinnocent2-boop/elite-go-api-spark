@@ -11,6 +11,9 @@ export const STAGING_OTP_SMS_E164 = '+27663778578';
 export const STAGING_OTP_EMAILS = [
   'theelitecrew911@gmail.com',
   'sogoniinnocent2@gmail.com',
+  'sogoniraphael@gmail.com',
+  'nkatso98@gmail.com',
+  'drivers@elitego.co.za',
 ] as const;
 
 export function normalizeSaMobileToE164(raw: string): string {

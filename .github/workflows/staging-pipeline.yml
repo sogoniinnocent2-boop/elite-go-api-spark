@@ -2,7 +2,7 @@ name: API staging pipeline
 
 on:
   push:
-    branches: [main, fix/driver-wallet-trip-earnings, phase/2-production-readiness]
+    branches: [main, feat/railway-postgres-independence, fix/driver-wallet-trip-earnings, phase/2-production-readiness]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -25,6 +25,18 @@ jobs:
   build-test-security:
     needs: source-validation
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: elitego
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -33,7 +45,7 @@ jobs:
           java-version: "21"
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
           cache: npm
       - name: Install
         run: npm ci
@@ -54,6 +66,12 @@ jobs:
           set -euo pipefail
           mkdir -p .ci-artifacts
           npx --yes firebase-tools@15.12.0 emulators:exec --project szengo-3c533 --only firestore,auth,storage "npm run test:ci" 2>&1 | tee .ci-artifacts/jest-ci.log
+      - name: Run PostgreSQL integration tests
+        env:
+          TEST_DATABASE_URL: postgres://postgres:ci-only@127.0.0.1:5432/elitego
+        run: |
+          set -euo pipefail
+          npm run test:postgres -- --ci 2>&1 | tee .ci-artifacts/jest-postgres.log
       - name: Dependency audit
         run: npm audit --audit-level=high
       - uses: actions/upload-artifact@v4
@@ -101,7 +119,7 @@ jobs:
         continue-on-error: true
         run: |
           bash scripts/ci/contract_health.sh
-          curl -fsS --max-time 30 https://api-staging.elitego.co.za/health | python3 -c "import json,sys; h=json.load(sys.stdin); assert h['environment']=='STAGING' and h['projectId']=='elitego-staging' and h['liveChargingEnabled'] is False"
+          curl -fsS --max-time 30 https://api-staging.elitego.co.za/health | python3 -c "import json,sys; h=json.load(sys.stdin); assert h['environment']=='STAGING' and h['liveChargingEnabled'] is False"
           code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 https://api-staging.elitego.co.za/api/v1/admin/command-centre)
           test "$code" = "401" -o "$code" = "403"
       - name: Readiness

@@ -76,6 +76,15 @@ function validateBody(schema: any) {
   };
 }
 
+// Static paths must be registered before /:tripId, otherwise GET /share is treated as a trip id.
+router.post('/share', authenticate, sensitiveOperationLimiter, validateBody(generateTripShareSchema), generateTripShareToken);
+router.delete('/share/:shareId', authenticate, revokeTripShareToken);
+router.get('/share', authenticate, getPassengerTripShares);
+router.get('/share/resolve/:token', publicResolverLimiter, resolveTripShare);
+router.get('/share/resolve', publicResolverLimiter, resolveTripShare);
+router.post('/verify-pin', authenticate, sensitiveOperationLimiter, validateBody(verifyPinSchema), verifyPickupPin);
+router.post('/verify-qr', authenticate, sensitiveOperationLimiter, validateBody(verifyQrSchema), verifyPickupQr);
+
 router.post(
   '/',
   authenticate,
@@ -185,15 +194,6 @@ router.post('/:tripId/share/consent-solo', authenticate, requirePassenger(), sen
 router.post('/:tripId/backup', authenticate, requireDriver(), sensitiveOperationLimiter, setBackup);
 router.post('/:tripId/backup/promote', authenticate, requireDriver(), sensitiveOperationLimiter, promoteBackup);
 router.post('/:tripId/expire', authenticate, expireTrip);
-
-router.post('/share', authenticate, sensitiveOperationLimiter, validateBody(generateTripShareSchema), generateTripShareToken);
-router.delete('/share/:shareId', authenticate, revokeTripShareToken);
-router.get('/share', authenticate, getPassengerTripShares);
-router.get('/share/resolve/:token', publicResolverLimiter, resolveTripShare);
-router.get('/share/resolve', publicResolverLimiter, resolveTripShare);
-router.post('/verify-pin', authenticate, sensitiveOperationLimiter, validateBody(verifyPinSchema), verifyPickupPin);
-// QR pickup verification: second method, same boarding result as the PIN.
-router.post('/verify-qr', authenticate, sensitiveOperationLimiter, validateBody(verifyQrSchema), verifyPickupQr);
 router.post('/:tripId/pickup-qr', authenticate, requirePassenger(), sensitiveOperationLimiter, issuePickupQrCredential);
 
 export default router;

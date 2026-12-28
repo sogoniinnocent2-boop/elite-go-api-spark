@@ -7,6 +7,8 @@
 import { db } from '../config/firebase';
 import {
   classifyVehicleClass,
+  evaluateTaxiVehicle,
+  resolveMinTaxiVehicleYear,
   resolveMinVehicleYear,
   vehicleEligibilityForService,
   vehicleYearBlocksOnline,
@@ -55,20 +57,27 @@ export async function evaluateDeclaredVehicle(audienceRaw: unknown, body: Record
     throw new VehicleEligibilityError(400, 'VEHICLE_INPUT_INVALID', problems.join(' '), { problems });
   }
 
-  const minYear = await resolveMinVehicleYear();
-  const vehicleClass: VehicleServiceClass = classifyVehicleClass({
-    bodyType: body.bodyType,
-    vehicleType: body.vehicleType || body.bodyType,
-    capacity: seats,
-  });
+  const minYear = audience === 'TAXI' ? await resolveMinTaxiVehicleYear() : await resolveMinVehicleYear();
+  const taxi = audience === 'TAXI' ? evaluateTaxiVehicle({ year: yearRaw, capacity: seats, makeModel: `${make} ${model}` }, minYear) : null;
+  const vehicleClass: VehicleServiceClass = taxi
+    ? taxi.vehicleClass
+    : classifyVehicleClass({
+        bodyType: body.bodyType,
+        vehicleType: body.vehicleType || body.bodyType,
+        capacity: seats,
+      });
   const matrix = vehicleEligibilityForService(vehicleClass);
   const allowed = audience === 'DRIVER' ? matrix.driverEligible : matrix.taxiEligible;
   const yearBlock = vehicleYearBlocksOnline({ year: yearRaw }, minYear);
   const reasons: Array<{ code: string; message: string; outcome: 'REJECTED' | 'MANUAL_REVIEW' }> = [];
   if (yearBlock) {
     reasons.push({ code: 'YEAR_BELOW_MINIMUM', message: yearBlock, outcome: 'REJECTED' });
+  } else if (taxi?.code === 'VEHICLE_YEAR_INVALID') {
+    reasons.push({ code: taxi.code, message: taxi.message, outcome: 'REJECTED' });
   }
-  if (!allowed) {
+  if (taxi?.manualReview) {
+    reasons.push({ code: taxi.code, message: taxi.message, outcome: 'MANUAL_REVIEW' });
+  } else if (!allowed) {
     reasons.push({
       code: 'CLASS_NOT_ALLOWED',
       message:
@@ -78,7 +87,11 @@ export async function evaluateDeclaredVehicle(audienceRaw: unknown, body: Record
       outcome: 'REJECTED',
     });
   }
-  const outcome = reasons.some((r) => r.outcome === 'REJECTED') ? 'REJECTED' : 'ELIGIBLE';
+  const outcome = reasons.some((r) => r.outcome === 'REJECTED')
+    ? 'REJECTED'
+    : reasons.length
+      ? 'MANUAL_REVIEW'
+      : 'ELIGIBLE';
   return {
     outcome,
     code: outcome === 'ELIGIBLE' ? 'ELIGIBLE' : reasons[0]?.code || 'REJECTED',
@@ -100,7 +113,7 @@ export async function evaluateDeclaredVehicle(audienceRaw: unknown, body: Record
 export async function describePolicy() {
   const minYear = await resolveMinVehicleYear();
   return {
-    minYear: { DRIVER: minYear, TAXI: minYear },
+    minYear: { DRIVER: minYear, TAXI: await resolveMinTaxiVehicleYear() },
     categories: {
       SMALL_CAR: { seats: '2-5', DRIVER: true, TAXI: false },
       SIX_SEATER: { seats: '6', DRIVER: true, TAXI: true },

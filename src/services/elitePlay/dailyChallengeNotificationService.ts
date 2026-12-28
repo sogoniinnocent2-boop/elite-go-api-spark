@@ -10,7 +10,7 @@
  */
 
 import { db } from '../../config/firebase';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../../db/firestoreCompat';
 import { getNotificationPreferences, localClockInTimeZone, DEFAULT_TIMEZONE } from '../notificationPreferences';
 import { deferNotificationForDriving, sendNotificationToUser } from '../notificationService';
 import { checkPlayEligibility } from './elitePlayService';

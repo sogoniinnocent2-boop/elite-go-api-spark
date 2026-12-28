@@ -3,7 +3,7 @@
  * PILOT / emulator safe: no SMS claims, sandbox payment only, hashed PINs.
  */
 import crypto from 'crypto';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { db } from '../config/firebase';
 import { assertActivePassenger } from '../middleware/roles';
 import { assessCourierBatch, toCourierStop } from './courierBatch';

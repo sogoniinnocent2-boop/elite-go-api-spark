@@ -5,7 +5,7 @@
  */
 
 import { db } from '../config/firebase';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 
 const ACTIVE = new Set(['ACCEPTED', 'ARRIVED', 'IN_PROGRESS']);
 const MAX_ACCURACY_M = 75;

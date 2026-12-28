@@ -1,10 +1,10 @@
 import { Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/auth';
 import { db, admin } from '../config/firebase';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import crypto from 'crypto';
 
-async function executeAccountDeletionJob(uid: string, existingWorkerToken: string | null = null, existingFencingVersion: number | null = null) {
+export async function executeAccountDeletionJob(uid: string, existingWorkerToken: string | null = null, existingFencingVersion: number | null = null) {
   const auditRef = db.collection('account_deletions').doc(uid);
   const auditLogRef = db.collection('account_deletion_audit_logs').doc(uid);
   const ABANDONED_JOB_LEASE_MS = 15 * 60 * 1000; // 15 minutes lease

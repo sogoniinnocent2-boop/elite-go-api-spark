@@ -10,6 +10,8 @@ import {
   rolesCompatible,
 } from '../src/services/registrationPolicy';
 import {
+  emailVerificationRequired,
+  emailVerificationSatisfied,
   ignoreClientEmailVerifiedClaim,
   pendingVerificationMessage,
   trustedEmailVerified,
@@ -83,5 +85,24 @@ describe('Phase 2 email verification policy', () => {
   test('unavailable email delivery is explained honestly', () => {
     expect(pendingVerificationMessage(false)).toMatch(/unavailable/i);
     expect(pendingVerificationMessage(false)).toMatch(/will not mark the email as verified/i);
+  });
+
+  test('staging can switch verification off without treating the mailbox as verified', () => {
+    expect(emailVerificationRequired({ ELITE_ENV: 'STAGING', EMAIL_VERIFICATION_REQUIRED: '0' })).toBe(false);
+    expect(emailVerificationRequired({ ELITE_ENV: 'PRODUCTION', EMAIL_VERIFICATION_REQUIRED: '0' })).toBe(true);
+    expect(emailVerificationRequired({ ELITE_ENV: 'STAGING' })).toBe(true);
+    expect(
+      emailVerificationSatisfied(
+        { email: 'a@b.c', emailVerified: false, disabled: false },
+        { ELITE_ENV: 'STAGING', EMAIL_VERIFICATION_REQUIRED: '0' }
+      )
+    ).toBe(true);
+    expect(
+      emailVerificationSatisfied(
+        { email: 'a@b.c', emailVerified: false, disabled: true },
+        { ELITE_ENV: 'STAGING', EMAIL_VERIFICATION_REQUIRED: '0' }
+      )
+    ).toBe(false);
+    expect(trustedEmailVerified({ email: 'a@b.c', emailVerified: false, disabled: false })).toBe(false);
   });
 });

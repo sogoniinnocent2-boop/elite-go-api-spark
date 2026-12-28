@@ -493,7 +493,7 @@ export async function maybeIssueIdentityChallenge(params: {
   // M18/FINAL — issuing PENDING immediately ends new-work dispatch eligibility.
   // Active trips continue via trip docs; isOnline/matching pin must not keep feeding offers.
   try {
-    const { FieldValue } = await import('firebase-admin/firestore');
+    const { FieldValue } = await import('../db/firestoreCompat');
     await db.collection('users').doc(params.driverUid).set(
       {
         isOnline: false,
@@ -529,6 +529,8 @@ export async function submitIdentityChallengeSelfie(params: {
   if (!path) {
     throw Object.assign(new Error('selfiePath is required.'), { status: 400, code: 'SELFIE_REQUIRED' });
   }
+  const { assertSubmittedSelfiePresent } = await import('./identityShieldMediaStore');
+  await assertSubmittedSelfiePresent(params.driverUid, path);
   const ref = db.collection(IDENTITY_CHALLENGES).doc(params.challengeId);
   const snap = await ref.get();
   if (!snap.exists) {
@@ -816,29 +818,12 @@ export async function getIdentityChallengeEvidenceForAdmin(params: {
       // Never re-expose arbitrary remote URLs as signed Elite evidence.
       return null;
     }
-    try {
-      const admin = await import('firebase-admin');
-      const projectId = process.env.FIREBASE_PROJECT_ID;
-      if (!projectId) {
-        return null;
-      }
-      let objectPath = storagePath;
-      if (objectPath.startsWith('gs://')) {
-        const withoutScheme = objectPath.slice('gs://'.length);
-        const slash = withoutScheme.indexOf('/');
-        objectPath = slash >= 0 ? withoutScheme.slice(slash + 1) : withoutScheme;
-      }
-      const bucketName =
-        process.env.FIREBASE_STORAGE_BUCKET || `${projectId}.appspot.com`;
-      const file = admin.storage().bucket(bucketName).file(objectPath);
-      const [url] = await file.getSignedUrl({
-        action: 'read',
-        expires: expiresAt,
-      });
-      return url;
-    } catch {
-      return null;
-    }
+    const { issueIdentityShieldMediaUrl } = await import('./identityShieldMediaStore');
+    return issueIdentityShieldMediaUrl({
+      adminUid: params.adminUid,
+      storagePath,
+      ttlSeconds: ttl,
+    });
   };
 
   const registrationSelfieUrl = await signPath(row.registrationSelfiePath);

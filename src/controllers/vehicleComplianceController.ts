@@ -1,5 +1,5 @@
 import type { Response } from 'express';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { db } from '../config/firebase';
 import type { AuthenticatedRequest } from '../middleware/auth';
 import {

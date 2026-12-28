@@ -13,6 +13,7 @@ import {
   twilioEnvPresent,
   whatsappEnvPresent,
 } from './deliveryProviders';
+import { smtpTransportKnownUnreachable } from '../services/smtpReachability';
 
 export type TaxiPushDelivery = 'SENT' | 'PARTIAL' | 'EMULATOR_SKIP' | 'UNAVAILABLE' | 'FAILED';
 
@@ -141,13 +142,23 @@ export function taxiNotificationProviders() {
   const twilio = twilioEnvPresent();
   const smtp = smtpEnvPresent();
   const wa = whatsappEnvPresent();
-  const pushConfigured = !!process.env.FIREBASE_PROJECT_ID || !!process.env.GOOGLE_APPLICATION_CREDENTIALS;
+  const postgres = String(process.env.ELITE_DATA_BACKEND || '').trim().toLowerCase() === 'postgres';
+  const pushConfigured = !postgres && (!!process.env.FIREBASE_PROJECT_ID || !!process.env.GOOGLE_APPLICATION_CREDENTIALS);
   const onEmulator = isEmulatorNotifyRuntime();
   const smsNote = twilio
     ? 'SMS provider env present — dry-run adapter only; paid Twilio send BLOCKED. OTP still requires an explicit taxi OTP sender path.'
     : 'SMS OTP BLOCKED: TWILIO env not configured. Do not fake SMS delivery.';
+  const emailLive =
+    smtp &&
+    String(process.env.EMAIL_PROVIDER || '').toLowerCase() === 'smtp' &&
+    (process.env.EMAIL_LIVE_SEND === '1' || process.env.OTP_LIVE_SEND === '1' || process.env.LIVE_SEND === '1');
+  const emailUnreachable = smtpTransportKnownUnreachable();
   const emailNote = smtp
-    ? 'SMTP mailbox credentials present. Live send still requires EMAIL_PROVIDER=smtp and EMAIL_LIVE_SEND/OTP_LIVE_SEND. SMTP acceptance is not inbox delivery.'
+    ? emailUnreachable
+      ? 'SMTP mailboxes are configured, but this host cannot reach the mail server. No inbox delivery is claimed.'
+      : emailLive
+        ? 'SMTP mailboxes are configured and live send is authorised. SMTP acceptance is not inbox delivery.'
+        : 'SMTP mailbox credentials present. Live send still requires EMAIL_PROVIDER=smtp and EMAIL_LIVE_SEND/OTP_LIVE_SEND. SMTP acceptance is not inbox delivery.'
     : 'Email UNAVAILABLE: SMTP mailbox passwords are not configured.';
   const waNote = wa
     ? 'WhatsApp Cloud API env present — dry-run adapter only; paid Meta send BLOCKED until LIVE_SEND + template approval.'
@@ -156,12 +167,20 @@ export function taxiNotificationProviders() {
     ? 'Real device push requires a non-emulator API (no FIRESTORE_EMULATOR_HOST / FIREBASE_AUTH_EMULATOR_HOST / USE_EMULATOR). Emulator path records EMULATOR_SKIP only. EMULATOR_SKIP is not delivery.'
     : pushConfigured
       ? 'Firebase project id or credentials are present. Delivery is not claimed until FCM returns a message id.'
-      : 'Push UNAVAILABLE: Firebase project credentials not configured.';
+      : postgres
+        ? 'Background push UNAVAILABLE. In-app inbox and live updates are active.'
+        : 'Push UNAVAILABLE: Firebase project credentials not configured.';
   const inviteDelivery = inviteDeliveryProviderSummary();
   return {
     sms: twilio ? ('DRY_RUN_CONFIGURED' as const) : ('UNAVAILABLE' as const),
     push: onEmulator ? ('EMULATOR_SKIP' as const) : pushConfigured ? ('CREDENTIALS_PRESENT' as const) : ('UNAVAILABLE' as const),
-    email: smtp ? ('DRY_RUN_CONFIGURED' as const) : ('UNAVAILABLE' as const),
+    email: !smtp
+      ? ('UNAVAILABLE' as const)
+      : emailUnreachable
+        ? ('SMTP_UNREACHABLE' as const)
+        : emailLive
+          ? ('SMTP_CONFIGURED' as const)
+          : ('DRY_RUN_CONFIGURED' as const),
     whatsapp: wa ? ('DRY_RUN_CONFIGURED' as const) : ('UNAVAILABLE' as const),
     /** Never true from this summary. SENT requires an FCM message id on a send attempt. */
     deliveryClaimed: false as const,

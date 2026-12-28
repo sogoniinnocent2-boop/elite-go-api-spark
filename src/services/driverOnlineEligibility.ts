@@ -7,6 +7,7 @@ import {
   vehicleClassBlocksDriverOnline,
 } from './vehiclePolicy';
 import { evaluateCompliance } from './vehicleCompliancePolicy';
+import { isStagingTestFixture, stagingFixtureEligibilityNote } from './stagingTestFixture';
 
 /**
  * Elite Driver go-online gate (users.role == DRIVER only).
@@ -52,6 +53,9 @@ export interface OnlineEligibility {
   reasons: EligibilityReason[];
   checkedAt: number;
   dailySafetyDeclaration?: DailySafetyDeclarationStatus;
+  stagingTestFixture?: boolean;
+  legalVerification?: boolean;
+  note?: string;
 }
 
 export interface DiscSnapshot {
@@ -380,6 +384,16 @@ export async function checkEliteDriverOnlineEligibility(
   if (!profile || profile.role !== 'DRIVER') {
     return evaluateEliteDriverEligibility(profile, [], nowMs);
   }
+  if (isStagingTestFixture(profile) && String(profile.role) === 'DRIVER') {
+    const base = evaluateEliteDriverEligibility(profile, [], nowMs);
+    return {
+      ...base,
+      eligible: false,
+      stagingTestFixture: true,
+      legalVerification: false,
+      note: stagingFixtureEligibilityNote(),
+    };
+  }
   const [discs, studioSlots, identityChallengeReason, minVehicleYear, declarationLoad] = await Promise.all([
     loadDriverDiscs(driverUid),
     loadMandatoryDocumentSlots(driverUid),
@@ -451,7 +465,7 @@ export async function checkEliteDriverOnlineEligibility(
 /** Server-side offline switch used when a requirement lapses while a driver is online. */
 export async function forceOfflineIfIneligible(driverUid: string, eligibility: OnlineEligibility, user?: Record<string, any> | null) {
   if (eligibility.eligible || user?.isOnline !== true) return;
-  const { FieldValue } = await import('firebase-admin/firestore');
+  const { FieldValue } = await import('../db/firestoreCompat');
   await db.collection('users').doc(driverUid).set(
     {
       isOnline: false,

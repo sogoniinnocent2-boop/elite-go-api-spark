@@ -2,7 +2,7 @@
  * Persist Paystack transaction intents and webhook/verify outcomes.
  * Idempotent on reference + event id. Never invents success without provider evidence.
  */
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { db } from '../config/firebase';
 import { LIVE_CHARGING_ENABLED } from '../platform/liveGates';
 

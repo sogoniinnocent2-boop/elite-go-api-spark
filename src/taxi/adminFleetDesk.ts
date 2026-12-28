@@ -27,8 +27,14 @@ function publicVehicle(v: Record<string, any>) {
     fleetId: v.fleetId || null,
     registration: v.registration || null,
     make: v.make || null,
-    model: v.model || null,
+    model: v.model || v.makeModel || null,
     year: v.year || null,
+    capacity: v.capacity ?? null,
+    vehicleClass: v.vehicleClass || null,
+    taxiCategoryApproved: v.taxiCategoryApproved === true,
+    manualReviewRequired: v.manualReviewRequired === true,
+    manualReviewReason: v.manualReviewReason || null,
+    eligibility: v.eligibility || null,
     operatingStatus: v.operatingStatus || null,
     freshCertified: v.freshCertified === true,
     criticalDefectOpen: v.criticalDefectOpen === true,
@@ -260,6 +266,7 @@ export async function adminGetTaxiDriver(db: TaxiDb, operatorId: string) {
     operator: publicOperator(operator),
     accountKind: operator.accountKind,
     sponsoredByFleetId: operator.sponsoredByFleetId || null,
+    documentFiles: Object.fromEntries(Object.keys(operator.documentStoragePaths || {}).map((k) => [k, Boolean(operator.documentStoragePaths[k])])),
     assignments,
     eligibility,
     notice: 'Fleet sponsorship or invitation acceptance does not equal Fresh Certified vehicle assignment.',
@@ -322,6 +329,7 @@ export async function adminGetVehicle(db: TaxiDb, vehicleId: string) {
   return {
     vehicle: publicVehicle(vehicle),
     documents: vehicle.documents || {},
+    documentFiles: Object.fromEntries(['licenceDisc', 'roadworthy', 'ownership', 'operatingAuthority'].map((k) => [k, Boolean(vehicle.documentStoragePaths?.[k])])),
     inspections,
     inspectionScans: scans,
     assignments,
@@ -509,7 +517,7 @@ export async function adminFilterAudit(db: TaxiDb, query: Record<string, string 
     .filter((row) => {
       if (actorUid && String(row.actorUid || '') !== actorUid) return false;
       if (fleetId) {
-        const payload = row.payload || {};
+        const payload = row.details || row.payload || {};
         if (
           String(row.fleetId || '') !== fleetId &&
           String(payload.fleetId || '') !== fleetId &&
@@ -519,7 +527,7 @@ export async function adminFilterAudit(db: TaxiDb, query: Record<string, string 
         }
       }
       if (vehicleId) {
-        const payload = row.payload || {};
+        const payload = row.details || row.payload || {};
         if (String(payload.vehicleId || row.vehicleId || '') !== vehicleId) return false;
       }
       return true;

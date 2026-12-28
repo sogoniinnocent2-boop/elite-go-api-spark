@@ -10,7 +10,7 @@
  *
  * Raw PANs, CVVs, PINs, or private card credentials are NEVER accepted or stored in Firestore.
  */
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { db } from '../config/firebase';
 import {
   assertPaystackCallable,

@@ -8,6 +8,7 @@ import {
   PRODUCTION_FIREBASE_PROJECT_ID,
 } from '../config/projectIds';
 import { LIVE_CHARGING_ENABLED } from './liveGates';
+import { isPostgresBackend } from '../db/backendMode';
 
 export type EliteEnvName = 'EMULATOR_PILOT' | 'DEVELOPMENT' | 'STAGING' | 'PRODUCTION';
 
@@ -81,6 +82,28 @@ export function validateEliteEnvironment(envVars: NodeJS.ProcessEnv = process.en
 
   if (nodeEnvProduction && (env === 'DEVELOPMENT' || env === 'EMULATOR_PILOT')) {
     errors.push(`NODE_ENV=production cannot run with ELITE_ENV=${env}. Use STAGING or PRODUCTION.`);
+  }
+
+  if (isPostgresBackend(envVars)) {
+    if (emulator) errors.push('PostgreSQL mode must not set Firebase emulator hosts.');
+    if (env === 'EMULATOR_PILOT') errors.push('PostgreSQL mode cannot run as EMULATOR_PILOT.');
+    const dbUrl = String(envVars.DATABASE_URL || '').trim();
+    if (!dbUrl) errors.push('ELITE_DATA_BACKEND=postgres requires DATABASE_URL.');
+    if ((env === 'STAGING' || env === 'PRODUCTION') && dbUrl.startsWith('pglite:')) {
+      errors.push('Embedded PostgreSQL is not allowed in staging or production.');
+    }
+    if (String(envVars.AUTH_JWT_SECRET || '').length < 32) errors.push('AUTH_JWT_SECRET must be at least 32 characters.');
+    if (String(envVars.FILE_ENCRYPTION_KEY || '').length < 32) errors.push('FILE_ENCRYPTION_KEY must be at least 32 characters.');
+    if (envVars.AUTH_JWT_SECRET && envVars.AUTH_JWT_SECRET === envVars.FILE_ENCRYPTION_KEY) {
+      errors.push('AUTH_JWT_SECRET and FILE_ENCRYPTION_KEY must be different secrets.');
+    }
+    if ((env === 'STAGING' || env === 'PRODUCTION') && !String(envVars.CORS_ALLOWED_ORIGINS || '').trim()) {
+      errors.push(`${env} requires CORS_ALLOWED_ORIGINS.`);
+    }
+    if (/sk_live|BEGIN PRIVATE|private_key/i.test(String(envVars.CORS_ALLOWED_ORIGINS || ''))) {
+      errors.push('CORS_ALLOWED_ORIGINS appears to contain secret material — refused.');
+    }
+    return { ok: errors.length === 0, env, projectId: null, errors, warnings };
   }
 
   if (env === 'EMULATOR_PILOT') {

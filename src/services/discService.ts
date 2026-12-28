@@ -18,7 +18,7 @@
 import PDFDocument from 'pdfkit';
 import QRCode from 'qrcode';
 import { db } from '../config/firebase';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { recordTransaction } from './ledgerService';
 
 // ─── Constants ────────────────────────────────────────────────────────────────

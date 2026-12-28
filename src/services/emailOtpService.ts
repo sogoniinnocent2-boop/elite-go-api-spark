@@ -7,6 +7,7 @@ import { admin, db } from '../config/firebase';
 import { AuthenticatedRequest } from '../middleware/auth';
 import { enqueueEmailEvent } from './emailEventService';
 import { emailDeliveryAvailableNow, loadTrustedEmailState } from './emailVerificationService';
+import { emailVerificationRequired, stagingVerificationBypassMessage } from './emailVerificationPolicy';
 
 const OTP_TTL_MS = 10 * 60 * 1000;
 const OTP_COOLDOWN_MS = 60 * 1000;
@@ -26,6 +27,15 @@ export async function startEmailVerificationOtp(uid: string, req?: Authenticated
   const state = await loadTrustedEmailState(uid, req);
   if (state.emailVerified) {
     return { sent: false, emailVerified: true, message: 'Email address is already verified.' };
+  }
+  if (!emailVerificationRequired()) {
+    return {
+      sent: false,
+      deliveryStatus: 'SKIPPED',
+      emailVerified: false,
+      verificationRequired: false,
+      message: stagingVerificationBypassMessage(),
+    };
   }
   if (!state.email) {
     const err: any = new Error('This account has no email address to verify.');

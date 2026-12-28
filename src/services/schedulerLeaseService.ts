@@ -10,7 +10,7 @@
 import crypto from 'crypto';
 import os from 'os';
 import { db } from '../config/firebase';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 
 export type SchedulerRunStatus = 'SUCCEEDED' | 'FAILED' | 'SKIPPED_LEASE_HELD';
 

@@ -1,4 +1,4 @@
-import { FieldValue, Firestore } from 'firebase-admin/firestore';
+import { FieldValue, Firestore } from '../db/firestoreCompat';
 import {
   IdentityDocumentType,
   maskIdentityNumber,

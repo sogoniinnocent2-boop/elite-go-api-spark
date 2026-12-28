@@ -61,6 +61,7 @@ router.get('/preferences', ...authPassenger, c.getPreferences);
 router.put('/preferences', ...authPassenger, c.putPreferences);
 router.post('/support/cases', ...authPassenger, sensitiveOperationLimiter, c.createSupport);
 router.get('/support/cases', ...authPassenger, c.listSupport);
+router.post('/support/cases/:caseId/follow-up', ...authPassenger, sensitiveOperationLimiter, c.followUpSupport);
 router.get('/support/safety-categories', ...authPassenger, c.listSafetyCategories);
 router.post('/vehicle-defects', ...authPassenger, sensitiveOperationLimiter, c.reportVehicleDefect);
 router.post('/assistant', ...authPassenger, sensitiveOperationLimiter, c.assistant);

@@ -1,9 +1,10 @@
 /**
- * Authoritative ownership for overlapping Elite Go operations.
+ * Authoritative ownership for Elite Go operations.
  *
- * Cloud Functions remain deployed for existing callable clients and scheduled
- * jobs. New Android, admin and taxi work must call Express on :3001/api/v1.
- * Do not delete a Function until every consumer has been migrated.
+ * Railway Express is the runtime owner for SOS, trip sharing, pickup PIN,
+ * account deletion, admin operations, and scheduled recovery.
+ * Firebase Cloud Functions are retired. Firebase Auth, Firestore, and Storage
+ * remain the identity and data layer used by the Railway API.
  */
 export const SERVICE_OWNERSHIP = {
   sos: {
@@ -14,13 +15,12 @@ export const SERVICE_OWNERSHIP = {
       'GET /api/v1/admin/passenger-sos-incidents',
       'POST /api/v1/taxi/incidents',
     ],
-    cloudFunctions: ['triggerPassengerSos'],
+    cloudFunctions: [],
     note:
-      'FREEZE 2026-11-12: Current Android passenger SOS uses Express POST /api/v1/safety/sos (SafetyRepositoryImpl). ' +
+      'Current Android passenger SOS uses Express POST /api/v1/safety/sos (SafetyRepositoryImpl). ' +
       'Creates safety_incidents for Elite Go operations — does NOT contact police or ambulance. ' +
       'Confirmation: incident recorded; call 10111 or 112. ' +
-      'Legacy callable triggerPassengerSos remains deployed for old clients; new work must not call it. ' +
-      'Do not delete the Function until all callable consumers are migrated.',
+      'The retired callable triggerPassengerSos is not a runtime owner.',
   },
   eliteCourier: {
     authoritative: 'EXPRESS',
@@ -35,16 +35,23 @@ export const SERVICE_OWNERSHIP = {
       'Elite Courier is Express-only (eliteSendService + courierPayments). CARD sandbox. Dual /elite-send aliases are compatibility only — serviceLine separates products.',
   },
   journeySharing: {
-    authoritative: 'CLOUD_FUNCTIONS',
-    express: ['POST /taxi/bookings/:bookingId/share', 'GET /taxi/shares/public/:token'],
-    cloudFunctions: ['generateTripShareToken', 'revokeTripShareToken', 'getPassengerTripShares', 'resolveTripShare'],
-    note: 'E-hailing trip shares are Function-authored. Taxi booking shares are Express-authored. They write different collections and must not be mixed.',
+    authoritative: 'EXPRESS',
+    express: [
+      'POST /api/v1/trips/share',
+      'DELETE /api/v1/trips/share/:shareId',
+      'GET /api/v1/trips/share',
+      'GET /api/v1/trips/share/resolve/:token',
+      'POST /taxi/bookings/:bookingId/share',
+      'GET /taxi/shares/public/:token',
+    ],
+    cloudFunctions: [],
+    note: 'E-hailing trip shares and taxi booking shares are both Express-authored on Railway. They write different collections and must not be mixed.',
   },
   adminApproval: {
     authoritative: 'EXPRESS',
     express: ['POST /admin/drivers/:driverUid/approve', 'POST /admin/drivers/:driverUid/reject', 'PATCH /admin/passengers/:passengerUid/status'],
-    cloudFunctions: ['approveDriverApplication', 'rejectDriverApplication', 'updatePassengerStatus', 'listAdminStaff', 'updateSafetyIncidentStatus', 'updateSupportCaseStatus', 'sendBroadcastNotification'],
-    note: 'Admin dashboard uses Express requireRole. Callable admin Functions are legacy and must not be used to bypass Express permission checks.',
+    cloudFunctions: [],
+    note: 'Admin dashboard uses Express requireRole. Retired callable admin Functions must not be used to bypass Express permission checks.',
   },
   taxiOperations: {
     authoritative: 'EXPRESS',
@@ -55,20 +62,24 @@ export const SERVICE_OWNERSHIP = {
   notifications: {
     authoritative: 'EXPRESS',
     express: ['src/services/notificationService.ts', 'POST /admin/notifications/broadcast'],
-    cloudFunctions: ['sendBroadcastNotification'],
+    cloudFunctions: [],
     note: 'FCM send path is Express NotificationService. Emulator mode records EMULATOR_SKIP and does not claim device delivery.',
   },
   pickupPin: {
     authoritative: 'EXPRESS',
     express: ['POST /api/v1/trips/verify-pin', 'src/services/tripLifecycle.ts#verifyPickupPinTrusted'],
-    cloudFunctions: ['verifyPickupPin'],
-    note: 'Android e-hailing PIN uses TripRepositoryImpl → Express POST /api/v1/trips/verify-pin. Legacy callable verifyPickupPin remains deployed for older clients but is not the current Android path and must not be removed without a separate impact assessment.',
+    cloudFunctions: [],
+    note: 'Android e-hailing PIN uses TripRepositoryImpl → Express POST /api/v1/trips/verify-pin on Railway.',
   },
   accountDeletion: {
-    authoritative: 'CLOUD_FUNCTIONS',
-    express: [],
-    cloudFunctions: ['requestAccountDeletion', 'processOrphanedAccountDeletions'],
-    note: 'Scheduled orphan recovery is Function-owned.',
+    authoritative: 'EXPRESS',
+    express: [
+      'POST /api/v1/users/delete-request',
+      'POST /api/v1/admin/cleanup-accounts',
+      'src/services/accountDeletionRecovery.ts',
+    ],
+    cloudFunctions: [],
+    note: 'Account deletion request, Auth/Firestore cleanup, and hourly orphan recovery run on the Railway API.',
   },
   authentication: {
     authoritative: 'FIREBASE_AUTH',
@@ -85,8 +96,8 @@ export const SERVICE_OWNERSHIP = {
   trips: {
     authoritative: 'EXPRESS',
     express: ['src/services/tripLifecycle.ts', 'POST /api/v1/trips/verify-pin'],
-    cloudFunctions: ['verifyPickupPin'],
-    note: 'Trip create/accept/complete and Android pickup PIN verification are Express. Legacy Functions verifyPickupPin is not used by current Android.',
+    cloudFunctions: [],
+    note: 'Trip create/accept/complete and Android pickup PIN verification are Express on Railway.',
   },
   taxiBookings: {
     authoritative: 'EXPRESS',
@@ -141,6 +152,30 @@ export const SERVICE_OWNERSHIP = {
     express: ['eliteScanService', '/admin/elite-scan'],
     cloudFunctions: [],
     note: 'Photo capture is on-device. Review status is written by Express/Admin SDK to elite_scans.',
+  },
+  driverDocumentMedia: {
+    authoritative: 'EXPRESS',
+    express: [
+      'POST /api/v1/users/driver-documents/upload',
+      'POST /api/v1/users/driver-documents',
+      'GET /api/v1/driver/admin/document-reviews/:driverUid/file',
+    ],
+    cloudFunctions: [],
+    note:
+      'Driver registration and renewal files upload to the Railway API. Bytes are stored by the Admin SDK. ' +
+      'Admin preview is an audited API route. Upload never approves a driver.',
+  },
+  identityShieldMedia: {
+    authoritative: 'EXPRESS',
+    express: [
+      'POST /api/v1/driver/identity-shield/challenges/:challengeId/selfie',
+      'POST /api/v1/driver/identity-shield/challenges/:challengeId/submit',
+      'GET /api/v1/identity-shield/media/:token',
+    ],
+    cloudFunctions: [],
+    note:
+      'Identity Shield camera selfies upload to the Railway API. Bytes are stored by the Admin SDK. ' +
+      'Human review remains required when no live liveness provider is configured.',
   },
   taxiBoardingScan: {
     authoritative: 'EXPRESS',

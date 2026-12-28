@@ -7,11 +7,16 @@
  */
 
 import crypto from 'crypto';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { db } from '../config/firebase';
 import { haversineKm, getDriverPreferences, inferTripCategory } from './driverPortalService';
 import { getWorkSessionSummary } from './driverExperienceService';
 import { sendNotificationToUser } from './notificationService';
+import {
+  isStagingTestFixture,
+  stagingFixtureEligibilityNote,
+  stagingFixtureStudioSlots,
+} from './stagingTestFixture';
 
 // ─── Roles ────────────────────────────────────────────────────────────────────
 
@@ -93,7 +98,7 @@ export async function createFounderMessage(
   // Verify objects exist when Storage available
   for (const path of paths) {
     try {
-      const { getStorage } = await import('firebase-admin/storage');
+      const { getStorage } = await import('../db/storageCompat');
       const bucket = getStorage().bucket();
       const [exists] = await bucket.file(path).exists();
       if (!exists) throw new Error(`Attachment not found: ${path}`);
@@ -818,6 +823,15 @@ export async function listVerificationStudio(driverUid: string) {
     db.collection('users').doc(driverUid).get(),
   ]);
   const user = userSnap.data() || {};
+  if (isStagingTestFixture(user) && String(user.role || '') === 'DRIVER') {
+    return {
+      slots: stagingFixtureStudioSlots(VERIFICATION_SLOTS),
+      stagingTestFixture: true,
+      legalVerification: false,
+      note: stagingFixtureEligibilityNote(),
+      consentRequired: false,
+    };
+  }
   const bySlot: Record<string, any> = {};
   for (const d of snap.docs) bySlot[d.id] = d.data();
   const registration = registrationDocuments(driverUid, user);
@@ -884,7 +898,7 @@ export async function confirmVerificationSlot(
     throw new Error('storagePath must be under verification_studio/{uid}/');
   }
   try {
-    const { getStorage } = await import('firebase-admin/storage');
+    const { getStorage } = await import('../db/storageCompat');
     const storage = getStorage();
     const primary = storage.bucket();
     const [existsPrimary] = await primary.file(path).exists();

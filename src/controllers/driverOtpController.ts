@@ -2,6 +2,7 @@ import { Response } from 'express';
 import { createHash } from 'crypto';
 import { AuthenticatedRequest } from '../middleware/auth';
 import {
+  endOwnDriverOtpSession,
   getDriverOtpStatus,
   listOtpSecurityEvents,
   revokeDriverOtpSession,
@@ -60,7 +61,9 @@ export async function otpStartHandler(req: AuthenticatedRequest, res: Response):
       delivered: deliveryWasConfirmed(deliveryClassification),
       deliveryMessage:
         deliveryClassification === 'SENT'
-          ? 'The OTP provider accepted the message.'
+          ? 'Inbox delivery was confirmed by provider evidence.'
+          : deliveryClassification === 'SMTP_ACCEPTED'
+            ? 'The mail server accepted the message. SMTP acceptance is not proof of inbox delivery.'
           : deliveryClassification === 'QUEUED'
             ? 'The OTP was queued, not confirmed as delivered.'
             : deliveryClassification === 'DRY_RUN'
@@ -91,6 +94,14 @@ export async function otpVerifyHandler(req: AuthenticatedRequest, res: Response)
       ...meta,
     });
     res.json(result);
+  } catch (error: any) {
+    sendErr(res, error);
+  }
+}
+
+export async function otpLogoutHandler(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    res.json(await endOwnDriverOtpSession(req.uid || ''));
   } catch (error: any) {
     sendErr(res, error);
   }

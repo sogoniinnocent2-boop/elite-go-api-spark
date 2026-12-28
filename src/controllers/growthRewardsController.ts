@@ -128,6 +128,8 @@ export async function postPassengerPromoPreview(req: AuthenticatedRequest, res: 
   }
 }
 
+import { ReferralAdminError, changeReferralCode, createReferralCode, exportReferralCodesCsv, getReferralCodeDetail, listReferralCodes } from '../services/growth/referralAdminService';
+
 export async function postClaimReferral(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const code = String(req.body?.referralCode || '').trim();
@@ -135,9 +137,10 @@ export async function postClaimReferral(req: AuthenticatedRequest, res: Response
       res.status(400).json({ error: 'Valid referralCode is required.' });
       return;
     }
-    const roleHeader = req.body?.role === 'DRIVER' ? 'DRIVER' : req.body?.role === 'PASSENGER' ? 'PASSENGER' : null;
+    const ROLES = ['DRIVER', 'PASSENGER', 'TAXI_DRIVER', 'FLEET_OWNER'] as const;
+    const roleHeader = ROLES.find((r) => r === req.body?.role) ?? null;
     if (!roleHeader) {
-      res.status(400).json({ error: 'role (DRIVER or PASSENGER) is required.' });
+      res.status(400).json({ error: 'role (DRIVER, PASSENGER, TAXI_DRIVER or FLEET_OWNER) is required.' });
       return;
     }
     const result = await claimGrowthReferralCode({
@@ -153,6 +156,10 @@ export async function postClaimReferral(req: AuthenticatedRequest, res: Response
         ? 201
         : result.status === 'INVALID'
           ? 404
+          : ['EXPIRED', 'DISABLED', 'NOT_STARTED'].includes(result.status)
+          ? 410
+          : result.status === 'TOO_MANY_ATTEMPTS'
+          ? 429
           : result.status === 'REJECTED_SELF' || result.status === 'BLOCKED_FRAUD'
             ? 403
             : result.status === 'INELIGIBLE'
@@ -347,5 +354,64 @@ export async function postMarketingConsent(req: AuthenticatedRequest, res: Respo
     res.json({ preferences: prefs });
   } catch (err: any) {
     res.status(err?.status || 400).json({ error: err?.message || 'Failed to update marketing consent.' });
+  }
+}
+
+// ─── Admin: referral / reference codes ──────────────────────────────────────
+
+function referralAdminFail(res: Response, err: any, fallback: string): void {
+  res.status(err instanceof ReferralAdminError ? err.status : err?.status || 500).json({ error: err?.message || fallback, code: err?.code });
+}
+
+export async function adminListReferralCodes(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const state = String(req.query.state || '').toUpperCase();
+    const role = String(req.query.role || '').toUpperCase();
+    res.json(
+      await listReferralCodes({
+        state: ['ACTIVE', 'DISABLED', 'EXPIRED', 'NOT_STARTED'].includes(state) ? (state as any) : undefined,
+        role: role === 'DRIVER' || role === 'PASSENGER' || role === 'ADMIN_ISSUED' ? role : undefined,
+        code: req.query.code ? String(req.query.code) : undefined,
+        limit: req.query.limit ? Number(req.query.limit) : undefined,
+        cursor: req.query.cursor ? String(req.query.cursor) : null,
+      })
+    );
+  } catch (err: any) {
+    referralAdminFail(res, err, 'Failed to list referral codes.');
+  }
+}
+
+export async function adminGetReferralCode(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    res.json(await getReferralCodeDetail(req.params.code, { limit: req.query.limit ? Number(req.query.limit) : undefined, cursor: req.query.cursor ? String(req.query.cursor) : null }));
+  } catch (err: any) {
+    referralAdminFail(res, err, 'Failed to load referral code.');
+  }
+}
+
+export async function adminCreateReferralCode(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    res.status(201).json(await createReferralCode(callerUid(req), req.body || {}));
+  } catch (err: any) {
+    referralAdminFail(res, err, 'Failed to create referral code.');
+  }
+}
+
+export async function adminChangeReferralCode(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    res.json(await changeReferralCode(callerUid(req), req.params.code, req.body || {}));
+  } catch (err: any) {
+    referralAdminFail(res, err, 'Failed to change referral code.');
+  }
+}
+
+export async function adminExportReferralCodes(req: AuthenticatedRequest, res: Response): Promise<void> {
+  try {
+    const csv = await exportReferralCodesCsv(callerUid(req));
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="referral-codes.csv"');
+    res.send(csv);
+  } catch (err: any) {
+    referralAdminFail(res, err, 'Failed to export referral codes.');
   }
 }

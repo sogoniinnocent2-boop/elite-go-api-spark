@@ -39,6 +39,7 @@ import {
   adminGetIntelligence,
   adminVaultList,
   adminVaultReview,
+  adminBenefitsPatch,
   adminBenefitsUpsert,
   adminMembershipRule,
   adminFairnessPatch,
@@ -89,6 +90,7 @@ router.post('/admin/vault/:driverUid/:slot/review', authenticate, expansionAdmin
 router.post('/admin/vault/reviews/:driverUid/:slot', authenticate, expansionAdmin, adminVaultReview);
 router.post('/admin/benefits', authenticate, expansionAdmin, adminBenefitsUpsert);
 router.post('/admin/benefits/providers', authenticate, expansionAdmin, adminBenefitsUpsert);
+router.patch('/admin/benefits/providers/:providerId', authenticate, expansionAdmin, adminBenefitsPatch);
 router.get('/admin/benefits/providers', authenticate, expansionAdmin, getBenefits);
 router.post('/admin/membership/rules', authenticate, expansionAdmin, adminMembershipRule);
 router.get('/admin/driver-club', authenticate, expansionAdmin, adminDriverClubConfigGet);

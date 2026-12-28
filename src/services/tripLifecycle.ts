@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { db } from '../config/firebase';
 import {
   notifyTripRequested,
@@ -2285,13 +2285,17 @@ export async function setBackupDriverEligible(tripId: string, backupDriverUid: s
 }
 
 /** Promote standby backup to primary after primary cancelled (authoritative single assignment). */
-export async function promoteBackupDriver(tripId: string) {
+export async function promoteBackupDriver(tripId: string, requesterUid?: string) {
+  if (requesterUid) await assertApprovedOnlineDriver(requesterUid);
   return db.runTransaction(async (tx) => {
     const ref = db.collection('trips').doc(tripId);
     const snap = await tx.get(ref);
     if (!snap.exists) throw new Error('NOT_FOUND: Trip not found.');
     const data = snap.data()!;
     const backup = data.backupDriverUid;
+    if (requesterUid && backup !== requesterUid) {
+      throw new Error('PERMISSION_DENIED: Only the standby backup driver can take this booking.');
+    }
     if (!backup || data.backupStatus !== 'STANDBY') {
       throw new Error('FAILED_PRECONDITION: No standby backup to promote.');
     }
@@ -2527,6 +2531,12 @@ export async function confirmCashCollection(tripId: string, driverUid: string) {
   const already =
     String(data.paymentStatus || '').toUpperCase() === 'CASH_COLLECTED' || data.cashCollectedAt != null;
   if (already) {
+    await creditPassengerReferralAfterCashCollection(tripId, {
+      ...data,
+      status: 'COMPLETED',
+      paymentMethod: 'CASH',
+      paymentStatus: 'CASH_COLLECTED',
+    });
     return {
       success: true,
       tripId,
@@ -2574,6 +2584,14 @@ export async function confirmCashCollection(tripId: string, driverUid: string) {
     /* audit best-effort */
   }
 
+  await creditPassengerReferralAfterCashCollection(tripId, {
+    ...data,
+    status: 'COMPLETED',
+    paymentMethod: 'CASH',
+    paymentStatus: 'CASH_COLLECTED',
+    cashCollectedAt: now,
+  });
+
   return {
     success: true,
     tripId,
@@ -2584,6 +2602,27 @@ export async function confirmCashCollection(tripId: string, driverUid: string) {
     collectedLive: false,
     note: 'Driver confirmed cash collection. This is not a card capture and not live electronic settlement.',
   };
+}
+
+async function creditPassengerReferralAfterCashCollection(
+  tripId: string,
+  trip: Record<string, unknown>
+): Promise<void> {
+  const passengerUid = String(trip.passengerUid || '');
+  if (!passengerUid) return;
+  try {
+    const { processPassengerReferralMilestone } = await import('./growth/growthProgramService');
+    await processPassengerReferralMilestone({
+      tripId,
+      passengerUid,
+      finalFareCents: typeof trip.finalFareCents === 'number' ? trip.finalFareCents : 0,
+      paymentMethod: 'CASH',
+      paymentProvider: null,
+      trip: trip as Record<string, any>,
+    });
+  } catch {
+    /* Cash confirmation must not fail because a referral reward is unavailable. */
+  }
 }
 
 /** Driver confirms a cash tip was collected — then writes idempotent TIP_CREDIT (CASH). */
@@ -3683,11 +3722,34 @@ export async function getTripForRequester(tripId: string, requesterUid: string) 
     increasedOfferZar: currentOffer + 10,
     hasAcceptedDriver: !!data.driverUid,
   });
+  const live = ['ACCEPTED', 'ARRIVED', 'IN_PROGRESS'].includes(String(data.status));
+  const loc = live ? data.driverLocation : null;
+  let driver: Record<string, unknown> | null = null;
+  if (isPassenger && data.driverUid) {
+    const d = (await db.collection('users').doc(data.driverUid).get()).data();
+    if (d) {
+      const v = d.vehicleInfo || {};
+      driver = {
+        displayName: String(d.fullName || d.displayName || 'Elite Go Driver').trim().split(/\s+/)[0],
+        vehicle: {
+          make: v.make ?? null,
+          model: v.model ?? null,
+          color: v.color ?? null,
+          registrationNumber: v.registrationNumber ?? null,
+        },
+      };
+    }
+  }
   return {
     tripId: id,
     status: data.status ?? null,
     passengerUid: data.passengerUid ?? null,
     driverUid: data.driverUid ?? null,
+    driver,
+    driverLocation:
+      loc && Number.isFinite(loc.latitude) && Number.isFinite(loc.longitude)
+        ? { latitude: loc.latitude, longitude: loc.longitude, updatedAt: loc.updatedAt ?? null }
+        : null,
     bookingProduct,
     rideProduct: data.rideProduct ?? null,
     serviceType: data.serviceType ?? null,

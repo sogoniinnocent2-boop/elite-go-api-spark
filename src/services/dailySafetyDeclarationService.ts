@@ -1,5 +1,5 @@
 import { db } from '../config/firebase';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { todayJohannesburg } from '../validation/identity';
 import type { EligibilityReason } from './driverOnlineEligibility';
 

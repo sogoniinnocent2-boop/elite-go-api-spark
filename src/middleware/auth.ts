@@ -1,9 +1,21 @@
 import { Request, Response, NextFunction } from 'express';
 import { admin } from '../config/firebase';
+import type { DecodedIdToken } from 'firebase-admin/auth';
+import { isPostgresBackend } from '../db/backendMode';
 
 export interface AuthenticatedRequest extends Request {
-  user?: admin.auth.DecodedIdToken;
+  user?: DecodedIdToken;
   uid?: string;
+}
+
+const FIXTURE_WRITES = new Set(['/api/v1/data/get', '/api/v1/data/query', '/api/v1/auth/sessions/revoke-all']);
+
+function fixtureRequestAllowed(req: Request): boolean {
+  const path = req.originalUrl.split('?')[0];
+  // Test accounts never open other people's identity evidence.
+  if (/\/admin\/.*\/file\/?$/.test(path) || path.includes('/identity-challenges/')) return false;
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return true;
+  return FIXTURE_WRITES.has(path) || (req.method === 'DELETE' && path.startsWith('/api/v1/auth/sessions/'));
 }
 
 export async function authenticate(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
@@ -24,16 +36,37 @@ export async function authenticate(req: AuthenticatedRequest, res: Response, nex
         auth_time: Math.floor(Date.now() / 1000),
         // Test-only default: existing suites simulate a verified mailbox. Unverified cases set x-mock-email-unverified.
         email_verified: req.headers['x-mock-email-unverified'] !== '1',
-      } as admin.auth.DecodedIdToken;
+      } as DecodedIdToken;
       req.uid = uid;
       return next();
     }
 
     const decodedToken = await admin.auth().verifyIdToken(token);
+    if ((decodedToken as any).staging_test_account === true && !fixtureRequestAllowed(req)) {
+      res.status(403).json({
+        error: 'Staging test accounts can explore dashboards only. Bookings, trips, payments and changes are disabled.',
+        code: 'STAGING_TEST_READ_ONLY',
+      });
+      return;
+    }
     req.user = decodedToken;
     req.uid = decodedToken.uid;
     next();
   } catch (error: any) {
+    if (isPostgresBackend()) {
+      const code = String(error?.code || '');
+      if (code === 'auth/id-token-expired') {
+        res.status(401).json({ error: 'Your session needs to be refreshed.', code: 'TOKEN_EXPIRED' });
+      } else if (code === 'auth/id-token-revoked' || code === 'auth/user-disabled') {
+        res.status(401).json({ error: 'Your session has ended. Please sign in again.', code: 'SESSION_REVOKED' });
+      } else if (code.startsWith('auth/')) {
+        res.status(401).json({ error: 'Unauthenticated: Invalid access token.', code: 'INVALID_ID_TOKEN' });
+      } else {
+        console.error('[auth] Session verification failed:', error?.message || 'unknown');
+        res.status(503).json({ error: 'Sign-in could not be checked right now. Try again.', code: 'AUTH_UNAVAILABLE' });
+      }
+      return;
+    }
     const message = error?.message || '';
     const expectedProject =
       process.env.FIREBASE_PROJECT_ID || 'szengo-3c533';

@@ -109,10 +109,11 @@ export function isAllowedDriverDocumentPath(uid: string, path: unknown): boolean
   return value.length <= 240;
 }
 
-export type DeliveryClassification = 'SENT' | 'QUEUED' | 'DRY_RUN' | 'FAILED' | 'UNAVAILABLE';
+export type DeliveryClassification = 'SENT' | 'SMTP_ACCEPTED' | 'QUEUED' | 'DRY_RUN' | 'FAILED' | 'UNAVAILABLE';
 
 /**
- * Honest delivery classification. SENT only when a live provider accepted the message.
+ * Honest delivery classification. SENT only when inbox delivery is confirmed.
+ * SMTP_ACCEPTED means the mail server accepted the message. It is not inbox delivery.
  * Dry-run, console, and unconfigured providers are never reported as sent.
  */
 export function classifyDeliveryStatus(input: {
@@ -141,13 +142,10 @@ export function classifyDeliveryStatus(input: {
   if (status === 'FAILED' || status === 'BOUNCED' || status === 'SUPPRESSED') return 'FAILED';
   if (provider.includes('dev-console') || evidence.includes('DEV_CONSOLE')) return 'QUEUED';
   if (status === 'QUEUED' || status === 'SENDING' || status === 'RETRY_PENDING' || status === 'UNKNOWN') return 'QUEUED';
-  if (
-    status === 'ACCEPTED' ||
-    status === 'SMTP_ACCEPTED' ||
-    status === 'SENT' ||
-    status === 'DELIVERED' ||
-    status === 'DELIVERY_CONFIRMED'
-  ) {
+  if (status === 'ACCEPTED' || status === 'SMTP_ACCEPTED') {
+    return 'SMTP_ACCEPTED';
+  }
+  if (status === 'SENT' || status === 'DELIVERED' || status === 'DELIVERY_CONFIRMED') {
     return 'SENT';
   }
   return 'UNAVAILABLE';

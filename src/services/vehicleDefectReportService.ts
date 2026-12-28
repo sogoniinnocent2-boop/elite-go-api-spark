@@ -4,7 +4,7 @@
  * Serious defects flag the driver vehicle for temporary review (does not silently auto-reinstate).
  */
 import crypto from 'crypto';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { db } from '../config/firebase';
 import { createSafetyLinkedSupportCase } from '../safety/safetyReportService';
 

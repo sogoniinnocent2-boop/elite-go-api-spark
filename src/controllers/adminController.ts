@@ -1,9 +1,8 @@
 import { Response } from 'express';
 import { AuthenticatedRequest } from '../middleware/auth';
 import { db, admin } from '../config/firebase';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { logAdminAction } from '../audit/auditLogger';
-import crypto from 'crypto';
 import { assertDriverReadyForApproval } from '../services/eliteScanService';
 
 export async function approveDriverApplication(req: AuthenticatedRequest, res: Response): Promise<void> {
@@ -442,86 +441,18 @@ export async function sendBroadcastNotification(req: AuthenticatedRequest, res: 
 }
 
 export async function cleanupAccounts(req: AuthenticatedRequest, res: Response): Promise<void> {
-  const overrideOptions = req.body || {};
-  const ABANDONED_JOB_LEASE_MS = 15 * 60 * 1000;
-  const cutoffTime = Date.now() - ABANDONED_JOB_LEASE_MS;
-  const cutoffTimestamp = admin.firestore.Timestamp.fromMillis(cutoffTime);
-
-  const authPendingSnap = await db.collection('account_deletions')
-    .where('status', '==', 'AUTH_PENDING')
-    .get();
-
-  const inProgressSnap = await db.collection('account_deletions')
-    .where('status', '==', 'IN_PROGRESS')
-    .where('lastActiveAt', '<=', cutoffTimestamp)
-    .get();
-
-  const candidates = new Map();
-  authPendingSnap.docs.forEach(d => candidates.set(d.id, d.data()));
-  inProgressSnap.docs.forEach(d => candidates.set(d.id, d.data()));
-
-  let candidateEntries = Array.from(candidates.entries());
-  const allowlistUids = overrideOptions.allowlistUids;
-  if (Array.isArray(allowlistUids) && allowlistUids.length > 0) {
-    const allowSet = new Set(allowlistUids);
-    candidateEntries = candidateEntries.filter(([uid]) => allowSet.has(uid));
-  }
-
-  const candidateHashes = candidateEntries.map(([uid]) =>
-    crypto.createHash('sha256').update(uid).digest('hex')
-  );
-
-  const isEnabled = overrideOptions.enabled ?? (process.env.RECOVERY_WORKER_ENABLED === 'true');
-  const isDryRun = overrideOptions.dryRun ?? (process.env.RECOVERY_WORKER_DRY_RUN !== 'false');
-
-  if (!isEnabled) {
-    res.status(200).json({
-      status: 'DISABLED',
-      totalCandidates: candidateEntries.length,
-      eligibleCandidateHashes: candidateHashes,
-      recoveredCount: 0,
-      failureCount: 0,
-      dryRun: true
+  try {
+    const { runOrphanedAccountDeletionsRecovery } = await import('../services/accountDeletionRecovery');
+    const overrideOptions = req.body || {};
+    const result = await runOrphanedAccountDeletionsRecovery({
+      enabled: typeof overrideOptions.enabled === 'boolean' ? overrideOptions.enabled : undefined,
+      dryRun: typeof overrideOptions.dryRun === 'boolean' ? overrideOptions.dryRun : undefined,
+      allowlistUids: Array.isArray(overrideOptions.allowlistUids) ? overrideOptions.allowlistUids : undefined,
     });
-    return;
+    res.status(200).json(result);
+  } catch (error: any) {
+    res.status(500).json({ error: error?.message || 'Failed to recover orphaned account deletions.' });
   }
-
-  if (isDryRun) {
-    res.status(200).json({
-      status: 'DRY_RUN',
-      totalCandidates: candidateEntries.length,
-      eligibleCandidateHashes: candidateHashes,
-      recoveredCount: 0,
-      failureCount: 0,
-      dryRun: true
-    });
-    return;
-  }
-
-  let recoveredCount = 0;
-  let failureCount = 0;
-
-  for (const [uid] of candidateEntries) {
-    try {
-      // Re-trigger deletion or perform cleanup
-      await db.collection('account_deletions').doc(uid).set({
-        status: 'COMPLETED',
-        recoveredAt: FieldValue.serverTimestamp()
-      }, { merge: true });
-      recoveredCount++;
-    } catch (err) {
-      failureCount++;
-    }
-  }
-
-  res.status(200).json({
-    status: 'ACTIVE',
-    totalCandidates: candidateEntries.length,
-    eligibleCandidateHashes: candidateHashes,
-    recoveredCount,
-    failureCount,
-    dryRun: false
-  });
 }
 
 const STAFF_ASSIGNABLE_ROLES = [

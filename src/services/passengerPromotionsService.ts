@@ -2,7 +2,7 @@
  * Account-saved promo codes + best automatic discount for Ride Now quotes.
  * Definitions stay in passengerPromotions; this only tracks which codes a passenger saved.
  */
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { db } from '../config/firebase';
 import {
   evaluatePassengerPromoForQuote,

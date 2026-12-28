@@ -20,7 +20,7 @@
  * Trip revenue split (R0.50 token fee, commission, driver net) is NOT computed here — it stays in the
  * single trip financial engine (tripFinancials.computeTripFinancials). This module only moves wallet value.
  */
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../../db/firestoreCompat';
 import { db } from '../../config/firebase';
 import { TOKEN_VALUE_CENTS, MAX_TOKENS_PER_PURCHASE } from '../pricing/tokenEconomics';
 import { initializePaystackTransaction, newPaystackReference } from '../../platform/paystackProvider';

@@ -216,7 +216,10 @@ export async function verifyCollection(req: AuthenticatedRequest, res: Response)
 
 export async function collectedEliteSend(req: AuthenticatedRequest, res: Response) {
   try {
-    res.status(200).json(await svc.markCollected(req.params.id, req.uid!));
+    const result = await svc.markCollected(req.params.id, req.uid!);
+    const { dispatchEliteSendStatus } = await import('../services/emailDispatch');
+    dispatchEliteSendStatus(result as Record<string, any>, 'PARCEL_PICKUP');
+    res.status(200).json(result);
   } catch (e: any) {
     mapError(e, res);
   }
@@ -224,7 +227,10 @@ export async function collectedEliteSend(req: AuthenticatedRequest, res: Respons
 
 export async function inTransitEliteSend(req: AuthenticatedRequest, res: Response) {
   try {
-    res.status(200).json(await svc.markInTransit(req.params.id, req.uid!));
+    const result = await svc.markInTransit(req.params.id, req.uid!);
+    const { dispatchEliteSendStatus } = await import('../services/emailDispatch');
+    dispatchEliteSendStatus(result as Record<string, any>, 'PARCEL_TRACKING');
+    res.status(200).json(result);
   } catch (e: any) {
     mapError(e, res);
   }
@@ -250,7 +256,10 @@ export async function verifyDelivery(req: AuthenticatedRequest, res: Response) {
 
 export async function completeEliteSend(req: AuthenticatedRequest, res: Response) {
   try {
-    res.status(200).json(await svc.completeDelivery(req.params.id, req.uid!, req.body?.proof));
+    const result = await svc.completeDelivery(req.params.id, req.uid!, req.body?.proof);
+    const { dispatchEliteSendStatus } = await import('../services/emailDispatch');
+    dispatchEliteSendStatus(result as Record<string, any>, 'PARCEL_DELIVERY');
+    res.status(200).json(result);
   } catch (e: any) {
     mapError(e, res);
   }

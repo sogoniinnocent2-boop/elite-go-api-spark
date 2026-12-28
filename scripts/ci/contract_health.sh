@@ -11,7 +11,11 @@ required = ["status", "environment", "projectId", "liveChargingEnabled", "paymen
 missing = [k for k in required if k not in h]
 if missing:
     raise SystemExit(f"FAIL: health contract missing {missing}")
-if h["environment"] != "STAGING" or h["projectId"] != "elitego-staging":
+if h.get("dataBackend") == "POSTGRESQL":
+    db = h.get("database") or {}
+    if h["environment"] != "STAGING" or not db.get("connected") or not db.get("migrationVersion"):
+        raise SystemExit("FAIL: staging PostgreSQL backend is not healthy")
+elif h["environment"] != "STAGING" or h["projectId"] != "elitego-staging":
     raise SystemExit(f"FAIL: health identity {h.get('environment')} {h.get('projectId')}")
 if h["liveChargingEnabled"] is not False:
     raise SystemExit("FAIL: live charging is not off")

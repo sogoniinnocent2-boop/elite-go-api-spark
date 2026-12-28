@@ -82,6 +82,12 @@ export async function loadDriverMediaBytes(
     objectPath = slash >= 0 ? withoutScheme.slice(slash + 1) : withoutScheme;
   }
 
+  const { readDriverDocumentMedia } = await import('./driverDocumentMediaStore');
+  const railway = await readDriverDocumentMedia(objectPath);
+  if (railway) {
+    return { bytes: railway.bytes, contentType: railway.contentType, storagePath: objectPath };
+  }
+
   try {
     const projectId = process.env.FIREBASE_PROJECT_ID || 'szengo-3c533';
     const bucketName =

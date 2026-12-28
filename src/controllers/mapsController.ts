@@ -162,3 +162,18 @@ export async function routeDriving(req: AuthenticatedRequest, res: Response) {
     mapErr(e, res);
   }
 }
+
+export async function listVerifiedPickupPoints(_req: AuthenticatedRequest, res: Response) {
+  try {
+    const { listPassengerVerifiedPickupPoints } = await import('../services/maps/verifiedPickupCatalogue');
+    const points = await listPassengerVerifiedPickupPoints();
+    res.status(200).json({
+      points,
+      verifiedOnly: true,
+      inventsEntrances: false,
+      message: points.length ? null : 'No verified pickup entrances are published yet. Search the venue, then confirm a pin.',
+    });
+  } catch {
+    res.status(503).json({ error: 'Verified pickup points are unavailable right now.' });
+  }
+}

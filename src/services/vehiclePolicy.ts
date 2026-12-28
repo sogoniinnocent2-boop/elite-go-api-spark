@@ -12,11 +12,24 @@ import { db } from '../config/firebase';
 
 export const DEFAULT_MIN_VEHICLE_YEAR = 2006;
 
+/** Taxi vehicles must be model year 2010 or newer. Config may only raise this floor. */
+export const DEFAULT_MIN_TAXI_VEHICLE_YEAR = 2010;
+
+export function coerceMinTaxiVehicleYear(raw: unknown): number {
+  const parsed = Number.parseInt(String(raw ?? '').trim(), 10);
+  const current = new Date().getFullYear() + 1;
+  if (!Number.isFinite(parsed) || parsed < DEFAULT_MIN_TAXI_VEHICLE_YEAR || parsed > current) {
+    return DEFAULT_MIN_TAXI_VEHICLE_YEAR;
+  }
+  return parsed;
+}
+
 /** Alias for callers that still import MIN_VEHICLE_YEAR — same as the code default, not live Firestore config. */
 export const MIN_VEHICLE_YEAR = DEFAULT_MIN_VEHICLE_YEAR;
 
 export interface VehiclePolicyConfig {
   minVehicleYear: number;
+  minTaxiVehicleYear: number;
   /**
    * When true, vehicle insurance is mandatory unless a driver vehicle explicitly sets
    * vehicleInfo.insuranceRequired = false. Default false — insurance is opt-in mandatory.
@@ -73,6 +86,7 @@ export async function getVehiclePolicyConfig(): Promise<VehiclePolicyConfig> {
   const data = snap.data() ?? {};
   return {
     minVehicleYear: coerceMinVehicleYear(data.minVehicleYear ?? DEFAULT_MIN_VEHICLE_YEAR),
+    minTaxiVehicleYear: coerceMinTaxiVehicleYear(data.minTaxiVehicleYear),
     insuranceRequiredDefault: coerceInsuranceRequiredDefault(data.insuranceRequiredDefault),
     updatedAt: typeof data.updatedAt === 'number' ? data.updatedAt : undefined,
     updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : undefined,
@@ -81,7 +95,7 @@ export async function getVehiclePolicyConfig(): Promise<VehiclePolicyConfig> {
 }
 
 export async function setVehiclePolicyConfig(
-  patch: { minVehicleYear?: number; insuranceRequiredDefault?: boolean; reason?: string },
+  patch: { minVehicleYear?: number; minTaxiVehicleYear?: number; insuranceRequiredDefault?: boolean; reason?: string },
   adminUid: string
 ): Promise<VehiclePolicyConfig> {
   const next: Record<string, unknown> = {
@@ -93,6 +107,12 @@ export async function setVehiclePolicyConfig(
       throw Object.assign(new Error('minVehicleYear must be an integer.'), { status: 400 });
     }
     next.minVehicleYear = coerceMinVehicleYear(patch.minVehicleYear);
+  }
+  if (patch.minTaxiVehicleYear !== undefined) {
+    if (!Number.isInteger(patch.minTaxiVehicleYear) || patch.minTaxiVehicleYear < DEFAULT_MIN_TAXI_VEHICLE_YEAR) {
+      throw Object.assign(new Error(`minTaxiVehicleYear must be an integer of at least ${DEFAULT_MIN_TAXI_VEHICLE_YEAR}.`), { status: 400 });
+    }
+    next.minTaxiVehicleYear = coerceMinTaxiVehicleYear(patch.minTaxiVehicleYear);
   }
   if (patch.insuranceRequiredDefault !== undefined) {
     next.insuranceRequiredDefault = patch.insuranceRequiredDefault === true;
@@ -259,14 +279,18 @@ export function assertVehicleMatrixAllowsRole(params: {
   role: unknown;
   vehicleInfo: Record<string, unknown> | null | undefined;
   minVehicleYear?: number;
+  minTaxiVehicleYear?: number;
 }): {
   audience: VehicleRoleAudience;
   vehicleClass: VehicleServiceClass;
   driverEligible: boolean;
   taxiEligible: boolean;
 } {
-  const minYear = params.minVehicleYear ?? DEFAULT_MIN_VEHICLE_YEAR;
   const audience = resolveVehicleRoleAudience(params.role);
+  const minYear =
+    audience === 'TAXI'
+      ? coerceMinTaxiVehicleYear(params.minTaxiVehicleYear)
+      : params.minVehicleYear ?? DEFAULT_MIN_VEHICLE_YEAR;
   const vehicleClass = classifyVehicleClass(params.vehicleInfo);
   const eligibility = vehicleEligibilityForService(vehicleClass);
   const yearBlock = vehicleYearBlocksOnline(
@@ -301,4 +325,45 @@ export function assertVehicleMatrixAllowsRole(params: {
     driverEligible: eligibility.driverEligible,
     taxiEligible: eligibility.taxiEligible,
   };
+}
+export async function resolveMinTaxiVehicleYear(): Promise<number> {
+  try {
+    return (await getVehiclePolicyConfig()).minTaxiVehicleYear;
+  } catch {
+    return DEFAULT_MIN_TAXI_VEHICLE_YEAR;
+  }
+}
+
+/**
+ * Authoritative Taxi vehicle check. Seating capacity decides the class; a declared
+ * class label cannot turn a small car into a taxi.
+ */
+export function evaluateTaxiVehicle(
+  vehicle: { year?: unknown; capacity?: unknown; makeModel?: unknown },
+  minYear: number = DEFAULT_MIN_TAXI_VEHICLE_YEAR
+): { eligible: boolean; code: string; message: string; vehicleClass: VehicleServiceClass; manualReview: boolean } {
+  const floor = coerceMinTaxiVehicleYear(minYear);
+  const seats = Number(vehicle.capacity);
+  const vehicleClass = classifyVehicleClass({ capacity: seats });
+  const year = parseVehicleYear(vehicle.year);
+  const fail = (code: string, message: string) => ({ eligible: false, code, message, vehicleClass, manualReview: false });
+  if (year == null || year > new Date().getFullYear() + 1) {
+    return fail('VEHICLE_YEAR_INVALID', 'Enter a valid four-digit vehicle model year.');
+  }
+  if (year < floor) {
+    return fail('VEHICLE_YEAR_INELIGIBLE', `This vehicle (model year ${year}) is below the minimum Taxi model year of ${floor}.`);
+  }
+  if (!vehicleEligibilityForService(vehicleClass).taxiEligible) {
+    if (/quantum|minibus|kombi/i.test(String(vehicle.makeModel || ''))) {
+      return {
+        eligible: false,
+        code: 'VEHICLE_CLASS_REVIEW',
+        message: 'The declared minibus has five or fewer seats. Correct the seating capacity before this vehicle can operate.',
+        vehicleClass,
+        manualReview: true,
+      };
+    }
+    return fail('VEHICLE_MATRIX_TAXI_BLOCKED', 'Small passenger cars are not accepted in the Taxi category.');
+  }
+  return { eligible: true, code: 'ELIGIBLE', message: 'Vehicle meets the Taxi year and class rules.', vehicleClass, manualReview: false };
 }

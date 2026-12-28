@@ -1,9 +1,9 @@
 import { db } from '../config/firebase';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { logAdminAction } from '../audit/auditLogger';
 import { sendNotificationToUser } from './notificationService';
 import { upsertDocumentRegistryEntry } from './eliteShieldService';
-import { assertVehicleMatrixAllowsRole, resolveMinVehicleYear } from './vehiclePolicy';
+import { assertVehicleMatrixAllowsRole, resolveMinTaxiVehicleYear, resolveMinVehicleYear } from './vehiclePolicy';
 import {
   assertCanApproveWithCriticalFailures,
   normalizeCriticalFailures,
@@ -186,10 +186,12 @@ export async function decideEliteScan(params: {
   let matrixMeta: ReturnType<typeof assertVehicleMatrixAllowsRole> | null = null;
   if (params.decision === 'APPROVED') {
     const minVehicleYear = await resolveMinVehicleYear();
+    const minTaxiVehicleYear = await resolveMinTaxiVehicleYear();
     matrixMeta = assertVehicleMatrixAllowsRole({
       role: userData.role || scan.role || 'DRIVER',
       vehicleInfo,
       minVehicleYear,
+      minTaxiVehicleYear,
     });
   }
 

@@ -1,3 +1,4 @@
+import type { MulticastMessage } from 'firebase-admin/messaging';
 /**
  * Elite Go — Notification Service (Stage 5)
  *
@@ -11,7 +12,7 @@
  */
 
 import { admin, db } from '../config/firebase';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import crypto from 'crypto';
 import { channelForEvent, categoryForEvent, screenHintForEvent } from './alertChannels';
 import { evaluateNotificationGate, getNotificationPreferences, nextQuietHoursEndMs } from './notificationPreferences';
@@ -426,7 +427,7 @@ async function sendNotificationToUserInternal(
       return 'NO_TOKENS';
     }
 
-    const message: admin.messaging.MulticastMessage = {
+    const message: MulticastMessage = {
       tokens,
       notification: silent
         ? undefined

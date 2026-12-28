@@ -511,10 +511,16 @@ export async function emailStatementToDriver(
       },
     ],
     idempotencyKey: `STMT-EMAIL-${stmt.statementId}`,
+    mailbox: 'drivers',
     metadata: {
       statementId: stmt.statementId,
       driverUid: stmt.driverUid,
       type: stmt.type,
+      mailbox: 'drivers',
+      from: 'drivers@elitego.co.za',
+      audience: 'DRIVER',
+      eventType: 'DRIVER_STATEMENT',
+      recipientUid: stmt.driverUid,
     },
   });
 

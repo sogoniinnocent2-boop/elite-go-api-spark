@@ -4,6 +4,7 @@
  */
 import tls from 'tls';
 import { smtpHost, smtpPort, smtpSecure } from './smtpMailboxes';
+import { recordSmtpTransportResult } from './smtpReachability';
 
 export interface SmtpAttachment {
   filename: string;
@@ -197,6 +198,7 @@ export async function sendSmtpMail(input: SmtpSendInput): Promise<SmtpSendResult
     if (accepted.code !== 250) {
       return { accepted: false, messageId: null, evidence: `SMTP_${accepted.code}`, errorMessage: 'SMTP server did not accept the message.', retryable: accepted.code >= 400 };
     }
+    recordSmtpTransportResult('SMTP_250_ACCEPTED');
     return {
       accepted: true,
       messageId,
@@ -208,10 +210,12 @@ export async function sendSmtpMail(input: SmtpSendInput): Promise<SmtpSendResult
     const message = err instanceof Error ? err.message : 'SMTP_ERROR';
     const timeout = message.includes('TIMEOUT');
     const cert = /certificate|CERT|UNABLE_TO_VERIFY/i.test(message);
+    const evidence = timeout ? 'SMTP_TIMEOUT' : cert ? 'SMTP_TLS_CERT_FAILED' : 'SMTP_NETWORK_ERROR';
+    recordSmtpTransportResult(evidence);
     return {
       accepted: false,
       messageId: null,
-      evidence: timeout ? 'SMTP_TIMEOUT' : cert ? 'SMTP_TLS_CERT_FAILED' : 'SMTP_NETWORK_ERROR',
+      evidence,
       errorMessage: timeout ? 'SMTP connection timed out.' : cert ? 'SMTP TLS certificate validation failed.' : 'SMTP network error.',
       retryable: !cert,
     };
@@ -222,13 +226,75 @@ export async function sendSmtpMail(input: SmtpSendInput): Promise<SmtpSendResult
 }
 
 export async function probeSmtpMailbox(user: string, pass: string): Promise<SmtpSendResult> {
-  return sendSmtpMail({
-    user,
-    pass,
-    from: user,
-    to: user,
-    subject: 'Elite Go SMTP probe',
-    textBody: 'SMTP authentication probe. This probe is not used for live delivery tests.',
-    timeoutMs: 12_000,
-  });
+  const timeoutMs = 12_000;
+  const host = smtpHost();
+  const port = smtpPort();
+  if (!smtpSecure() || port !== 465) {
+    return {
+      accepted: false,
+      messageId: null,
+      evidence: 'SMTP_TLS_REQUIRED',
+      errorMessage: 'Elite Go SMTP requires implicit TLS on port 465.',
+      retryable: false,
+    };
+  }
+  let socket: tls.TLSSocket | null = null;
+  try {
+    socket = await new Promise<tls.TLSSocket>((resolve, reject) => {
+      const client = tls.connect(
+        { host, port, servername: host, rejectUnauthorized: true },
+        () => resolve(client)
+      );
+      client.setTimeout(timeoutMs, () => {
+        client.destroy();
+        reject(new Error('SMTP_TIMEOUT'));
+      });
+      client.once('error', reject);
+    });
+    const greeting = await readResponse(socket, timeoutMs);
+    if (greeting.code !== 220) {
+      return { accepted: false, messageId: null, evidence: `SMTP_${greeting.code}`, errorMessage: 'SMTP greeting failed.', retryable: true };
+    }
+    const ehlo = await command(socket, 'EHLO elitego.co.za', timeoutMs);
+    if (ehlo.code !== 250) {
+      return { accepted: false, messageId: null, evidence: `SMTP_${ehlo.code}`, errorMessage: 'SMTP EHLO failed.', retryable: true };
+    }
+    const auth = await command(socket, 'AUTH LOGIN', timeoutMs);
+    if (auth.code !== 334) {
+      return { accepted: false, messageId: null, evidence: `SMTP_${auth.code}`, errorMessage: 'SMTP AUTH LOGIN was refused.', retryable: false };
+    }
+    const userResp = await command(socket, Buffer.from(user, 'utf8').toString('base64'), timeoutMs);
+    if (userResp.code !== 334) {
+      return { accepted: false, messageId: null, evidence: `SMTP_${userResp.code}`, errorMessage: 'SMTP username was rejected.', retryable: false };
+    }
+    const passResp = await command(socket, Buffer.from(pass, 'utf8').toString('base64'), timeoutMs);
+    await command(socket, 'QUIT', timeoutMs).catch(() => undefined);
+    if (passResp.code !== 235) {
+      return { accepted: false, messageId: null, evidence: `SMTP_${passResp.code}`, errorMessage: 'SMTP authentication failed.', retryable: false };
+    }
+    recordSmtpTransportResult('SMTP_235_AUTHENTICATED');
+    return {
+      accepted: true,
+      messageId: null,
+      evidence: 'SMTP_235_AUTHENTICATED',
+      errorMessage: null,
+      retryable: false,
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'SMTP_ERROR';
+    const timeout = message.includes('TIMEOUT');
+    const cert = /certificate|CERT|UNABLE_TO_VERIFY/i.test(message);
+    const evidence = timeout ? 'SMTP_TIMEOUT' : cert ? 'SMTP_TLS_CERT_FAILED' : 'SMTP_NETWORK_ERROR';
+    recordSmtpTransportResult(evidence);
+    return {
+      accepted: false,
+      messageId: null,
+      evidence,
+      errorMessage: timeout ? 'SMTP connection timed out.' : cert ? 'SMTP TLS certificate validation failed.' : 'SMTP network error.',
+      retryable: !cert,
+    };
+  } finally {
+    socket?.end();
+    socket?.destroy();
+  }
 }

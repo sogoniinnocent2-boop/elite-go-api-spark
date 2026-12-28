@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import { FieldValue, type Query } from 'firebase-admin/firestore';
+import { FieldValue, type Query } from '../db/firestoreCompat';
 import { db } from '../config/firebase';
 import { AuthenticatedRequest } from '../middleware/auth';
 import { assertActiveAdmin, assertIsDriver } from '../middleware/roles';
@@ -137,10 +137,11 @@ export async function postHeartbeat(req: Request, res: Response) {
         if (dueForRecheck) {
           try {
             const { loadTrustedEmailState } = await import('../services/emailVerificationService');
+            const { emailVerificationSatisfied } = await import('../services/emailVerificationPolicy');
             // Pass the authenticated request so test mock tokens resolve the same trusted email
-            // state as other protected routes. Production still reads Firebase Auth.
+            // state as other protected routes. Production still reads the auth store.
             const emailState = await loadTrustedEmailState(driverUid, req as AuthenticatedRequest);
-            if (!emailState.emailVerified) {
+            if (!emailVerificationSatisfied(emailState)) {
               res.status(403).json({
                 error:
                   'Verify your email address before going online. Email verification cannot be skipped, and Elite Go will not treat an unverified mailbox as verified.',
@@ -747,6 +748,87 @@ export async function adminListDocumentReviews(req: Request, res: Response) {
 
 const DOCUMENT_REVIEWER_ROLES = ['SUPER_ADMIN', 'OPERATIONS_ADMIN', 'SAFETY_OFFICER'];
 
+function resolveAdminDocumentPath(driver: Record<string, any>, doc?: string, path?: string): string | null {
+  if (doc === 'licence') return String(driver.licenceInfo?.licenceDocumentPath || '') || null;
+  if (doc === 'prdp') return String(driver.licenceInfo?.prdpDocumentPath || '') || null;
+  if (doc === 'vehicle') {
+    return (
+      String(driver.vehicleInfo?.licenceDiscPath || driver.documentReview?.vehicle?.storagePath || '') || null
+    );
+  }
+  const requested = String(path || '').trim();
+  return requested || null;
+}
+
+export async function adminGetDocumentFile(req: Request, res: Response) {
+  const adminUid = uid(req);
+  if (!adminUid || !(await assertActiveAdmin(adminUid, DOCUMENT_REVIEWER_ROLES))) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+  const driverUid = String(req.params.driverUid || '');
+  try {
+    const snap = await db.collection('users').doc(driverUid).get();
+    if (!snap.exists) {
+      res.status(404).json({ error: 'Driver not found.' });
+      return;
+    }
+    const driver = snap.data() || {};
+    const storagePath = resolveAdminDocumentPath(
+      driver,
+      req.query?.doc != null ? String(req.query.doc) : undefined,
+      req.query?.path != null ? String(req.query.path) : undefined
+    );
+    const { isAllowedDriverDocumentPath } = await import('../services/registrationPolicy');
+    if (!storagePath || !isAllowedDriverDocumentPath(driverUid, storagePath)) {
+      res.status(400).json({ error: 'Document path is not allowed.' });
+      return;
+    }
+    const { readDriverDocumentMedia } = await import('../services/driverDocumentMediaStore');
+    const railway = await readDriverDocumentMedia(storagePath);
+    if (railway) {
+      const { logAdminAction } = await import('../audit/auditLogger');
+      await logAdminAction(adminUid, 'DRIVER_DOCUMENT_FILE_VIEW', 'users', driverUid, {
+        storagePath,
+      });
+      res.setHeader('Content-Type', railway.contentType);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.status(200).send(railway.bytes);
+      return;
+    }
+    try {
+      const { admin } = await import('../config/firebase');
+      const projectId = process.env.FIREBASE_PROJECT_ID;
+      const bucketName = process.env.FIREBASE_STORAGE_BUCKET || `${projectId}.appspot.com`;
+      const file = admin.storage().bucket(bucketName).file(storagePath);
+      const [exists] = await file.exists();
+      if (!exists) {
+        res.status(404).json({ error: 'Document file missing.' });
+        return;
+      }
+      const [meta] = await file.getMetadata().catch(() => [null]);
+      const [bytes] = await file.download();
+      const { logAdminAction } = await import('../audit/auditLogger');
+      await logAdminAction(adminUid, 'DRIVER_DOCUMENT_FILE_VIEW', 'users', driverUid, {
+        storagePath,
+      });
+      res.setHeader(
+        'Content-Type',
+        (meta && typeof (meta as any).contentType === 'string' && (meta as any).contentType) ||
+          'application/octet-stream'
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.status(200).send(bytes);
+    } catch {
+      res.status(404).json({ error: 'Document file missing.' });
+    }
+  } catch (e: any) {
+    res.status(500).json({ error: e.message || 'Could not load document.' });
+  }
+}
+
 export async function adminPostDocumentReview(req: Request, res: Response) {
   const adminUid = uid(req);
   if (!adminUid || !(await assertActiveAdmin(adminUid, DOCUMENT_REVIEWER_ROLES))) {
@@ -762,6 +844,10 @@ export async function adminPostDocumentReview(req: Request, res: Response) {
       decision: req.body?.decision,
       notes: req.body?.notes ?? req.body?.reason,
     });
+    const approved = String(req.body?.decision || '').toUpperCase() === 'APPROVED';
+    const reason = String(req.body?.notes ?? req.body?.reason ?? '').trim();
+    const { dispatchDriverDocumentDecision } = await import('../services/emailDispatch');
+    dispatchDriverDocumentDecision(driverUid, approved, String(req.body?.documentType ?? 'ALL'), reason);
     res.json(result);
   } catch (e: any) {
     const msg = String(e?.message ?? 'Document review failed.');

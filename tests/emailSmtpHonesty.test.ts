@@ -5,10 +5,12 @@ import { emailEventDefinition } from '../src/services/emailEventCatalog';
 
 describe('Elite Go email honesty and routing', () => {
   test('SMTP acceptance is classified as provider accept, not inbox delivery', () => {
-    expect(classifyDeliveryStatus({ status: 'SMTP_ACCEPTED', provider: 'smtp' })).toBe('SENT');
+    expect(classifyDeliveryStatus({ status: 'SMTP_ACCEPTED', provider: 'smtp' })).toBe('SMTP_ACCEPTED');
+    expect(classifyDeliveryStatus({ status: 'DELIVERY_CONFIRMED', provider: 'smtp' })).toBe('SENT');
     expect(classifyDeliveryStatus({ status: 'QUEUED', provider: 'dev-console' })).toBe('QUEUED');
     expect(classifyDeliveryStatus({ status: 'SENDING', provider: 'smtp' })).toBe('QUEUED');
     expect(deliveryWasConfirmed('SENT')).toBe(true);
+    expect(deliveryWasConfirmed('SMTP_ACCEPTED')).toBe(false);
     expect(deliveryWasConfirmed('QUEUED')).toBe(false);
   });
 
@@ -35,6 +37,8 @@ describe('Elite Go email honesty and routing', () => {
     expect(rendered.htmlBody).toContain('ELITE GO');
     expect(rendered.textBody).toContain('Cash is collected on the trip');
     expect(rendered.htmlBody).not.toContain('SMTP_PASS');
+    expect(rendered.htmlBody).toContain('yosef.c@example.com');
+    expect(rendered.htmlBody).not.toContain('example.invalid');
   });
 
   test('mailbox presence never returns password values', () => {

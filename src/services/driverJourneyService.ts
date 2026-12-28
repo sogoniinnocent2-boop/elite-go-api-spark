@@ -3,7 +3,7 @@
  * PILOT / emulator safe. Atomic seat holds via Firestore transactions.
  */
 import crypto from 'crypto';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { db } from '../config/firebase';
 
 export const JOURNEY_TYPES = ['LOCAL', 'TOWN', 'PROVINCE'] as const;

@@ -10,8 +10,9 @@
  */
 
 import crypto from 'crypto';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../../db/firestoreCompat';
 import { db } from '../../config/firebase';
+import { collectAll, ScanCeilingExceeded } from '../firestoreScan';
 import { isExcludedFromBusinessReporting } from '../ledgerReporting';
 import { deferNotificationForDriving, isDriverActivelyDriving, sendNotificationToUser } from '../notificationService';
 import { getWorkSessionSummary } from '../driverExperienceService';
@@ -322,6 +323,10 @@ export function normalizeReferralCode(raw: unknown): string {
 }
 
 /** Growth codes (ELITEP/ELITED + 6) and legacy driver codes (EG-XXXXXXXX). */
+export function referralCodeHash(code: string): string {
+  return sha256Short(normalizeReferralCode(code));
+}
+
 export function isReferralCodeFormat(code: string): boolean {
   return /^[A-Z0-9][A-Z0-9-]{4,19}$/.test(code);
 }
@@ -354,13 +359,67 @@ async function passengerClaimWindow(uid: string, nowMs = Date.now()): Promise<{ 
   return { ok: true, message: '' };
 }
 
-async function referrerOfCode(code: string): Promise<{ uid: string; role: 'DRIVER' | 'PASSENGER' } | null> {
+export type ReferralCodeState = 'ACTIVE' | 'DISABLED' | 'EXPIRED' | 'NOT_STARTED';
+
+/** Codes are multi-use; an Admin (or a future programme) can switch one off with `disabled`/`status: DISABLED` or give it an `expiresAt`. */
+export function referralCodeState(data: Record<string, any> | undefined, nowMs = Date.now()): ReferralCodeState {
+  if (!data) return 'ACTIVE';
+  if (data.disabled === true || String(data.status || '').toUpperCase() === 'DISABLED') return 'DISABLED';
+  const startsAt = epochMsOf(data.startsAt);
+  if (startsAt != null && startsAt > nowMs) return 'NOT_STARTED';
+  const expiresAt = epochMsOf(data.expiresAt);
+  return expiresAt != null && expiresAt <= nowMs ? 'EXPIRED' : 'ACTIVE';
+}
+
+type CodeOwner = {
+  uid: string;
+  role: 'DRIVER' | 'PASSENGER';
+  state: ReferralCodeState;
+  /**
+   * Admin-issued reference code: records where an account came from and NOTHING else. It has no owner account, never
+   * grants a discount or reward, and is ignored by every reward processor. `allowedTypes` limits which account types may use it.
+   */
+  attributionOnly?: boolean;
+  allowedTypes?: string[];
+};
+
+async function referrerOfCode(code: string): Promise<CodeOwner | null> {
   const snap = await db.collection(REF_CODES_COL).doc(code).get();
+  if (snap.exists && snap.data()?.attributionOnly === true) {
+    const types = Array.isArray(snap.data()!.allowedTypes) ? (snap.data()!.allowedTypes as unknown[]).map((t) => String(t)) : [];
+    return { uid: '', role: 'PASSENGER', state: referralCodeState(snap.data()), attributionOnly: true, allowedTypes: types };
+  }
   if (snap.exists && snap.data()?.uid) {
-    return { uid: String(snap.data()!.uid), role: snap.data()!.role === 'DRIVER' ? 'DRIVER' : 'PASSENGER' };
+    return { uid: String(snap.data()!.uid), role: snap.data()!.role === 'DRIVER' ? 'DRIVER' : 'PASSENGER', state: referralCodeState(snap.data()) };
   }
   const legacy = await db.collection('referralCodes').doc(code).get();
-  return legacy.exists && legacy.data()?.driverUid ? { uid: String(legacy.data()!.driverUid), role: 'DRIVER' } : null;
+  return legacy.exists && legacy.data()?.driverUid
+    ? { uid: String(legacy.data()!.driverUid), role: 'DRIVER', state: referralCodeState(legacy.data()) }
+    : null;
+}
+
+const REFERRAL_ATTEMPT_AUDIT_COL = 'growthReferralAttempts';
+const MAX_FAILED_CLAIMS_PER_HOUR = 10;
+
+/** Records a failed or suspicious claim. Stores only a short hash of the code, never contact details. Best effort. */
+async function auditReferralAttempt(uid: string, code: string, outcome: string): Promise<void> {
+  await db
+    .collection(REFERRAL_ATTEMPT_AUDIT_COL)
+    .add({ uid, codeHash: sha256Short(code), outcome, at: Date.now() })
+    .catch(() => undefined);
+}
+
+/** Too many failed claims from one account in the last hour: stop guessing codes. */
+async function tooManyFailedClaims(uid: string, nowMs = Date.now()): Promise<boolean> {
+  // Every attempt of this account (was: any 60, so an account with more than 60 attempts could hide its recent ones).
+  let docs: FirebaseFirestore.QueryDocumentSnapshot[];
+  try {
+    docs = await collectAll(db.collection(REFERRAL_ATTEMPT_AUDIT_COL).where('uid', '==', uid), { label: 'referral-attempts-of-uid', ceiling: 5000 });
+  } catch (err) {
+    if (err instanceof ScanCeilingExceeded) return true; // a runaway number of attempts is abuse: block
+    return false;
+  }
+  return docs.filter((d) => Number(d.data().at) > nowMs - 3_600_000).length >= MAX_FAILED_CLAIMS_PER_HOUR;
 }
 
 /** What a new passenger receives from a referral, phrased only from the live configuration. */
@@ -379,15 +438,20 @@ export function passengerReferralRewardSummary(cfg: GrowthProgramConfig): string
 export async function validateReferralCodeForSignup(raw: unknown): Promise<{
   valid: boolean;
   code: string;
+  reason?: string;
   message: string;
   rewardSummary: string | null;
 }> {
   const code = normalizeReferralCode(raw);
-  const invalid = { valid: false, code, message: "This code isn't valid. Check it, or continue without a code.", rewardSummary: null };
+  const invalid = { valid: false, code, reason: 'INVALID', message: "This code isn't valid. Check it, or continue without a code.", rewardSummary: null as string | null };
   if (!isReferralCodeFormat(code)) return invalid;
   const owner = await referrerOfCode(code);
   if (!owner) return invalid;
-  const rewardSummary = passengerReferralRewardSummary(await getGrowthConfig());
+  if (owner.state === 'EXPIRED') return { ...invalid, reason: 'EXPIRED', message: 'This code has expired. You can continue without a code.' };
+  if (owner.state === 'DISABLED') return { ...invalid, reason: 'DISABLED', message: 'This code is no longer active. You can continue without a code.' };
+  if (owner.state === 'NOT_STARTED') return { ...invalid, reason: 'NOT_STARTED', message: 'This code is not active yet. You can continue without a code.' };
+  // An Admin-issued reference code never carries a benefit, so never describe one.
+  const rewardSummary = owner.attributionOnly ? null : passengerReferralRewardSummary(await getGrowthConfig());
   return {
     valid: true,
     code,
@@ -458,27 +522,110 @@ async function notifyDriverGrowthSafely(params: {
   );
 }
 
+/**
+ * Claim of an Admin-issued reference code. Records the attribution (one per account, ever) and stops there: no wallet,
+ * no passenger discount, no referrer reward, no notification about a reward. The referral row is marked `attributionOnly`
+ * so every reward processor skips it.
+ */
+async function claimAttributionOnlyCode(args: {
+  code: string;
+  owner: CodeOwner;
+  params: { newUserUid: string; newUserRole: 'DRIVER' | 'PASSENGER' | 'TAXI_DRIVER' | 'FLEET_OWNER' };
+}): Promise<{ status: 'REGISTERED' | 'INELIGIBLE' | 'DUPLICATE'; message: string; referralId?: string }> {
+  const { code, owner, params } = args;
+  if (owner.allowedTypes && owner.allowedTypes.length > 0 && !owner.allowedTypes.includes(params.newUserRole)) {
+    await auditReferralAttempt(params.newUserUid, code, 'TYPE_NOT_ALLOWED');
+    return { status: 'INELIGIBLE', message: 'This code cannot be applied to this type of account.' };
+  }
+  const existing = await db.collection(REFERRALS_COL).where('referredUid', '==', params.newUserUid).limit(1).get();
+  if (!existing.empty) return { status: 'DUPLICATE', message: 'This account already has a referral attribution.' };
+  if (params.newUserRole === 'PASSENGER') {
+    const windowCheck = await passengerClaimWindow(params.newUserUid);
+    if (!windowCheck.ok) return { status: 'INELIGIBLE', message: windowCheck.message };
+  }
+  const now = Date.now();
+  const referralId = sha256Short(`admin-code:${code}:${params.newUserUid}`);
+  const attributionRef = db.collection(REFERRAL_ATTRIBUTIONS_COL).doc(params.newUserUid);
+  const created = await db.runTransaction(async (tx) => {
+    if ((await tx.get(attributionRef)).exists) return false;
+    tx.create(attributionRef, {
+      referredUid: params.newUserUid,
+      referralId,
+      referrerUid: null,
+      referralCode: code,
+      attributionOnly: true,
+      source: 'REGISTRATION',
+      createdAt: now,
+    });
+    tx.set(db.collection(REFERRALS_COL).doc(referralId), {
+      referralId,
+      referrerUid: null,
+      referrerRole: 'ADMIN_ISSUED',
+      referredUid: params.newUserUid,
+      referredRole: params.newUserRole,
+      referralCode: code,
+      attributionOnly: true,
+      status: 'ATTRIBUTION_ONLY',
+      referredCompletedTrips: 0,
+      targetTrips: 0,
+      rewardUnlocked: false,
+      rewardPaid: false,
+      fraudFlagged: false,
+      fraudReason: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    return true;
+  });
+  if (!created) return { status: 'DUPLICATE', message: 'This account already has a referral attribution.' };
+  return { status: 'REGISTERED', referralId, message: 'Reference code recorded. It does not change your documents, fees or approval.' };
+}
+
 export async function claimGrowthReferralCode(params: {
   newUserUid: string;
-  newUserRole: 'DRIVER' | 'PASSENGER';
+  /** TAXI_DRIVER / FLEET_OWNER are recorded for attribution only: no reward programme exists for them. */
+  newUserRole: 'DRIVER' | 'PASSENGER' | 'TAXI_DRIVER' | 'FLEET_OWNER';
   referralCode: string;
   deviceFingerprint?: string;
   phone?: string;
   email?: string;
 }): Promise<{
-  status: 'REGISTERED' | 'INVALID' | 'REJECTED_SELF' | 'DUPLICATE' | 'BLOCKED_FRAUD' | 'INELIGIBLE';
+  status: 'REGISTERED' | 'INVALID' | 'EXPIRED' | 'DISABLED' | 'NOT_STARTED' | 'REJECTED_SELF' | 'DUPLICATE' | 'BLOCKED_FRAUD' | 'INELIGIBLE' | 'TOO_MANY_ATTEMPTS';
   message: string;
   referralId?: string;
 }> {
   const code = normalizeReferralCode(params.referralCode);
-  if (!isReferralCodeFormat(code)) return { status: 'INVALID', message: 'Referral code not found.' };
+  if (await tooManyFailedClaims(params.newUserUid)) {
+    return { status: 'TOO_MANY_ATTEMPTS', message: 'Too many unsuccessful code attempts. Please try again later or continue without a code.' };
+  }
+  if (!isReferralCodeFormat(code)) {
+    await auditReferralAttempt(params.newUserUid, code, 'INVALID_FORMAT');
+    return { status: 'INVALID', message: 'Referral code not found.' };
+  }
   const owner = await referrerOfCode(code);
   if (!owner) {
+    await auditReferralAttempt(params.newUserUid, code, 'INVALID');
     return { status: 'INVALID', message: 'Referral code not found.' };
+  }
+  if (owner.state === 'EXPIRED') {
+    await auditReferralAttempt(params.newUserUid, code, 'EXPIRED');
+    return { status: 'EXPIRED', message: 'This referral code has expired.' };
+  }
+  if (owner.state === 'DISABLED') {
+    await auditReferralAttempt(params.newUserUid, code, 'DISABLED');
+    return { status: 'DISABLED', message: 'This referral code is no longer active.' };
+  }
+  if (owner.state === 'NOT_STARTED') {
+    await auditReferralAttempt(params.newUserUid, code, 'NOT_STARTED');
+    return { status: 'NOT_STARTED', message: 'This referral code is not active yet.' };
+  }
+  if (owner.attributionOnly) {
+    return claimAttributionOnlyCode({ code, owner, params });
   }
   const referrerUid = owner.uid;
   const referrerRole = owner.role;
   if (referrerUid === params.newUserUid) {
+    await auditReferralAttempt(params.newUserUid, code, 'SELF_REFERRAL');
     return { status: 'REJECTED_SELF', message: 'Self-referrals are not permitted.' };
   }
 
@@ -498,6 +645,12 @@ export async function claimGrowthReferralCode(params: {
   ]);
   const rUser = refUserSnap.data() ?? {};
   const nUser = newUserSnap.data() ?? {};
+
+  const storedRole = String(nUser.role || '').toUpperCase();
+  if ((storedRole === 'DRIVER' || storedRole === 'PASSENGER') && (params.newUserRole === 'DRIVER' || params.newUserRole === 'PASSENGER') && storedRole !== params.newUserRole) {
+    await auditReferralAttempt(params.newUserUid, code, 'ROLE_MISMATCH');
+    return { status: 'INELIGIBLE', message: 'This code cannot be applied to this type of account.' };
+  }
 
   const rPhone = String(rUser.phoneE164 || rUser.phone || '').trim();
   const nPhone = String(params.phone || nUser.phoneE164 || nUser.phone || '').trim();
@@ -544,6 +697,7 @@ export async function claimGrowthReferralCode(params: {
       referredUid: params.newUserUid,
       referredRole: params.newUserRole,
       referralCode: code,
+      ...(params.newUserRole === 'TAXI_DRIVER' || params.newUserRole === 'FLEET_OWNER' ? { attributionOnly: true } : {}),
       status,
       referredCompletedTrips: 0,
       targetTrips: params.newUserRole === 'DRIVER' ? cfg.driverReferralTripTarget : 1,
@@ -609,7 +763,9 @@ export async function claimGrowthReferralCode(params: {
     status: 'REGISTERED',
     referralId,
     message:
-      params.newUserRole === 'DRIVER'
+      params.newUserRole === 'TAXI_DRIVER' || params.newUserRole === 'FLEET_OWNER'
+        ? 'Reference code recorded. It does not change your documents, fees or approval.'
+        : params.newUserRole === 'DRIVER'
         ? 'Driver referral registered. Verification and 50 eligible trips required to unlock the 2% card reward.'
         : 'Passenger referral reward activated.',
   };
@@ -1206,6 +1362,7 @@ export async function processPassengerReferralMilestone(params: {
 
   const referralRef = referralSnap.docs[0].ref;
   const referral = referralSnap.docs[0].data();
+  if (referral.attributionOnly === true) return { credited: false, reason: 'attribution_only' };
   if (referral.fraudFlagged === true || referral.status === 'BLOCKED_FRAUD') {
     return { credited: false, reason: 'fraud_blocked' };
   }
@@ -1248,13 +1405,10 @@ export async function processPassengerReferralMilestone(params: {
       status: 'COMPLETED',
       paymentMethod: params.paymentMethod,
       paymentProvider: params.paymentProvider,
-      paymentStatus: params.paymentMethod === 'CASH' ? 'CASH_COLLECTED' : 'PAID',
     };
   const confirmation = paymentConfirmationOf(tripDoc as Record<string, any>);
   const paymentOk =
-    confirmation.state === 'CASH_COLLECTED' ||
-    confirmation.state === 'CONFIRMED' ||
-    (params.paymentMethod === 'CASH' && confirmation.state !== 'FAILED');
+    confirmation.state === 'CASH_COLLECTED' || confirmation.state === 'CONFIRMED';
   if (!paymentOk) {
     await referralRef.set(
       { referrerRewardPending: true, referrerRewardSkipReason: 'PAYMENT_UNCONFIRMED', updatedAt: nowMs },
@@ -1436,7 +1590,7 @@ export async function processDriverTripGrowthOnComplete(params: {
 
   // Also check if this driver was referred by someone
   const referredSnap = await db.collection(REFERRALS_COL).where('referredUid', '==', params.driverUid).limit(1).get();
-  const referralDoc = referredSnap.empty ? null : referredSnap.docs[0];
+  const referralDoc = referredSnap.empty || referredSnap.docs[0].data().attributionOnly === true ? null : referredSnap.docs[0];
   const paymentChannel = resolveGrowthPaymentChannel(params.paymentMethod, params.paymentProvider);
   const cardEligible = isEligibleCardRewardTrip(params.paymentMethod, params.paymentProvider);
   const elitePayEligible = isEligibleElitePayRewardTrip(params.paymentMethod, params.paymentProvider);

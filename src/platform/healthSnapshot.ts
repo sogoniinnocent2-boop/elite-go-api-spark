@@ -1,4 +1,5 @@
 import { LIVE_CHARGING_ENABLED } from './liveGates';
+import { isPostgresBackend } from '../db/backendMode';
 import { paymentProviderReadiness } from './paymentProviderReadiness';
 import { taxiNotificationProviders } from '../taxi/notify';
 import { buildMapProvidersDocument, mapsUpstreamMode } from '../services/maps/mapProviderConfig';
@@ -13,6 +14,7 @@ import {
 } from '../config/projectIds';
 import { identityVerificationMode } from '../services/livenessProvider';
 import { liveSendAuthorized } from '../taxi/deliveryProviders';
+import { emailVerificationRequired } from '../services/emailVerificationPolicy';
 import {
   firestoreQuotaPauseRemainingMs,
   isFirestoreQuotaPaused,
@@ -24,13 +26,15 @@ export function buildHealthPayload(now = new Date()) {
   const eliteEnv = resolveEliteEnv();
   const providers = taxiNotificationProviders();
   const identityMode = identityVerificationMode();
+  const postgres = isPostgresBackend();
   return {
     status: 'healthy' as const,
+    dataBackend: postgres ? ('POSTGRESQL' as const) : ('FIREBASE' as const),
     timestamp: now.toISOString(),
     environment: eliteEnv,
     legacyEnvironmentLabel: emulator ? ('EMULATOR_PILOT' as const) : ('NON_EMULATOR' as const),
-    projectId: process.env.FIREBASE_PROJECT_ID || null,
-    stagingProjectIdConfigured: !!process.env.STAGING_FIREBASE_PROJECT_ID,
+    projectId: postgres ? null : process.env.FIREBASE_PROJECT_ID || null,
+    stagingProjectIdConfigured: !postgres && !!process.env.STAGING_FIREBASE_PROJECT_ID,
     projectExpectations: {
       emulatorProjectId: EXPECTED_LOCAL_EMULATOR_PROJECT_ID,
       stagingProjectId: EXPECTED_STAGING_FIREBASE_PROJECT_ID,
@@ -40,7 +44,9 @@ export function buildHealthPayload(now = new Date()) {
       note: 'Emulator pilots use szengo-3c533 + emulator hosts. Staging cloud uses elitego-staging. Do not confuse Firebase Console "Production" Auth label with Elite Go production customers.',
     },
     authenticationArchitecture: {
-      accountIdentity: 'Firebase Auth email/password (Android + Admin). Google Sign-In may be enabled in Console but is not required for Driver OTP.',
+      accountIdentity: postgres
+        ? 'Elite Go API email/password with Argon2id and rotating refresh sessions in PostgreSQL.'
+        : 'Firebase Auth email/password (Android + Admin). Google Sign-In may be enabled in Console but is not required for Driver OTP.',
       driverStepUpOtp: 'Custom Elite Go API OTP (hashed at rest). SMS via Twilio only when OTP_LIVE_SEND authorized; email via EMAIL_PROVIDER when live email gate authorized.',
       firebasePhoneAuthInApp: false,
       firebasePhoneAuthConsoleMayBeEnabled: true,
@@ -74,6 +80,7 @@ export function buildHealthPayload(now = new Date()) {
       email: providers.email,
       whatsapp: providers.whatsapp,
       deliveryClaimed: providers.deliveryClaimed,
+      emailVerificationRequired: emailVerificationRequired(),
       note: providers.note,
     },
     maps: (() => {

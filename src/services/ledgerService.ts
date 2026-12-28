@@ -11,7 +11,7 @@
  */
 
 import { db } from '../config/firebase';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import crypto from 'crypto';
 
 // ─── Types ────────────────────────────────────────────────────────────────────

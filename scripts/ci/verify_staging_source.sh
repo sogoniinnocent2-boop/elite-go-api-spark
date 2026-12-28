@@ -12,6 +12,8 @@ fail() { echo "FAIL: $*"; exit 1; }
 [[ -f storage.rules ]] || fail "storage.rules missing — Storage emulator cannot start"
 grep -q "elitego-staging" src/config/projectIds.ts || fail "staging project id missing from projectIds.ts"
 grep -q "LIVE_CHARGING_ENABLED" src/platform/liveGates.ts || fail "live charging gate missing"
+[[ -f tests-postgres/setup.ts ]] || fail "tests-postgres/setup.ts missing"
+grep -q "node:24" Dockerfile || fail "Dockerfile must use Node 24 for Argon2id"
 
 if git ls-files | grep -E 'service-account|FIREBASE_SERVICE_ACCOUNT|\.env$'; then
   fail "secret-like files are tracked"

@@ -296,6 +296,18 @@ export async function initiateMembershipPaystackCheckout(
     updatedAt: Date.now(),
   });
 
+  if (intent.created) {
+    void import('../services/emailDispatch').then(({ dispatchMembershipPayment }) => {
+      dispatchMembershipPayment({
+        uid,
+        relatedId: paymentId,
+        kind: 'INITIATED',
+        sandbox: true,
+        amountCents: invoice.amountCents,
+      });
+    }).catch(() => undefined);
+  }
+
   return {
     paymentId,
     reference: init.reference,

@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../db/firestoreCompat';
 import { db } from '../config/firebase';
 import { assertActivePassenger } from '../middleware/roles';
 import { createFareQuote, FareQuoteRequest } from './fareQuoteService';
@@ -830,7 +830,40 @@ export async function createSupportCase(passengerUid: string, body: {
 export async function listSupportCases(passengerUid: string) {
   await assertActivePassenger(passengerUid);
   const snap = await db.collection('support_cases').where('passengerUid', '==', passengerUid).limit(50).get();
-  return snap.docs.map((d) => d.data());
+  return snap.docs.map((d) => passengerSupportCase(d.id, d.data()));
+}
+
+function passengerSupportCase(id: string, data: Record<string, any>) {
+  const { auditHistory, internalNotes, staffNotes, ...rest } = data;
+  return { ...rest, id: data.id || id, caseId: data.caseId || id };
+}
+
+export async function addSupportCaseFollowUp(passengerUid: string, caseId: string, message: string, idempotencyKey?: string | null) {
+  await assertActivePassenger(passengerUid);
+  const id = String(caseId || '').trim();
+  if (!id || id.includes('/')) throw Object.assign(new Error('INVALID_ARGUMENT: Case id is required.'), { status: 400, code: 'CASE_ID_REQUIRED' });
+  const text = String(message || '').trim().slice(0, 2000);
+  if (text.length < 4) throw Object.assign(new Error('INVALID_ARGUMENT: Add a short follow-up (at least 4 characters).'), { status: 400, code: 'FOLLOW_UP_TOO_SHORT' });
+  const ref = db.collection('support_cases').doc(id);
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const data = snap.data();
+    if (!data || String(data.passengerUid || '') !== passengerUid) {
+      throw Object.assign(new Error('NOT_FOUND: Support case not found.'), { status: 404, code: 'CASE_NOT_FOUND' });
+    }
+    const status = String(data.status || 'OPEN').toUpperCase();
+    if (['RESOLVED', 'CLOSED', 'CANCELLED', 'CANCELED'].includes(status)) {
+      throw Object.assign(new Error('INVALID_ARGUMENT: This case is closed. Open a new case if you still need help.'), { status: 400, code: 'CASE_CLOSED' });
+    }
+    const followUps = Array.isArray(data.followUps) ? [...data.followUps] : [];
+    if (idempotencyKey && followUps.some((r: any) => r?.idempotencyKey === idempotencyKey)) return passengerSupportCase(id, { ...data, idempotentReplay: true });
+    if (followUps.length >= 50) throw Object.assign(new Error('INVALID_ARGUMENT: This case has reached its follow-up limit.'), { status: 400, code: 'FOLLOW_UP_LIMIT' });
+    const now = Date.now();
+    followUps.push({ at: now, message: text, byUid: passengerUid, byRole: 'PASSENGER', idempotencyKey: idempotencyKey || null });
+    const auditHistory = [...(Array.isArray(data.auditHistory) ? data.auditHistory : []), { at: now, action: 'FOLLOW_UP', byUid: passengerUid, byRole: 'PASSENGER' }];
+    tx.set(ref, { followUps, auditHistory, updatedAt: now }, { merge: true });
+    return passengerSupportCase(id, { ...data, followUps, updatedAt: now });
+  });
 }
 
 export async function runPersonalAssistant(passengerUid: string, prompt: string) {
@@ -987,7 +1020,7 @@ export async function confirmPassengerProfilePhoto(
     );
   }
   try {
-    const { getStorage } = await import('firebase-admin/storage');
+    const { getStorage } = await import('../db/storageCompat');
     const [exists] = await getStorage().bucket().file(path).exists();
     if (!exists) {
       throw Object.assign(new Error('Storage object does not exist.'), { status: 400 });

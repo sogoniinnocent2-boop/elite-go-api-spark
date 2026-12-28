@@ -17,10 +17,14 @@ function nextPacificMidnightMs(nowMs = Date.now()): number {
       month: '2-digit',
       day: '2-digit',
     }).format(new Date(ms));
-  const hourOf = (ms: number) =>
-    Number(
+  const hourOf = (ms: number) => {
+    const hour = Number(
       new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', hour12: false }).format(new Date(ms))
     );
+    // Some engines emit 24 for Pacific midnight. Treat that as hour 0 so the
+    // pause lasts until the Spark daily reset instead of falling back to 1 hour.
+    return hour === 24 ? 0 : hour;
+  };
   const startDay = dayOf(nowMs);
   for (let ms = nowMs + 60_000; ms < nowMs + 36 * 3_600_000; ms += 60_000) {
     if (dayOf(ms) !== startDay && hourOf(ms) === 0) {

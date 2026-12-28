@@ -10,7 +10,7 @@
 
 import crypto from 'crypto';
 import { db } from '../../config/firebase';
-import { FieldValue } from 'firebase-admin/firestore';
+import { FieldValue } from '../../db/firestoreCompat';
 import { ACTIVE_DRIVER_STATUSES } from '../tripLifecycle';
 import { isDrivingNow, johannesburgClock } from '../pickupHoursPolicy';
 import {
