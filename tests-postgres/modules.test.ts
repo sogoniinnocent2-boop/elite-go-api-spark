@@ -179,6 +179,48 @@ describe('Additional modules on PostgreSQL', () => {
     await processDeferredNotificationsTick();
   });
 
+  it('streams trip changes only to participants', async () => {
+    const p = await passenger('stream');
+    const d = await driver('streamdrv');
+    const other = await passenger('streamother');
+    const server = app.listen(0);
+    const { port } = server.address() as { port: number };
+    const ctrl = new AbortController();
+    const open = async (auth: Record<string, string>) => {
+      const res = await fetch(`http://127.0.0.1:${port}/api/v1/data/stream`, { headers: auth, signal: ctrl.signal });
+      const reader = res.body!.getReader();
+      const seen = { text: '' };
+      void (async () => {
+        try {
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            seen.text += new TextDecoder().decode(value);
+          }
+        } catch { /* aborted */ }
+      })();
+      return seen;
+    };
+    const until = async (fn: () => boolean) => {
+      for (let i = 0; i < 100 && !fn(); i++) await new Promise((r) => setTimeout(r, 50));
+      expect(fn()).toBe(true);
+    };
+    try {
+      const [ps, ds, os] = await Promise.all([open(p.auth), open(d.auth), open(other.auth)]);
+      await until(() => [ps, ds, os].every((s) => s.text.includes('event: ready')));
+      const now = Date.now();
+      await db.runTransaction(async (tx) => {
+        tx.set(db.collection('trips').doc('stream-trip'), { passengerUid: p.uid, driverUid: d.uid, status: 'ACCEPTED', pickupLocation: PICKUP, destination: DEST, createdAt: now });
+      });
+      await until(() => ps.text.includes('trips/stream-trip') && ds.text.includes('trips/stream-trip'));
+      expect(os.text).not.toContain('trips/stream-trip');
+    } finally {
+      ctrl.abort();
+      server.closeAllConnections();
+      await new Promise((r) => server.close(r));
+    }
+  });
+
   it('keeps projections consistent', async () => {
     expect((await sql('SELECT * FROM projection_failures')).rows).toEqual([]);
   });
