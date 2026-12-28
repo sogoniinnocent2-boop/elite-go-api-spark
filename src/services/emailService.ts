@@ -26,6 +26,7 @@ import {
   smtpMailboxPresence,
   type SmtpMailboxId,
 } from './smtpMailboxes';
+import { recordWebhookTransportResult } from './smtpReachability';
 
 export type EmailDeliveryStatus =
   | 'QUEUED'
@@ -367,11 +368,13 @@ export class WebhookEmailProvider implements EmailProvider {
         'Idempotency-Key': message.idempotencyKey,
       };
       if (this.bearerToken) headers.Authorization = `Bearer ${this.bearerToken}`;
+      const mailboxRaw = message.mailbox || message.metadata?.mailbox;
+      const from = mailboxRaw ? `Elite Go <${SMTP_MAILBOXES[resolveMailboxId(mailboxRaw)].address}>` : this.fromAddress;
       const res = await this.fetchImpl(this.webhookUrl, {
         method: 'POST',
         headers,
         body: JSON.stringify({
-          from: this.fromAddress,
+          from,
           to: message.to,
           subject: message.subject,
           textBody: message.textBody,
@@ -381,6 +384,7 @@ export class WebhookEmailProvider implements EmailProvider {
         }),
         signal: AbortSignal.timeout(timeoutMs()),
       });
+      recordWebhookTransportResult(res.status < 500);
       const body = (await res.json().catch(() => ({}))) as Record<string, any>;
       if (res.ok) {
         return {
@@ -403,6 +407,7 @@ export class WebhookEmailProvider implements EmailProvider {
         attemptedAt,
       };
     } catch (err) {
+      recordWebhookTransportResult(false);
       const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
       return {
         status: 'FAILED',

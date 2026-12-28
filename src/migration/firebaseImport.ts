@@ -39,7 +39,7 @@ const MEDIA: Record<string, { owner: string; key: string }> = {
 };
 
 /** Transient records that have no meaning after cutover. */
-const SKIPPED = new Set(['schedulerRuns', 'schedulerLeases', 'identity_shield_media_tokens']);
+const SKIPPED = new Set(['schedulerRuns', 'schedulerLeases', 'identity_shield_media_tokens', '_quota_probes']);
 
 const PRIORITY = ['users', 'admin_users', 'taxi_operators', 'taxi_fleets', 'taxi_vehicles', 'trips'];
 

@@ -24,3 +24,6 @@ scripts/backup-production-firestore.js
 *-sa.json
 GOOGLE_APPLICATION_CREDENTIALS*
 FIREBASE_SERVICE_ACCOUNT*
+
+# Filled-in mail bridge configuration
+elitego-mail-bridge.config.php

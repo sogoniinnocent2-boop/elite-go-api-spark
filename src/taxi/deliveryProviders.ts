@@ -243,7 +243,8 @@ export class LiveTwilioSmsProvider implements SmsProvider {
 
 export function resolveSmsProvider(purpose: 'OTP' | 'INVITE' | 'GENERAL' = 'GENERAL'): SmsProvider {
   if (!twilioEnvPresent()) return new UnavailableSmsProvider();
-  if (!liveSendAuthorized(purpose)) return new DryRunSmsProvider();
+  // SMS is billed per message, so enabling email must never switch it on.
+  if (!liveSendAuthorized(purpose) || process.env.SMS_LIVE_SEND !== '1') return new DryRunSmsProvider();
   return new LiveTwilioSmsProvider();
 }
 

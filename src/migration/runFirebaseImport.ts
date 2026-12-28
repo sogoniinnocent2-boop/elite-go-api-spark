@@ -4,9 +4,7 @@
  *   node dist/migration/runFirebaseImport.js --apply
  * Firebase is never modified.
  */
-import { runMigrations } from '../db/migrate';
-import { closeDatabase } from '../db/postgres';
-import { importFromFirebase, LegacyDocument, LegacyFile, LegacySource, LegacyUser } from './firebaseImport';
+import type { LegacyDocument, LegacyFile, LegacySource, LegacyUser } from './firebaseImport';
 
 const NESTED_PARENTS = new Set([
   'users',
@@ -17,8 +15,9 @@ const NESTED_PARENTS = new Set([
   'company_trip_financials',
   'driver_document_media',
   'identity_shield_media',
+  'booking_conversations',
 ]);
-const SKIP_ROOTS = new Set(['schedulerRuns', 'schedulerLeases', 'identity_shield_media_tokens']);
+const SKIP_ROOTS = new Set(['schedulerRuns', 'schedulerLeases', 'identity_shield_media_tokens', '_quota_probes']);
 
 function firebaseSource(deep: boolean): LegacySource {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -111,6 +110,12 @@ function firebaseSource(deep: boolean): LegacySource {
 async function main() {
   const apply = process.argv.includes('--apply');
   const deep = process.argv.includes('--deep');
+  // The import always targets PostgreSQL, even while the API still serves from Firebase.
+  process.env.ELITE_DATA_BACKEND = 'postgres';
+  if (String(process.env.FILE_ENCRYPTION_KEY || '').length < 32) throw new Error('FILE_ENCRYPTION_KEY is required for the import.');
+  const { runMigrations } = await import('../db/migrate');
+  const { closeDatabase } = await import('../db/postgres');
+  const { importFromFirebase } = await import('./firebaseImport');
   await runMigrations();
   const report = await importFromFirebase(firebaseSource(deep), { dryRun: !apply });
   console.log(JSON.stringify(report, null, 2));

@@ -5,7 +5,7 @@
 import { admin, db } from '../config/firebase';
 import { enqueueEmailEvent } from './emailEventService';
 import { emailDeliveryAvailableNow } from './emailVerificationService';
-import { isValidEmailAddress } from './emailService';
+import { describeEmailProviderStatus, isValidEmailAddress } from './emailService';
 
 const WINDOW_MS = 15 * 60 * 1000;
 const MAX = 3;
@@ -58,6 +58,10 @@ export async function requestPasswordReset(emailRaw: unknown) {
   }
   await rateLimit(email);
 
+  if (describeEmailProviderStatus().liveConfigured) {
+    const { refreshSmtpReachability } = await import('./smtpReachability');
+    await refreshSmtpReachability().catch(() => null);
+  }
   if (!emailDeliveryAvailableNow()) {
     return {
       accepted: false,
