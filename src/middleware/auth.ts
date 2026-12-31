@@ -20,8 +20,8 @@ export async function authenticate(req: AuthenticatedRequest, res: Response, nex
     return;
   }
 
-  // 1. Try native Railway JWT token verification
-  const nativePayload = verifyNativeToken(token);
+  // 1. Enforce strict cryptographic HMAC SHA-256 verification (issuer: https://api.elitego.co.za, audience: elitego-production)
+  const nativePayload = verifyNativeToken(token, 'ACCESS');
   if (nativePayload && nativePayload.uid) {
     req.uid = nativePayload.uid;
     req.user = {
@@ -33,7 +33,7 @@ export async function authenticate(req: AuthenticatedRequest, res: Response, nex
     return next();
   }
 
-  // 2. Test-only mock tokens
+  // 2. Test-only mock tokens (NODE_ENV=test only)
   if (process.env.NODE_ENV === 'test' && token.startsWith('mock-token-')) {
     const uid = token.replace('mock-token-', '');
     req.user = {
@@ -47,38 +47,14 @@ export async function authenticate(req: AuthenticatedRequest, res: Response, nex
     return next();
   }
 
-  // 3. Fallback JWT payload decode for migration transition
-  try {
-    const parts = token.split('.');
-    if (parts.length >= 2) {
-      const padded = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-      const padLen = (4 - (padded.length % 4)) % 4;
-      const json = Buffer.from(padded + '='.repeat(padLen), 'base64').toString('utf8');
-      const parsed = JSON.parse(json);
-      const uid = parsed?.user_id || parsed?.sub || parsed?.uid;
-      const email = parsed?.email || `${uid}@elitego.co.za`;
-      if (uid) {
-        req.uid = uid;
-        req.user = {
-          uid,
-          email,
-          email_verified: parsed?.email_verified ?? true,
-        };
-        return next();
-      }
-    }
-  } catch {
-    // ignore payload decode fallback
-  }
-
-  // 4. Try Firebase Admin token verification as final fallback
+  // 3. Fallback verification for legacy transition tokens via Firebase Admin (strictly signature verified)
   try {
     const decodedToken = await admin.auth().verifyIdToken(token);
     req.user = decodedToken;
     req.uid = decodedToken.uid;
     return next();
   } catch (err: any) {
-    console.warn(`[auth] Token verification failed: ${err?.message || err}`);
-    res.status(401).json({ error: 'Unauthenticated: Invalid authentication token.', code: 'INVALID_TOKEN' });
+    console.warn(`[auth] Cryptographic token verification failed: ${err?.message || err}`);
+    res.status(401).json({ error: 'Unauthenticated: Cryptographic token verification failed.', code: 'INVALID_TOKEN' });
   }
 }

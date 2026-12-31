@@ -21,7 +21,7 @@ const JWT_SECRET: Secret = (
 ).trim();
 
 const JWT_ISSUER = 'https://api.elitego.co.za';
-const JWT_AUDIENCE = 'szengo-3c533';
+const JWT_AUDIENCE = 'elitego-production';
 
 export interface NativeTokenPayload {
   uid: string;
@@ -68,6 +68,7 @@ export function signAccessToken(payload: { uid: string; email: string; role: str
     uid: payload.uid,
     email: payload.email,
     role: payload.role,
+    type: 'ACCESS',
     email_verified: payload.emailVerified ?? false,
     aud: JWT_AUDIENCE,
     iss: JWT_ISSUER,
@@ -89,25 +90,23 @@ export function signRefreshToken(payload: { uid: string; email: string }): strin
   return jwt.sign(tokenPayload, JWT_SECRET, options);
 }
 
-/** Verifies and decodes an incoming JWT Token. Returns payload or null if invalid/expired. */
-export function verifyNativeToken(token: string): NativeTokenPayload | null {
+/** Verifies and decodes an incoming JWT Token. Enforces strict HMAC SHA-256 signature, issuer, and audience validation. */
+export function verifyNativeToken(token: string, expectedType: 'ACCESS' | 'REFRESH' = 'ACCESS'): NativeTokenPayload | null {
   try {
     const cleanToken = token.replace(/^Bearer\s+/i, '').trim();
     if (!cleanToken) return null;
+
     const decoded = jwt.verify(cleanToken, JWT_SECRET, {
       issuer: JWT_ISSUER,
+      audience: JWT_AUDIENCE,
     }) as NativeTokenPayload;
+
+    if (!decoded || !decoded.uid) return null;
+    if (expectedType && decoded.type && decoded.type !== expectedType) return null;
 
     return decoded;
   } catch (err) {
-    // Also attempt verification without issuer constraint if issued earlier
-    try {
-      const cleanToken = token.replace(/^Bearer\s+/i, '').trim();
-      const decoded = jwt.verify(cleanToken, JWT_SECRET) as NativeTokenPayload;
-      return decoded;
-    } catch {
-      return null;
-    }
+    return null;
   }
 }
 
