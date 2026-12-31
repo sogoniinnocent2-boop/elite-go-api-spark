@@ -13,6 +13,7 @@
  */
 
 import crypto from 'crypto';
+import nodemailer, { type Transporter } from 'nodemailer';
 import { db } from '../config/firebase';
 
 export type EmailDeliveryStatus =
@@ -154,6 +155,96 @@ export class UnconfiguredSmtpEmailProvider implements EmailProvider {
       retryable: false,
       attemptedAt: Date.now(),
     };
+  }
+}
+
+/**
+ * RegisterDomain Native SMTP Email Provider (`mail.elitego.co.za:465` SSL/TLS).
+ */
+export class RegisterDomainSmtpEmailProvider implements EmailProvider {
+  readonly name = 'registerdomain-smtp';
+  private transporter: Transporter | null = null;
+
+  constructor(
+    private readonly host: string = process.env.SMTP_HOST || 'mail.elitego.co.za',
+    private readonly port: number = Number(process.env.SMTP_PORT || 465),
+    private readonly secure: boolean = process.env.SMTP_SECURE !== 'false',
+    private readonly user: string = (process.env.SMTP_USER || process.env.MAIL_USER || '').trim(),
+    private readonly pass: string = (process.env.SMTP_PASS || process.env.MAIL_PASS || '').trim(),
+    private readonly fromAddress: string = (process.env.MAIL_FROM || process.env.EMAIL_FROM || 'Elite Go <no-reply@elitego.co.za>').trim()
+  ) {
+    if (this.user && this.pass && this.host) {
+      this.transporter = nodemailer.createTransport({
+        host: this.host,
+        port: this.port,
+        secure: this.secure,
+        auth: {
+          user: this.user,
+          pass: this.pass,
+        },
+        tls: {
+          rejectUnauthorized: false,
+        },
+        connectionTimeout: timeoutMs(),
+        greetingTimeout: timeoutMs(),
+        socketTimeout: timeoutMs(),
+      });
+    }
+  }
+
+  async send(message: EmailMessage): Promise<EmailSendResult> {
+    const attemptedAt = Date.now();
+    if (!this.transporter) {
+      return {
+        status: 'FAILED',
+        provider: this.name,
+        providerMessageId: null,
+        evidence: 'SMTP_CREDENTIALS_MISSING',
+        errorMessage: 'SMTP_USER and SMTP_PASS environment variables are required.',
+        retryable: false,
+        attemptedAt,
+      };
+    }
+
+    try {
+      const info = await this.transporter.sendMail({
+        from: this.fromAddress,
+        to: message.to,
+        subject: message.subject,
+        text: message.textBody,
+        html: message.htmlBody,
+        attachments: message.attachments?.map((a) => ({
+          filename: a.filename,
+          content: a.content,
+          contentType: a.contentType,
+        })),
+        headers: {
+          'X-Idempotency-Key': message.idempotencyKey,
+        },
+      });
+
+      return {
+        status: 'ACCEPTED',
+        provider: this.name,
+        providerMessageId: info.messageId || `smtp-${crypto.randomUUID()}`,
+        evidence: `REGISTERDOMAIN_SMTP_ACCEPTED_${info.response || '250_OK'}`,
+        errorMessage: null,
+        retryable: false,
+        attemptedAt,
+      };
+    } catch (err: any) {
+      const msg = err?.message || 'SMTP delivery failed.';
+      const isAuthError = /invalid credentials|authentication failed|535/i.test(msg);
+      return {
+        status: 'FAILED',
+        provider: this.name,
+        providerMessageId: null,
+        evidence: isAuthError ? 'SMTP_AUTH_FAILED' : 'SMTP_SEND_FAILED',
+        errorMessage: isAuthError ? 'RegisterDomain SMTP authentication failed (check SMTP_USER and SMTP_PASS).' : msg,
+        retryable: !isAuthError,
+        attemptedAt,
+      };
+    }
   }
 }
 
@@ -350,23 +441,30 @@ export class WebhookEmailProvider implements EmailProvider {
   async send(message: EmailMessage): Promise<EmailSendResult> {
     const attemptedAt = Date.now();
     try {
+      const payloadString = JSON.stringify({
+        from: this.fromAddress,
+        to: message.to,
+        subject: message.subject,
+        textBody: message.textBody,
+        htmlBody: message.htmlBody,
+        idempotencyKey: message.idempotencyKey,
+        metadata: message.metadata ?? {},
+      });
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         'Idempotency-Key': message.idempotencyKey,
       };
-      if (this.bearerToken) headers.Authorization = `Bearer ${this.bearerToken}`;
+      if (this.bearerToken) {
+        headers.Authorization = `Bearer ${this.bearerToken}`;
+        headers['X-EliteGo-Signature'] = crypto
+          .createHmac('sha256', this.bearerToken)
+          .update(payloadString)
+          .digest('hex');
+      }
       const res = await this.fetchImpl(this.webhookUrl, {
         method: 'POST',
         headers,
-        body: JSON.stringify({
-          from: this.fromAddress,
-          to: message.to,
-          subject: message.subject,
-          textBody: message.textBody,
-          htmlBody: message.htmlBody,
-          idempotencyKey: message.idempotencyKey,
-          metadata: message.metadata ?? {},
-        }),
+        body: payloadString,
         signal: AbortSignal.timeout(timeoutMs()),
       });
       const body = (await res.json().catch(() => ({}))) as Record<string, any>;
@@ -448,8 +546,25 @@ export function resolveEmailProvider(): EmailProvider {
     }
     return new WebhookEmailProvider(url, fromAddress, process.env.EMAIL_WEBHOOK_TOKEN?.trim());
   }
-  if (providerName === 'smtp') {
-    return new UnconfiguredSmtpEmailProvider();
+  if (providerName === 'smtp' || providerName === 'registerdomain' || providerName === 'registerdomain-smtp' || process.env.SMTP_USER || process.env.SMTP_HOST) {
+    const host = (process.env.SMTP_HOST || 'mail.elitego.co.za').trim();
+    const port = Number(process.env.SMTP_PORT || 465);
+    const secure = process.env.SMTP_SECURE !== 'false';
+    const user = (process.env.SMTP_USER || process.env.MAIL_USER || '').trim();
+    const pass = (process.env.SMTP_PASS || process.env.MAIL_PASS || '').trim();
+
+    if (!user || !pass) {
+      return new UnconfiguredSmtpEmailProvider(
+        'registerdomain-smtp-unconfigured',
+        'SMTP_USER and SMTP_PASS environment variables are required for RegisterDomain SMTP delivery.'
+      );
+    }
+
+    if (!liveEmailSendAuthorized()) {
+      return new DevConsoleEmailProvider();
+    }
+
+    return new RegisterDomainSmtpEmailProvider(host, port, secure, user, pass, fromAddress);
   }
   return new DevConsoleEmailProvider();
 }
