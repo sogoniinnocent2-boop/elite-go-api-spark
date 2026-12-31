@@ -38,8 +38,8 @@ export function replyToForCategory(category?: string, role?: string): string {
   const r = String(role || '').toUpperCase();
 
   if (cat === 'SAFETY' || r === 'SAFETY_OFFICER') return CONFIRMED_DEPARTMENTAL_MAILBOXES.SAFETY;
-  if (cat === 'FINANCIAL' || cat === 'FINANCE' || r === 'FINANCE_ADMIN') return CONFIRMED_DEPARTMENTAL_MAILBOXES.FINANCE;
   if (cat === 'PAYMENTS') return CONFIRMED_DEPARTMENTAL_MAILBOXES.PAYMENTS;
+  if (cat === 'FINANCIAL' || cat === 'FINANCE' || r === 'FINANCE_ADMIN') return CONFIRMED_DEPARTMENTAL_MAILBOXES.FINANCE;
   if (r === 'OPERATIONS_ADMIN' || cat === 'OPERATIONS') return CONFIRMED_DEPARTMENTAL_MAILBOXES.OPERATIONS;
   if (r === 'DRIVER' || r === 'TAXI_DRIVER') return CONFIRMED_DEPARTMENTAL_MAILBOXES.DRIVERS;
   if (r === 'PASSENGER') return CONFIRMED_DEPARTMENTAL_MAILBOXES.PASSENGERS;
