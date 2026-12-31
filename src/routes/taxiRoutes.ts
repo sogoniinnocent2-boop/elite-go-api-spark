@@ -19,6 +19,9 @@ import {
   taxiUserProfile,
 } from '../taxi/identity';
 import { taxiNotificationProviders } from '../taxi/notify';
+import { isFirestoreQuotaError } from '../platform/firestoreQuotaGuard';
+import { getMembershipArchitecturePublic } from '../taxi/membershipBillingArchitecture';
+import { initiateMembershipPaystackCheckout, verifyMembershipPaystackPayment } from '../taxi/membershipPaystack';
 import { IdentityRegistryError, claimServiceRegistration } from '../services/identityRegistry';
 import { phoneEvidence } from './identityRoutes';
 import { welcomeAfterTaxiApplication } from '../services/welcomeEmailService';
@@ -39,6 +42,15 @@ function asyncRoute(handler: (req: AuthenticatedRequest, res: Response) => Promi
     handler(req, res).catch((error) => {
       if (error instanceof TaxiError) {
         res.status(error.status).json({ error: error.message, code: error.code });
+        return;
+      }
+      if (isFirestoreQuotaError(error)) {
+        res.setHeader('Retry-After', '300');
+        res.status(503).json({
+          error: 'The service is temporarily unavailable. Nothing was paid or booked by this request. Please try again later.',
+          code: 'FIRESTORE_QUOTA_EXCEEDED',
+          retryAfterSeconds: 300,
+        });
         return;
       }
       next(error);
@@ -147,10 +159,19 @@ router.post('/operators', authenticate, asyncRoute(async (req, res) => {
         ? { version: String(operator.privacyVersion || legalConfig.activePrivacyNoticeVersion), acknowledgedAt: Number(operator.acceptedAt || Date.now()) }
         : null,
     }), { merge: true });
-  }
-  // Welcome / onboarding email for taxi journeys (queued when live email is unavailable).
-  if (!existingUser.exists || existingRole !== taxiRole) {
-    void welcomeAfterTaxiApplication(req.uid!, operator.accountKind);
+    try {
+      const { syncTrustedEmailStatusToProfile, sendVerificationCode, loadTrustedEmailState } = await import('../services/emailVerificationService');
+      const { sendWelcomeEmail } = await import('../services/welcomeEmailService');
+      await syncTrustedEmailStatusToProfile(req.uid!, req);
+      const emailState = await loadTrustedEmailState(req.uid!, req);
+      if (!emailState.emailVerified) {
+        void sendVerificationCode(req.uid!, req);
+      }
+      const audience = String(operator.accountKind || '').toUpperCase() === 'FLEET_OWNER' ? 'FLEET_OWNER' : 'TAXI_DRIVER';
+      void sendWelcomeEmail(req.uid!, audience);
+    } catch {
+      /* best-effort automatic email send */
+    }
   }
   res.status(201).json(operator);
 }));
@@ -316,7 +337,7 @@ router.post('/fleet/drivers/:applicationId/consent', authenticate, asyncRoute(as
     req.body || {},
     {
       email: req.user?.email ?? null,
-      emailVerified: req.user?.email_verified === true,
+      emailVerified: (await (await import('../services/emailVerificationService')).loadTrustedEmailState(req.uid!, req)).emailVerified,
     },
     legalConfig
   );
@@ -458,8 +479,22 @@ router.get('/billing', authenticate, asyncRoute(async (req, res) => {
   });
 }));
 
+router.get('/membership/architecture', authenticate, asyncRoute(async (_req, res) => {
+  res.json(getMembershipArchitecturePublic());
+}));
+
 router.post('/membership/payments/initiate', authenticate, asyncRoute(async (req, res) => {
+  // Paystack must be asked for: the Android app sends no rail and completes the in-app sandbox checkout.
+  if (String(req.body?.rail || '').toUpperCase() === 'PAYSTACK') {
+    const checkout = await initiateMembershipPaystackCheckout(db, req.uid!, String(req.user?.email || ''), req.body || {});
+    res.status(checkout.replayed ? 200 : 201).json(checkout);
+    return;
+  }
   res.status(201).json(await taxi.initiateMembershipSandboxCheckout(db, req.uid!, req.body || {}));
+}));
+
+router.post('/membership/payments/verify', authenticate, asyncRoute(async (req, res) => {
+  res.json(await verifyMembershipPaystackPayment(db, req.uid!, String(req.body?.reference || '')));
 }));
 
 router.post('/membership/payments/:paymentId/confirm-sandbox', authenticate, asyncRoute(async (req, res) => {
@@ -491,6 +526,17 @@ router.get('/performance', authenticate, asyncRoute(async (req, res) => {
 }));
 
 router.post('/availability', authenticate, asyncRoute(async (req, res) => {
+  if (req.body?.online === true) {
+    const { loadTrustedEmailState } = await import('../services/emailVerificationService');
+    const emailState = await loadTrustedEmailState(req.uid!, req);
+    if (!emailState.emailVerified) {
+      throw new TaxiError(
+        403,
+        'EMAIL_UNVERIFIED',
+        'Verify your email address before going online. Elite Go will not treat an unverified mailbox as verified.'
+      );
+    }
+  }
   res.json(await taxi.setAvailability(db, req.uid!, req.body?.online === true));
 }));
 

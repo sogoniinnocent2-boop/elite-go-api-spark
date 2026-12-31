@@ -55,11 +55,14 @@ authRouter.post('/register', authRateLimiter, async (req: Request, res: Response
 
     const tokens = await authenticateNativeAccount(email, password);
 
-    // Automatically send 6-digit verification code via RegisterDomain SMTP
+    // Automatically send 6-digit verification code & branded welcome email via RegisterDomain SMTP
     try {
+      const { sendWelcomeEmail } = await import('../services/welcomeEmailService');
       void sendVerificationCode(account.uid, req as any);
+      const audience = role === 'FLEET_OWNER' ? 'FLEET_OWNER' : role === 'TAXI_DRIVER' ? 'TAXI_DRIVER' : role === 'DRIVER' ? 'DRIVER' : 'PASSENGER';
+      void sendWelcomeEmail(account.uid, audience);
     } catch (err) {
-      console.warn('[authRouter] sendVerificationCode warning:', err);
+      console.warn('[authRouter] sendVerificationCode/sendWelcomeEmail warning:', err);
     }
 
     res.status(201).json({
