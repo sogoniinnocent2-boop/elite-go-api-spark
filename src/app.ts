@@ -4,6 +4,7 @@ import helmet from 'helmet';
 
 import { pilotLog } from './utils/pilotLogger';
 import { authRouter } from './routes/authRoutes';
+import { adminCampaignRouter } from './routes/adminCampaignRoutes';
 import safetyRoutes from './routes/safetyRoutes';
 import tripRoutes from './routes/tripRoutes';
 import userRoutes from './routes/userRoutes';
@@ -121,6 +122,7 @@ app.use('/api/v1/documents', documentRouter);
 app.use('/api/v1/me/email-preferences', emailPreferenceRouter);
 app.use('/api/v1/admin/documents', adminDocumentRouter);
 app.use('/api/v1/admin/vehicle-eligibility', adminVehicleEligibilityRouter);
+app.use('/api/v1/admin/email-campaigns', adminCampaignRouter);
 app.use('/api/v1/vehicle-eligibility', vehicleEligibilityRouter);
 app.use('/api/v1/admin', adminRoutes);
 app.use('/api/v1/financial', financialRoutes);
