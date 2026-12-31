@@ -3,6 +3,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 
 import { pilotLog } from './utils/pilotLogger';
+import { authRouter } from './routes/authRoutes';
 import safetyRoutes from './routes/safetyRoutes';
 import tripRoutes from './routes/tripRoutes';
 import userRoutes from './routes/userRoutes';
@@ -104,6 +105,7 @@ app.get('/health', (_req: Request, res: Response) => {
 });
 
 // API Routes
+app.use('/api/v1/auth', authRouter);
 app.use('/api/v1/safety', safetyRoutes);
 app.use('/api/v1/trips', tripRoutes);
 app.use('/api/v1/passenger', passengerPortalRoutes);

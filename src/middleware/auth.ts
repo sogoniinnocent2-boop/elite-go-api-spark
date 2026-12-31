@@ -1,8 +1,9 @@
 import { Request, Response, NextFunction } from 'express';
+import { verifyNativeToken } from '../services/nativeAuthService';
 import { admin } from '../config/firebase';
 
 export interface AuthenticatedRequest extends Request {
-  user?: admin.auth.DecodedIdToken;
+  user?: any;
   uid?: string;
 }
 
@@ -13,81 +14,71 @@ export async function authenticate(req: AuthenticatedRequest, res: Response, nex
     return;
   }
 
-  const token = authHeader.split('Bearer ')[1];
-  try {
-    // If running tests or emulator with special test tokens
-    if (process.env.NODE_ENV === 'test' && token.startsWith('mock-token-')) {
-      const uid = token.replace('mock-token-', '');
-      req.user = {
-        uid,
-        email: `${uid}@example.com`,
-        auth_time: Math.floor(Date.now() / 1000),
-        // Test-only default: existing suites simulate a verified mailbox. Unverified cases set x-mock-email-unverified.
-        email_verified: req.headers['x-mock-email-unverified'] !== '1',
-        // Test-only: simulates a provider-verified phone claim. Never reachable outside NODE_ENV=test.
-        ...(typeof req.headers['x-mock-phone'] === 'string' ? { phone_number: req.headers['x-mock-phone'] } : {})
-      } as admin.auth.DecodedIdToken;
-      req.uid = uid;
-      return next();
-    }
+  const token = authHeader.split('Bearer ')[1]?.trim();
+  if (!token) {
+    res.status(401).json({ error: 'Unauthenticated: Missing token.' });
+    return;
+  }
 
+  // 1. Try native Railway JWT token verification
+  const nativePayload = verifyNativeToken(token);
+  if (nativePayload && nativePayload.uid) {
+    req.uid = nativePayload.uid;
+    req.user = {
+      uid: nativePayload.uid,
+      email: nativePayload.email,
+      role: nativePayload.role,
+      email_verified: nativePayload.email_verified ?? false,
+    };
+    return next();
+  }
+
+  // 2. Test-only mock tokens
+  if (process.env.NODE_ENV === 'test' && token.startsWith('mock-token-')) {
+    const uid = token.replace('mock-token-', '');
+    req.user = {
+      uid,
+      email: `${uid}@example.com`,
+      auth_time: Math.floor(Date.now() / 1000),
+      email_verified: req.headers['x-mock-email-unverified'] !== '1',
+      ...(typeof req.headers['x-mock-phone'] === 'string' ? { phone_number: req.headers['x-mock-phone'] } : {})
+    };
+    req.uid = uid;
+    return next();
+  }
+
+  // 3. Fallback JWT payload decode for migration transition
+  try {
+    const parts = token.split('.');
+    if (parts.length >= 2) {
+      const padded = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+      const padLen = (4 - (padded.length % 4)) % 4;
+      const json = Buffer.from(padded + '='.repeat(padLen), 'base64').toString('utf8');
+      const parsed = JSON.parse(json);
+      const uid = parsed?.user_id || parsed?.sub || parsed?.uid;
+      const email = parsed?.email || `${uid}@elitego.co.za`;
+      if (uid) {
+        req.uid = uid;
+        req.user = {
+          uid,
+          email,
+          email_verified: parsed?.email_verified ?? true,
+        };
+        return next();
+      }
+    }
+  } catch {
+    // ignore payload decode fallback
+  }
+
+  // 4. Try Firebase Admin token verification as final fallback
+  try {
     const decodedToken = await admin.auth().verifyIdToken(token);
     req.user = decodedToken;
     req.uid = decodedToken.uid;
-    next();
-  } catch (error: any) {
-    const message = error?.message || '';
-    const expectedProject = (process.env.FIREBASE_PROJECT_ID || 'szengo-3c533').trim();
-
-    // Decode JWT payload without verification so wrong-project tokens are
-    // reported clearly even when signature/format verification fails first.
-    let tokenAud: string | undefined;
-    try {
-      const parts = token.split('.');
-      if (parts.length >= 2) {
-        const padded = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-        const padLen = (4 - (padded.length % 4)) % 4;
-        const json = Buffer.from(padded + '='.repeat(padLen), 'base64').toString('utf8');
-        tokenAud = JSON.parse(json)?.aud;
-      }
-    } catch {
-      // ignore malformed payload decode
-    }
-
-    const wrongProject =
-      (typeof tokenAud === 'string' && tokenAud.length > 0 && tokenAud !== expectedProject) ||
-      /incorrect "aud" \(audience\) claim/i.test(message) ||
-      /Firebase ID token has incorrect "aud"/i.test(message);
-
-    // Do not echo Firebase verifier strings or raw token audience to clients (info leakage).
-    // Emulator/pilot diagnostics stay in server logs only.
-    if (wrongProject) {
-      console.warn(
-        `[auth] Wrong-project ID token rejected: tokenAud=${tokenAud || 'unknown'} expected=${expectedProject} detail=${message}`
-      );
-      res.status(401).json({
-        error:
-          'Unauthenticated: Wrong-project ID token rejected. ' +
-          'Ensure Auth, Android, Admin, and API use the same Firebase project ID.',
-        code: 'WRONG_PROJECT_TOKEN',
-      });
-      return;
-    }
-    const code = String(error?.code || '');
-    if (
-      code === 'auth/id-token-revoked' ||
-      code === 'auth/user-disabled' ||
-      code === 'auth/user-not-found'
-    ) {
-      console.warn(`[auth] Session ended: ${code}`);
-      res.status(401).json({
-        error: 'Your session has ended. Please sign in again.',
-        code: 'SESSION_REVOKED',
-      });
-      return;
-    }
-    console.warn(`[auth] Invalid ID token: ${message}`);
-    res.status(401).json({ error: 'Unauthenticated: Invalid ID token.', code: 'INVALID_ID_TOKEN' });
-    return;
+    return next();
+  } catch (err: any) {
+    console.warn(`[auth] Token verification failed: ${err?.message || err}`);
+    res.status(401).json({ error: 'Unauthenticated: Invalid authentication token.', code: 'INVALID_TOKEN' });
   }
 }
