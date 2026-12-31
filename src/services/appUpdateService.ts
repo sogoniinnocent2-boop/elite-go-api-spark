@@ -22,7 +22,7 @@ export interface AppReleaseManifest {
 const DEFAULT_RELEASE_MANIFEST: AppReleaseManifest = {
   latestVersionCode: 20,
   latestVersionName: '1.2',
-  minSupportedVersionCode: 18,
+  minSupportedVersionCode: 19,
   packageName: 'com.theelitecrew.elitego',
   downloadUrl: 'https://www.elitego.co.za/downloads/elitego-latest.apk',
   fileSizeBytes: 66603566,
