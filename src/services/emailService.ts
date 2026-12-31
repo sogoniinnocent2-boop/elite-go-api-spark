@@ -13,6 +13,8 @@
  */
 
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import nodemailer, { type Transporter } from 'nodemailer';
 import { db } from '../config/firebase';
 
@@ -207,17 +209,29 @@ export class RegisterDomainSmtpEmailProvider implements EmailProvider {
     }
 
     try {
+      const logoPath = path.join(__dirname, '../assets/email-logo.png');
+      const attachments: any[] = (message.attachments || []).map((a) => ({
+        filename: a.filename,
+        content: a.content,
+        contentType: a.contentType,
+      }));
+
+      if (message.htmlBody && message.htmlBody.includes('cid:elitego-logo@elitego.co.za') && fs.existsSync(logoPath)) {
+        attachments.push({
+          filename: 'ic_eg_logo.png',
+          content: fs.readFileSync(logoPath),
+          contentType: 'image/png',
+          cid: 'elitego-logo@elitego.co.za',
+        });
+      }
+
       const info = await this.transporter.sendMail({
         from: this.fromAddress,
         to: message.to,
         subject: message.subject,
         text: message.textBody,
         html: message.htmlBody,
-        attachments: message.attachments?.map((a) => ({
-          filename: a.filename,
-          content: a.content,
-          contentType: a.contentType,
-        })),
+        attachments,
         headers: {
           'X-Idempotency-Key': message.idempotencyKey,
         },
