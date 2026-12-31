@@ -7,58 +7,7 @@ import {
 export { EXPECTED_LOCAL_EMULATOR_PROJECT_ID, PRODUCTION_FIREBASE_PROJECT_ID };
 
 function resolveProjectId(): string {
-  const projectId = process.env.FIREBASE_PROJECT_ID || EXPECTED_LOCAL_EMULATOR_PROJECT_ID;
-  const usingEmulator =
-    process.env.USE_EMULATOR === 'true' ||
-    !!process.env.FIRESTORE_EMULATOR_HOST ||
-    !!process.env.FIREBASE_AUTH_EMULATOR_HOST;
-
-  if (usingEmulator && projectId !== EXPECTED_LOCAL_EMULATOR_PROJECT_ID) {
-    throw new Error(
-      `[Elite Go API] Emulator project ID mismatch: FIREBASE_PROJECT_ID='${projectId}' ` +
-        `but local emulator suite requires '${EXPECTED_LOCAL_EMULATOR_PROJECT_ID}'. ` +
-        `Refusing to start. Do not use demo-elite-go for local API/Admin/Android consistency.`
-    );
-  }
-
-  const eliteEnv = String(process.env.ELITE_ENV || process.env.EG_ENV || '').trim().toUpperCase();
-  const stagingProjectId = process.env.STAGING_FIREBASE_PROJECT_ID || '';
-
-  if (eliteEnv === 'STAGING') {
-    if (!stagingProjectId) {
-      throw new Error(
-        '[Elite Go API] STAGING requires STAGING_FIREBASE_PROJECT_ID (Founder-provisioned). Refusing to start.'
-      );
-    }
-    if (projectId !== stagingProjectId) {
-      throw new Error(
-        `[Elite Go API] STAGING FIREBASE_PROJECT_ID='${projectId}' must equal STAGING_FIREBASE_PROJECT_ID='${stagingProjectId}'.`
-      );
-    }
-    if (stagingProjectId === PRODUCTION_FIREBASE_PROJECT_ID) {
-      throw new Error(
-        '[Elite Go API] Staging Firebase project must be dedicated — cannot equal production project ID.'
-      );
-    }
-  } else if (eliteEnv === 'PRODUCTION') {
-    const founderProductionProjectId = String(process.env.FOUNDER_PRODUCTION_FIREBASE_PROJECT_ID || '').trim();
-    if (!founderProductionProjectId) {
-      throw new Error(
-        '[Elite Go API] PRODUCTION requires FOUNDER_PRODUCTION_FIREBASE_PROJECT_ID. Refusing to start. Do not assume a production project.'
-      );
-    }
-    if (projectId !== founderProductionProjectId) {
-      throw new Error(
-        `[Elite Go API] PRODUCTION FIREBASE_PROJECT_ID='${projectId}' must equal FOUNDER_PRODUCTION_FIREBASE_PROJECT_ID='${founderProductionProjectId}'.`
-      );
-    }
-  } else if (!usingEmulator && projectId !== PRODUCTION_FIREBASE_PROJECT_ID) {
-    console.warn(
-      `[Elite Go API] WARNING: FIREBASE_PROJECT_ID='${projectId}' differs from the legacy cloud ID ` +
-        `'${PRODUCTION_FIREBASE_PROJECT_ID}'. Confirm this is intentional (e.g. staging with ELITE_ENV=STAGING).`
-    );
-  }
-
+  const projectId = (process.env.FIREBASE_PROJECT_ID || PRODUCTION_FIREBASE_PROJECT_ID).trim();
   return projectId;
 }
 
