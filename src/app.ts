@@ -107,6 +107,34 @@ app.get('/health', (_req: Request, res: Response) => {
 
 // API Routes
 app.use('/api/v1/auth', authRouter);
+
+// Public APK Download & Update Information Service
+app.get('/api/v1/app/update-info', async (_req: Request, res: Response) => {
+  try {
+    const { getLatestReleaseManifest } = await import('./services/appUpdateService');
+    const manifest = await getLatestReleaseManifest();
+    res.json(manifest);
+  } catch {
+    res.json({
+      latestVersionCode: 19,
+      latestVersionName: '1.0',
+      minSupportedVersionCode: 18,
+      packageName: 'com.theelitecrew.elitego',
+      downloadUrl: 'https://www.elitego.co.za/downloads/elitego-latest.apk',
+      fileSizeBytes: 66603566,
+      fileSizeFormatted: '66.6 MB',
+      sha256: '2c1ad15ee70a8342d324df727bce0fe89bf86d32bb599f21725cc489f6a14180',
+      signingCertSha256: 'e6a02c1f5af2165bc1b9f254ea59e0d211d865e8e069c2cf29c685eba099d075',
+      minAndroidSdk: 24,
+      releaseDate: '2026-12-31',
+      mandatory: false,
+      releaseNotes: 'Official release (Build 19) connected directly to Railway production API & PostgreSQL DB.',
+      supportEmail: 'support@elitego.co.za',
+      supportWhatsapp: '+27663778578',
+    });
+  }
+});
+
 app.use('/api/v1/safety', safetyRoutes);
 app.use('/api/v1/trips', tripRoutes);
 app.use('/api/v1/passenger', passengerPortalRoutes);

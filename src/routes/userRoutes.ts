@@ -179,14 +179,5 @@ router.get('/app/update-info', async (_req: Request, res: Response) => {
     });
   }
 });
-    signingCertSha256: '5d8d5028c0c2a9be34ac6ee67c29f5da0be67031cbce53ccf981c0e6abd57eb4',
-    minAndroidSdk: 24,
-    releaseDate: '2026-12-29',
-    mandatory: false,
-    releaseNotes: 'Official release (Build 18) connected directly to Railway production API & PostgreSQL DB with full MapLibre OpenGL maps, trip tracking, token/cash payments, and 24/7 Identity Shield.',
-    supportEmail: 'support@elitego.co.za',
-    supportWhatsapp: '+27663778578',
-  });
-});
 
 export default router;
