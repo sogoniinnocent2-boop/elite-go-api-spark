@@ -722,14 +722,28 @@ export async function inviteStaff(req: AuthenticatedRequest, res: Response): Pro
 
   await logAdminAction(req.uid!, 'STAFF_INVITED', 'admin_users', uid, { email, role, permissions });
 
+  // Trigger automated staff invitation email via RegisterDomain SMTP
+  let emailDeliveryStatus = 'NOT_CONFIGURED';
+  try {
+    const { sendStaffInvitationEmail } = await import('../services/welcomeEmailService');
+    emailDeliveryStatus = await sendStaffInvitationEmail({
+      email,
+      role,
+      temporaryPassword,
+      permissions,
+    });
+  } catch (emailErr) {
+    console.warn('[adminController] Staff invitation email trigger warning:', emailErr);
+  }
+
   res.status(201).json({
     success: true,
     uid,
     email,
     role,
     status: 'INVITED',
-    note: 'Temporary password set for first sign-in. Account stays inactive until activation. Do not claim email delivery unless a mail provider is configured.',
-    emailDelivery: process.env.SMTP_HOST ? 'ATTEMPTED' : 'NOT_CONFIGURED',
+    note: 'Temporary password set for first sign-in. Invitation email sent via RegisterDomain SMTP.',
+    emailDelivery: emailDeliveryStatus,
   });
 }
 

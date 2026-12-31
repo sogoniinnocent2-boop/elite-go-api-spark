@@ -551,3 +551,80 @@ export async function welcomeAfterTaxiApplication(uid: string, accountKind: unkn
     return 'ERROR';
   }
 }
+
+export async function sendStaffInvitationEmail(
+  input: {
+    email: string;
+    role: string;
+    temporaryPassword?: string;
+    permissions?: string[];
+  },
+  provider?: EmailProvider
+): Promise<string> {
+  const roleTitle =
+    input.role === 'OPERATIONS_ADMIN'
+      ? 'Operations Manager (Technical & Fleet)'
+      : input.role === 'SUPPORT_AGENT'
+        ? 'Customer Support & Service Agent'
+        : input.role === 'SAFETY_OFFICER'
+          ? 'Safety & Compliance Officer'
+          : input.role === 'FINANCE_ADMIN'
+            ? 'Financial Administrator'
+            : 'Staff Member';
+
+  const htmlBody = renderBrandedEmailHtml({
+    category: 'SECURITY',
+    heading: 'Elite Go Administrator Staff Invitation',
+    preheader: `You have been invited as an Elite Go ${roleTitle}.`,
+    bodyText: [
+      `Dear Staff Member,`,
+      '',
+      `You have been invited to join the Elite Go Administration Portal as a **${roleTitle}**.`,
+      '',
+      'Your account access has been provisioned on the Elite Go Railway production platform.',
+      '',
+      'Account Details:',
+      `- **Role:** ${roleTitle}`,
+      `- **Email:** ${input.email}`,
+      ...(input.temporaryPassword ? [`- **Temporary Password:** ${input.temporaryPassword}`] : []),
+      '',
+      'Access Instructions:',
+      '1. Open the official Admin Portal: https://admin.elitego.co.za',
+      '2. Sign in using your email address and temporary password.',
+      '3. You will be prompted to set a new secure password upon your first sign-in.',
+      '',
+      'For security, do not share your administrative credentials with anyone.',
+      '',
+      'If you have questions regarding your staff role or permissions, contact management or support@elitego.co.za.',
+    ].join('\n'),
+    action: {
+      label: 'Open Admin Portal',
+      url: 'https://admin.elitego.co.za',
+    },
+  });
+
+  const textBody = [
+    `Elite Go Administrator Staff Invitation — ${roleTitle}`,
+    '',
+    `Email: ${input.email}`,
+    `Role: ${roleTitle}`,
+    input.temporaryPassword ? `Temporary Password: ${input.temporaryPassword}` : '',
+    '',
+    'Admin Portal: https://admin.elitego.co.za',
+    'Support: support@elitego.co.za',
+  ].filter(Boolean).join('\n');
+
+  const log = await sendEmailWithRetry(
+    {
+      to: input.email,
+      subject: `Elite Go Staff Invitation — ${roleTitle}`,
+      textBody,
+      htmlBody,
+      idempotencyKey: `staff-invite:${input.email}:${input.role}`,
+      category: 'SECURITY',
+    },
+    provider
+  );
+
+  return log.status;
+}
