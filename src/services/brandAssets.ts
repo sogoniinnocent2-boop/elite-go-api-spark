@@ -11,16 +11,38 @@ export const BRAND = {
   product: 'Elite Go',
   company: 'The Elite Crew (Pty) Ltd',
   shortMark: 'Elite Go (TEC)',
-  /**
- * Approved personal introduction — initials only. Never expand to a full legal name
- * in emails, PDFs, receipts, statements or public documents.
- */
   founderName: 'Mr I.M. Sogoni',
   founderTitle: 'Founder',
   passengerTagline: 'Your Journey, Our Priority.',
   driverTagline: 'Your Journey, Our Priority.',
   missionTagline: 'The Elite Crew — Moving Communities. Creating Opportunities.',
 } as const;
+
+export const CONFIRMED_DEPARTMENTAL_MAILBOXES = {
+  ADMIN: 'admin@elitego.co.za',
+  DRIVERS: 'drivers@elitego.co.za',
+  INFO: 'info@elitego.co.za',
+  NOREPLY: 'noreply@elitego.co.za',
+  PASSENGERS: 'passengers@elitego.co.za',
+  PAYMENTS: 'payments@elitego.co.za',
+  SAFETY: 'safety@elitego.co.za',
+  CEO: 'sogoni.ceo@elitego.co.za',
+  SUPPORT: 'support@elitego.co.za',
+  COMPANY: 'theelitecrew@elitego.co.za',
+} as const;
+
+export function replyToForCategory(category?: string, role?: string): string {
+  const cat = String(category || '').toUpperCase();
+  const r = String(role || '').toUpperCase();
+
+  if (cat === 'SAFETY' || r === 'SAFETY_OFFICER') return CONFIRMED_DEPARTMENTAL_MAILBOXES.SAFETY;
+  if (cat === 'PAYMENTS' || cat === 'FINANCIAL' || r === 'FINANCE_ADMIN') return CONFIRMED_DEPARTMENTAL_MAILBOXES.PAYMENTS;
+  if (r === 'DRIVER' || r === 'TAXI_DRIVER') return CONFIRMED_DEPARTMENTAL_MAILBOXES.DRIVERS;
+  if (r === 'PASSENGER') return CONFIRMED_DEPARTMENTAL_MAILBOXES.PASSENGERS;
+  if (r === 'FLEET_OWNER' || r === 'OPERATIONS_ADMIN' || r === 'SUPER_ADMIN') return CONFIRMED_DEPARTMENTAL_MAILBOXES.ADMIN;
+
+  return CONFIRMED_DEPARTMENTAL_MAILBOXES.SUPPORT;
+}
 
 /**
  * Default customer-facing signature (M30). Company brand only — no personal name.

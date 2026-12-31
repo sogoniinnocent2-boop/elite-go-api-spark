@@ -225,8 +225,12 @@ export class RegisterDomainSmtpEmailProvider implements EmailProvider {
         });
       }
 
+      const { replyToForCategory } = await import('./brandAssets');
+      const replyTo = replyToForCategory(message.category, message.metadata?.role);
+
       const info = await this.transporter.sendMail({
         from: this.fromAddress,
+        replyTo,
         to: message.to,
         subject: message.subject,
         text: message.textBody,
