@@ -24,8 +24,10 @@ import {
 } from '../services/accountRegistrationService';
 import {
   resendEmailVerification,
+  sendVerificationCode,
   syncTrustedEmailStatusToProfile,
   verificationStatusPayload,
+  verifyVerificationCode,
 } from '../services/emailVerificationService';
 import { isFirestoreQuotaError, noteFirestoreQuotaExhausted } from '../platform/firestoreQuotaGuard';
 
@@ -113,6 +115,18 @@ router.post('/verification/resend', authenticate, sensitiveOperationLimiter, (re
     .catch((error) => registrationError(res, error));
 });
 
+router.post('/verification/code/send', authenticate, sensitiveOperationLimiter, (req: AuthenticatedRequest, res: Response) => {
+  sendVerificationCode(req.uid!, req)
+    .then((result) => res.json(result))
+    .catch((error) => registrationError(res, error));
+});
+
+router.post('/verification/code/verify', authenticate, sensitiveOperationLimiter, (req: AuthenticatedRequest, res: Response) => {
+  verifyVerificationCode(req.uid!, String(req.body?.code || ''), req)
+    .then((result) => res.json(result))
+    .catch((error) => registrationError(res, error));
+});
+
 router.post('/delete-request', authenticate, sensitiveOperationLimiter, requestAccountDeletion);
 router.post('/elite-shield/appeals', authenticate, sensitiveOperationLimiter, shieldCreateAppealHandler);
 
@@ -140,15 +154,31 @@ router.post('/notifications/mark-read', authenticate, markInboxRead);
 router.post('/notifications/clear', authenticate, clearInbox);
 
 // Official APK Download & Update Information Service
-router.get('/app/update-info', (_req: Request, res: Response) => {
-  res.json({
-    latestVersionCode: 18,
-    latestVersionName: '1.0',
-    packageName: 'com.theelitecrew.elitego',
-    downloadUrl: 'https://www.elitego.co.za/downloads/elitego-latest.apk',
-    fileSizeBytes: 60255458,
-    fileSizeFormatted: '60.2 MB',
-    sha256: '22fe935a24d66f14ac9b431eb990e2b809ca4e94f5ed17c1216be001eeb9cbfd',
+router.get('/app/update-info', async (_req: Request, res: Response) => {
+  try {
+    const { getLatestReleaseManifest } = await import('../services/appUpdateService');
+    const manifest = await getLatestReleaseManifest();
+    res.json(manifest);
+  } catch {
+    res.json({
+      latestVersionCode: 19,
+      latestVersionName: '1.0',
+      minSupportedVersionCode: 18,
+      packageName: 'com.theelitecrew.elitego',
+      downloadUrl: 'https://www.elitego.co.za/downloads/elitego-latest.apk',
+      fileSizeBytes: 66603566,
+      fileSizeFormatted: '66.6 MB',
+      sha256: '2c1ad15ee70a8342d324df727bce0fe89bf86d32bb599f21725cc489f6a14180',
+      signingCertSha256: 'e6a02c1f5af2165bc1b9f254ea59e0d211d865e8e069c2cf29c685eba099d075',
+      minAndroidSdk: 24,
+      releaseDate: '2026-12-31',
+      mandatory: false,
+      releaseNotes: 'Official release (Build 19) connected directly to Railway production API & PostgreSQL DB.',
+      supportEmail: 'support@elitego.co.za',
+      supportWhatsapp: '+27663778578',
+    });
+  }
+});
     signingCertSha256: '5d8d5028c0c2a9be34ac6ee67c29f5da0be67031cbce53ccf981c0e6abd57eb4',
     minAndroidSdk: 24,
     releaseDate: '2026-12-29',
