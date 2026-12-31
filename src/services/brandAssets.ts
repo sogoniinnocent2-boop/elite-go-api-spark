@@ -21,8 +21,10 @@ export const BRAND = {
 export const CONFIRMED_DEPARTMENTAL_MAILBOXES = {
   ADMIN: 'admin@elitego.co.za',
   DRIVERS: 'drivers@elitego.co.za',
+  FINANCE: 'finance@elitego.co.za',
   INFO: 'info@elitego.co.za',
   NOREPLY: 'noreply@elitego.co.za',
+  OPERATIONS: 'operations@elitego.co.za',
   PASSENGERS: 'passengers@elitego.co.za',
   PAYMENTS: 'payments@elitego.co.za',
   SAFETY: 'safety@elitego.co.za',
@@ -36,10 +38,12 @@ export function replyToForCategory(category?: string, role?: string): string {
   const r = String(role || '').toUpperCase();
 
   if (cat === 'SAFETY' || r === 'SAFETY_OFFICER') return CONFIRMED_DEPARTMENTAL_MAILBOXES.SAFETY;
-  if (cat === 'PAYMENTS' || cat === 'FINANCIAL' || r === 'FINANCE_ADMIN') return CONFIRMED_DEPARTMENTAL_MAILBOXES.PAYMENTS;
+  if (cat === 'FINANCIAL' || cat === 'FINANCE' || r === 'FINANCE_ADMIN') return CONFIRMED_DEPARTMENTAL_MAILBOXES.FINANCE;
+  if (cat === 'PAYMENTS') return CONFIRMED_DEPARTMENTAL_MAILBOXES.PAYMENTS;
+  if (r === 'OPERATIONS_ADMIN' || cat === 'OPERATIONS') return CONFIRMED_DEPARTMENTAL_MAILBOXES.OPERATIONS;
   if (r === 'DRIVER' || r === 'TAXI_DRIVER') return CONFIRMED_DEPARTMENTAL_MAILBOXES.DRIVERS;
   if (r === 'PASSENGER') return CONFIRMED_DEPARTMENTAL_MAILBOXES.PASSENGERS;
-  if (r === 'FLEET_OWNER' || r === 'OPERATIONS_ADMIN' || r === 'SUPER_ADMIN') return CONFIRMED_DEPARTMENTAL_MAILBOXES.ADMIN;
+  if (r === 'FLEET_OWNER' || r === 'SUPER_ADMIN') return CONFIRMED_DEPARTMENTAL_MAILBOXES.ADMIN;
 
   return CONFIRMED_DEPARTMENTAL_MAILBOXES.SUPPORT;
 }

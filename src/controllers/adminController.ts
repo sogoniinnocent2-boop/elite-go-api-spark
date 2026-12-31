@@ -615,7 +615,7 @@ const STAFF_ASSIGNABLE_ROLES = [
   'FOUNDER_DELEGATE',
 ] as const;
 
-const FOUNDER_ONLY_ROLES = new Set(['SUPER_ADMIN', 'FOUNDER', 'FINANCE_ADMIN']);
+const FOUNDER_ONLY_ROLES = new Set(['SUPER_ADMIN', 'FOUNDER']);
 
 const KNOWN_PERMISSIONS = [
   'ops.trips',
@@ -667,14 +667,6 @@ export async function inviteStaff(req: AuthenticatedRequest, res: Response): Pro
     res.status(400).json({
       error: `Role must be one of: ${STAFF_ASSIGNABLE_ROLES.join(', ')}. Founder/super roles cannot be invited this way.`,
     });
-    return;
-  }
-  if (FOUNDER_ONLY_ROLES.has(role)) {
-    res.status(403).json({ error: 'Financial or founder roles cannot be granted via staff invite.' });
-    return;
-  }
-  if (permissions.includes('finance.read') || permissions.includes('finance.write')) {
-    res.status(403).json({ error: 'Financial permissions cannot be granted to staff invites.' });
     return;
   }
   if (temporaryPassword.length < 8) {
