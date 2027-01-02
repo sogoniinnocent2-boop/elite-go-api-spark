@@ -20,8 +20,8 @@ export interface AppReleaseManifest {
 }
 
 const DEFAULT_RELEASE_MANIFEST: AppReleaseManifest = {
-  latestVersionCode: 20,
-  latestVersionName: '1.2',
+  latestVersionCode: 21,
+  latestVersionName: '1.3',
   minSupportedVersionCode: 19,
   packageName: 'com.theelitecrew.elitego',
   downloadUrl: 'https://www.elitego.co.za/downloads/elitego-latest.apk',
@@ -30,9 +30,9 @@ const DEFAULT_RELEASE_MANIFEST: AppReleaseManifest = {
   sha256: '325a06171f94385d43f12a989c08ba2ff92af6d264ca342ec584296a341be640',
   signingCertSha256: 'e6a02c1f5af2165bc1b9f254ea59e0d211d865e8e069c2cf29c685eba099d075',
   minAndroidSdk: 24,
-  releaseDate: '2026-12-31',
+  releaseDate: '2027-01-02',
   mandatory: false,
-  releaseNotes: 'Official Version 1.2 (Build 20) release connected directly to Railway production API & PostgreSQL DB with native Railway JWT authentication, 6-digit email verification codes via noreply@elitego.co.za, in-app remote updates, and 24/7 Identity Shield.',
+  releaseNotes: 'Official Version 1.3 (Build 21) release connected directly to Railway production API & PostgreSQL DB with native Railway JWT authentication, 6-digit email verification codes via noreply@elitego.co.za, in-app remote updates, and 24/7 Identity Shield.',
   supportEmail: 'support@elitego.co.za',
   supportWhatsapp: '+27663778578',
   updatedAt: Date.now(),
