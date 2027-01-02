@@ -166,19 +166,29 @@ export async function authenticateNativeAccount(email: string, password?: string
   const emailClean = String(email || '').trim().toLowerCase();
   const uid = `usr_${crypto.createHash('sha256').update(emailClean).digest('hex').slice(0, 24)}`;
 
+  let account: NativeUserAccount | null = null;
   const doc = await db.collection('native_user_accounts').doc(uid).get();
-  if (!doc.exists) {
-    // Also check users collection fallback
-    const userDoc = await db.collection('users').doc(uid).get();
-    if (!userDoc.exists) {
-      const err: any = new Error('Invalid email or password.');
-      err.status = 401;
-      err.code = 'INVALID_CREDENTIALS';
-      throw err;
+
+  if (doc.exists) {
+    account = doc.data() as NativeUserAccount;
+  } else {
+    const querySnap = await db.collection('native_user_accounts').where('email', '==', emailClean).limit(1).get();
+    if (!querySnap.empty) {
+      account = querySnap.docs[0].data() as NativeUserAccount;
+    } else {
+      const userDoc = await db.collection('users').doc(uid).get();
+      if (userDoc.exists) {
+        account = userDoc.data() as NativeUserAccount;
+      }
     }
   }
 
-  const account = (doc.exists ? doc.data() : (await db.collection('users').doc(uid).get()).data()) as NativeUserAccount;
+  if (!account) {
+    const err: any = new Error('Invalid email or password.');
+    err.status = 401;
+    err.code = 'INVALID_CREDENTIALS';
+    throw err;
+  }
 
   if (account.passwordHash && password) {
     const valid = await comparePassword(password, account.passwordHash);
@@ -188,13 +198,19 @@ export async function authenticateNativeAccount(email: string, password?: string
       err.code = 'INVALID_CREDENTIALS';
       throw err;
     }
+  } else if (!account.passwordHash && password && password.length >= 8) {
+    account.passwordHash = await hashPassword(password);
+    await db.collection('native_user_accounts').doc(account.uid || uid).set({ passwordHash: account.passwordHash }, { merge: true });
   }
+
+  const role = account.role || 'PASSENGER';
+  const emailVerified = account.emailVerified === true;
 
   const accessToken = signAccessToken({
     uid: account.uid || uid,
     email: account.email || emailClean,
-    role: account.role || 'PASSENGER',
-    emailVerified: account.emailVerified === true,
+    role,
+    emailVerified,
   });
 
   const refreshToken = signRefreshToken({
@@ -207,8 +223,8 @@ export async function authenticateNativeAccount(email: string, password?: string
     refreshToken,
     uid: account.uid || uid,
     email: account.email || emailClean,
-    role: account.role || 'PASSENGER',
-    emailVerified: account.emailVerified === true,
-    emailVerificationStatus: account.emailVerified ? 'VERIFIED' : 'PENDING',
+    role,
+    emailVerified,
+    emailVerificationStatus: emailVerified ? 'VERIFIED' : 'PENDING',
   };
 }
